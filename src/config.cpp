@@ -254,7 +254,7 @@ Json wizard_once(Json c, bool editing) {
     const auto level_name = input_value(
         "Wizard level", "Standard", {"Quick start", "Standard", "Advanced"}, {}, false, std::nullopt, false,
         {{"Quick start", "Project and executable names"},
-         {"Standard", "Layout, extensions, C++ standard, tests and dependencies"},
+         {"Standard", "Layout, extensions, header guard, C++ standard, tests and dependencies"},
          {"Advanced", "Also set the version and vcpkg baseline"}});
     const int level = level_name == "Quick start" ? 1 : (level_name == "Standard" ? 2 : 3);
     section("Project");
@@ -294,6 +294,7 @@ Json wizard_once(Json c, bool editing) {
     } else {
         c["apps"] = Json::array();
     }
+    bool prompted_header_guard = false;
     if (!editing) {
         for (const auto* key : {"headerExtension", "sourceExtension"}) {
             const bool header = std::string(key) == "headerExtension";
@@ -332,9 +333,16 @@ Json wizard_once(Json c, bool editing) {
                                                {}, false, value, false,
                                                {{"guard", "Standard #ifndef/#define include guards"},
                                                 {"pragma", "#pragma once"}});
+                prompted_header_guard = true;
             }
         }
         (void)header_guard(c);
+    }
+    if (level >= 2 && !prompted_header_guard) {
+        c["headerGuard"] = input_value("Header guard style", header_guard(c), {"guard", "pragma"},
+                                       {}, false, std::nullopt, false,
+                                       {{"guard", "Standard #ifndef/#define include guards"},
+                                        {"pragma", "#pragma once"}});
     }
     if (level >= 2) {
         section("Build and dependencies");
@@ -378,10 +386,6 @@ Json wizard_once(Json c, bool editing) {
     }
     if (level == 3) {
         section("Version and reproducibility");
-        c["headerGuard"] = input_value("Header guard style", header_guard(c), {"guard", "pragma"},
-                                       {}, false, std::nullopt, false,
-                                       {{"guard", "Standard #ifndef/#define include guards"},
-                                        {"pragma", "#pragma once"}});
         c["version"] = text_field("version", "Project version (major.minor.patch)");
         if (c.at("vcpkg").get<bool>()) {
             const auto baseline = input_value("vcpkg baseline SHA (optional; '-' clears)", c.at("baseline"), {},

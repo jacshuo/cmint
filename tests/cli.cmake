@@ -312,9 +312,13 @@ run_cli(success list file -C "${project}" --filter no-such-file)
 if(NOT cli_output MATCHES "No matches")
     message(FATAL_ERROR "Empty list needs a helpful message")
 endif()
-interact(success "2\n\n\n\n\n5\nhh\ncc\n\n\nn\nn\ny\n" new "${project}/custom" --name custom --no-local)
+interact(success "2\n\n\n\n\n5\nhh\ncc\n2\n\n\nn\nn\ny\n" new "${project}/custom" --name custom --no-local)
 if(NOT EXISTS "${project}/custom/src/library.cc" OR NOT EXISTS "${project}/custom/include/custom/library.hh")
     message(FATAL_ERROR "Custom extension wizard did not use the selected suffixes")
+endif()
+file(READ "${project}/custom/include/custom/library.hh" custom_wizard_header)
+if(NOT custom_wizard_header MATCHES "#pragma once" OR custom_wizard_header MATCHES "#ifndef CMINT_")
+    message(FATAL_ERROR "Standard wizard did not apply selected header guard style:\n${custom_wizard_header}")
 endif()
 run_cli("Unsupported headerExtension" new "${project}/invalid-extension" --yes --no-local --header-extension "../bad")
 if(EXISTS "${project}/invalid-extension")
@@ -591,7 +595,7 @@ endif()
 run_cli("Supply a target name" edit target -C "${project}" --yes)
 
 # Fixed wizard choices and text validation recover without restarting the command.
-interact(success "99\n2\nBAD NAME\nretry\n\n\n\nbad\n/\n2\n\n\nn\nn\ny\n"
+interact(success "99\n2\nBAD NAME\nretry\n\n\n\nbad\n/\n2\n\n\n\nn\nn\ny\n"
     new "${project}/retry-wizard" --name retry --no-local)
 if(NOT EXISTS "${project}/retry-wizard/src/library.cpp" OR
    NOT cli_output MATCHES "Project name:" OR NOT cli_output MATCHES "No matches")
@@ -606,7 +610,7 @@ interact(success "1\nfixed-name\n\n2\ny\n"
 if(NOT EXISTS "${project}/Invalid Default/include/fixed_name/library.hh")
     message(FATAL_ERROR "Invalid defaults prevented correcting another wizard field")
 endif()
-interact(success "2\n\n\n\n\n\n\nn\nn\ny\n"
+interact(success "2\n\n\n\n\n\n\n\nn\nn\ny\n"
     new "${project}/app-options" --no-local --name app-options --layout app --apps custom-app)
 file(READ "${project}/app-options/.cmint/project.json" metadata)
 string(JSON custom_app GET "${metadata}" apps 0)
