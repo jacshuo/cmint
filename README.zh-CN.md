@@ -60,7 +60,7 @@ cmake --preset local && cmake --build --preset local
   - [1. 安装与环境检查（`doctor`）](#1-安装与环境检查doctor)
   - [2. 本机工具链、构建模式与编译缓存（`local`）](#2-本机工具链构建模式与编译缓存local)
   - [3. 修改工程共享配置与团队依赖基线（`set` / `edit` / `baseline`）](#3-修改工程共享配置与团队依赖基线set--edit--baseline)
-  - [4. 清理构建产物与缓存（`clean`）](#4-清理构建产物与缓存clean)
+  - [4. 清理产物、安装与一键脱离（`clean` / `install` / `eject`）](#4-清理产物安装与一键脱离clean--install--eject)
 - **中频（按迭代 / 按模块演进）**
   - [5. 第三方依赖全托管（`deps add` / `edit` / `list` / `remove`）](#5-第三方依赖全托管deps-add--edit--list--remove)
   - [6. 工程结构演进：target、kit、class、file 与安全重构](#6-工程结构演进targetkitclassfile-与安全重构)
@@ -213,9 +213,9 @@ cmint set baseline -
 
 ---
 
-## 4. 清理构建产物与缓存（`clean`）
+## 4. 清理产物、安装与一键脱离（`clean` / `install` / `eject`）
 
-**使用场景**：切换 ABI/编译器后重置构建目录，或清理磁盘空间。
+**使用场景**：切换 ABI/编译器后重置构建目录、安装 SDK 产物，或随时脱离 `cmint` 转为纯标准 CMake 工程。
 
 ```sh
 # 预览将要删除的构建产物
@@ -226,6 +226,13 @@ cmint clean
 
 # 彻底清理，连同 vcpkg_installed/ 一并删除
 cmint clean --all
+
+# 构建并安装库、头文件、可执行程序与 Config.cmake
+cmint install --prefix ./sdk-out
+
+# 一键脱离（预览 / 执行）：将 .cmint/cmake/ 迁回 cmake/ 并删除 .cmint/
+cmint eject --dry-run
+cmint eject --yes
 ```
 
 ---
@@ -629,6 +636,7 @@ cmint test
 | | `cmint edit [目录]` | 向导式修改共享配置 |
 | | `cmint set <字段> <值>` | 精确修改单个共享设置（支持 `-C` 或 `<目录> <字段> <值>`） |
 | | `cmint status [--sync]` | 扫描磁盘未登记源码、缺失文件、未链接依赖与 baseline，支持一键同步 |
+| | `cmint eject [--dry-run] [--yes]` | 一键脱离为 100% 独立标准 CMake 工程并删除 `.cmint/` |
 | **依赖全托管** | `cmint deps list` | ASCII 依赖链展示（支持 `--filter`/`--target`/`--kit`/`--json`） |
 | | `cmint deps add [端口]` | 交互式关联 target/kit 与 visibility，保存后自动安装编译 |
 | | `cmint deps edit [端口]` | ASCII 依赖链交互编辑（增删链接、改 visibility、改映射、卸载） |

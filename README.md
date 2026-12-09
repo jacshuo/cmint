@@ -60,7 +60,7 @@ cmake --preset local && cmake --build --preset local
   - [1. Install & Environment Check (`doctor`)](#1-install--environment-check-doctor)
   - [2. Local Toolchain, Build Modes & Compiler Cache (`local`)](#2-local-toolchain-build-modes--compiler-cache-local)
   - [3. Shared Settings & Team Dependency Baseline (`set` / `edit` / `baseline`)](#3-shared-settings--team-dependency-baseline-set--edit--baseline)
-  - [4. Clean & Install Artifacts (`clean` / `install`)](#4-clean--install-artifacts-clean--install)
+  - [4. Clean, Install & Eject (`clean` / `install` / `eject`)](#4-clean-install--eject-clean--install--eject)
 - **Medium frequency (per feature / module)**
   - [5. Managed vcpkg Dependencies (`deps add` / `edit` / `list` / `remove`)](#5-managed-vcpkg-dependencies-deps-add--edit--list--remove)
   - [6. Architecture Evolution: `target`, `kit`, `class`, `file` & `status --sync`](#6-architecture-evolution-target-kit-class-file--status---sync)
@@ -168,7 +168,7 @@ cmint edit                       # Re-open interactive project wizard
 cmint baseline                   # Pin local vcpkg HEAD into vcpkg.json builtin-baseline
 ```
 
-## 4. Clean & Install Artifacts (`clean` / `install`)
+## 4. Clean, Install & Eject (`clean` / `install` / `eject`)
 
 ```sh
 cmint clean --dry-run            # Preview cleanup
@@ -177,6 +177,9 @@ cmint clean --all                # Also remove vcpkg_installed/
 
 cmint install                    # Incremental build & install to dist/<project>
 cmint install --prefix ./sdk-out # Install libraries, headers, binaries, and Config.cmake
+
+cmint eject --dry-run            # Preview detaching from cmint (relocates .cmint/cmake/ -> cmake/)
+cmint eject --yes                # Detach into a 100% standalone CMake project and remove .cmint/
 ```
 
 ## 5. Managed vcpkg Dependencies (`deps add` / `edit` / `list` / `remove`)
@@ -365,6 +368,7 @@ cmint format --check && cmint lint && cmint test
 | | `cmint show [dir]` / `edit [dir]` | Inspect JSON settings / edit via wizard |
 | | `cmint set <key> <value>` | Update one shared setting (`-C <dir>` optional) |
 | | `cmint status [--sync]` | Detect & sync disk source drift, missing files, unlinked deps |
+| | `cmint eject [--dry-run] [--yes]` | Detach into a 100% standalone CMake project and remove `.cmint/` |
 | **Dependencies** | `cmint deps list` | UML ASCII dependency graph (`--filter`/`--target`/`--kit`/`--json`) |
 | | `cmint deps add [port]` | Interactive add with target/kit & visibility, auto-install & build |
 | | `cmint deps edit [port]` | Interactive UML dependency editor |
