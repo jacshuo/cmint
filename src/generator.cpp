@@ -437,6 +437,7 @@ cmint status                # Check for untracked/missing files or unlinked depe
 cmint status --sync         # Register manually added files and prune missing entries
 cmint clean                 # Remove build/ and compile_commands.json (--all also cleans vcpkg_installed/)
 cmint install               # Build and install artifacts to dist/<project> (or --prefix <dir>)
+cmint eject --dry-run       # Preview detaching from cmint into a standalone CMake project
 ```
 
 ## Architecture and dependency inspection
@@ -471,9 +472,10 @@ cmint edit file library)" + s + " --name greeting" + s + R"( --yes
 cmint remove class Client --dry-run
 ```
 
-For scripted use, pass `--yes` along with `--type STATIC|SHARED|INTERFACE|EXECUTABLE`,
-`--target`, `--kit`, `--visibility public|internal`, `--template`, `--links`, `--scope`,
-`--defines`, `--add-define`, `--remove-define`, `--system-libs`, or `--warnings-as-errors`.
+For scripted or AI agent use, pass `--yes`, `--dry-run`, and `--json` (structured success/error
+JSON) along with `--type STATIC|SHARED|INTERFACE|EXECUTABLE`, `--target`, `--kit`,
+`--visibility public|internal`, `--template`, `--links`, `--scope`, `--defines`,
+`--add-define`, `--remove-define`, `--system-libs`, or `--warnings-as-errors`.
 Run `cmint <command> --help` for full option lists.
 
 - **Browse & filter**: `cmint list target|kit|class|file|test` supports `--filter TEXT`,
@@ -551,10 +553,14 @@ Commit `.cmint/project.json`, `.cmint/state.json`, `.cmint/README.md`, and
 `.cmint/cmake/` together. Do not manually edit or delete managed CMake, preset, or
 metadata files; manual edits to managed build files are overwritten on the next update.
 
-User-owned files (never overwritten by cmint): business source files, `README.md`,
+User-owned files (never overwritten by cmint): business source files, `README.md`, `AGENTS.md`,
 `cmake/User.cmake`, `.clang-format`, `.clang-tidy`, and `.clangd`.
 Machine-local files (`CMakeUserPresets.json`, `compile_commands.json`, `.cmint/local.json`,
 `.vscode/`) remain Git-ignored.
+
+To detach from cmint at any time, run `cmint eject --yes` (relocates `.cmint/cmake/` into
+`cmake/`, strips generated banners, and removes `.cmint/` so standard `cmake --preset` builds
+work standalone).
 
 ## Editor and debugging
 
