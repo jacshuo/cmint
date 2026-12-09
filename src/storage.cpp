@@ -1,0 +1,694 @@
+#include "cmint/scaffold.hpp"
+
+#include <algorithm>
+#include <fstream>
+#include <iostream>
+#include <optional>
+#include <random>
+#include <set>
+#include <stdexcept>
+#ifdef _WIN32
+#define NOMINMAX
+#include <windows.h>
+#endif
+
+namespace cmint {
+std::string read_text(const fs::path& path) {
+    std::ifstream input(path, std::ios::binary);
+    if (!input) throw std::runtime_error("Cannot read " + path.string());
+    std::string text((std::istreambuf_iterator<char>(input)), std::istreambuf_iterator<char>());
+    if (input.bad()) throw std::runtime_error("Read failed: " + path.string());
+    return text;
+}
+
+Json read_json(const fs::path& path) {
+    try {
+        return Json::parse(read_text(path));
+    } catch (const Json::exception& error) {
+        throw std::runtime_error("Invalid JSON in " + path.string() + ": " + error.what());
+    }
+}
+
+namespace {
+bool is_redirect(const fs::path& path) {
+#ifdef _WIN32
+    const auto attributes = GetFileAttributesW(path.c_str());
+    return attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_REPARSE_POINT);
+#else
+    return fs::is_symlink(fs::symlink_status(path));
+#endif
+}
+
+fs::path checked_path(const fs::path& root, const std::string& name) {
+    const fs::path relative(name);
+    if (relative.empty() || relative.is_absolute() || relative.has_root_name() ||
+        name.find('\\') != std::string::npos)
+        throw std::runtime_error("Unsafe managed path: " + name);
+    fs::path path = root;
+    for (const auto& part : relative) {
+        if (part == "." || part == ".." || part.string().find(':') != std::string::npos)
+            throw std::runtime_error("Unsafe managed path: " + name);
+        path /= part;
+        if (is_redirect(path)) throw std::runtime_error("Refusing symlink/reparse point: " + path.string());
+    }
+    return path;
+}
+
+void atomic_write(const fs::path& path, const std::string& content) {
+    fs::create_directories(path.parent_path());
+    auto temporary = path;
+    temporary += ".cmint-" + std::to_string(std::random_device{}()) + ".tmp";
+    if (fs::exists(temporary)) throw std::runtime_error("Temporary file collision: " + temporary.string());
+    try {
+        {
+            std::ofstream output(temporary, std::ios::binary | std::ios::trunc);
+            if (!output) throw std::runtime_error("Cannot write " + temporary.string());
+            output.write(content.data(), static_cast<std::streamsize>(content.size()));
+            output.close();
+            if (!output) throw std::runtime_error("Write failed: " + temporary.string());
+        }
+#ifdef _WIN32
+        if (!MoveFileExW(temporary.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
+            throw std::runtime_error("Cannot replace " + path.string() +
+                                     " (Windows error " + std::to_string(GetLastError()) + ")");
+#else
+        fs::rename(temporary, path);
+#endif
+    } catch (...) {
+        std::error_code error;
+        fs::remove(temporary, error);
+        if (error) std::cerr << "Cleanup failed for " << temporary << ": " << error.message() << '\n';
+        throw;
+    }
+}
+
+Files load_state(const fs::path& path) {
+    if (!fs::exists(path)) return {};
+    const auto state = read_json(path);
+    if (state.at("schema") != 1) throw std::runtime_error("Unsupported managed state schema");
+    return state.at("files").get<Files>();
+}
+
+struct Lock {
+    fs::path path;
+    explicit Lock(const fs::path& root) : path(root / ".cmint/lock") {
+        fs::create_directories(path.parent_path());
+        if (!fs::create_directory(path))
+            throw std::runtime_error("Project is locked. If a previous process crashed, verify it is stopped,\n"
+                                     "then remove the empty .cmint/lock directory and retry.");
+    }
+    ~Lock() {
+        std::error_code error;
+        fs::remove(path, error);
+        if (error) std::cerr << "Cannot release project lock: " << error.message() << '\n';
+    }
+};
+}
+
+fs::path resolve_project_root(const fs::path& start) {
+    const auto original = fs::absolute(start).lexically_normal();
+    std::error_code ec;
+    if (!fs::exists(original, ec)) return original;
+    auto current = fs::is_regular_file(original, ec) ? original.parent_path() : original;
+    for (;;) {
+        const auto meta = current / ".cmint";
+        if (fs::exists(meta, ec)) {
+            return fs::is_regular_file(meta / "state.json", ec) ? current : original;
+        }
+        const auto parent = current.parent_path();
+        if (parent.empty() || parent == current) break;
+        current = parent;
+    }
+    return original;
+}
+
+fs::path project_path(const fs::path& root, const std::string& name) {
+    for (auto part = fs::absolute(root); !part.empty(); part = part.parent_path()) {
+        if (is_redirect(part)) throw std::runtime_error("Destination contains a symlink/reparse point: " + part.string());
+        if (part == part.parent_path()) break;
+    }
+    return checked_path(root, name);
+}
+
+Json project_config(const fs::path& root) {
+    const auto resolved = resolve_project_root(root);
+    const auto files = load_state(project_path(resolved, ".cmint/state.json"));
+    const auto found = files.find(".cmint/project.json");
+    if (found == files.end()) throw std::runtime_error("Not a managed cmint project: " + resolved.string());
+    auto config = Json::parse(found->second);
+    validate_config(config);
+    initialize_structure(config);
+    validate_config(config);
+    return config;
+}
+
+Json local_config(const fs::path& root) {
+    const auto resolved = resolve_project_root(root);
+    const auto files = load_state(project_path(resolved, ".cmint/local-state.json"));
+    const auto found = files.find(".cmint/local.json");
+    return found == files.end() ? Json::object() : Json::parse(found->second);
+}
+
+namespace {
+thread_local bool g_tracking_changes = false;
+thread_local std::vector<std::string> g_tracked_changes;
+}
+
+void begin_change_tracking() {
+    g_tracking_changes = true;
+    g_tracked_changes.clear();
+}
+
+std::vector<std::string> end_change_tracking() {
+    g_tracking_changes = false;
+    auto result = std::move(g_tracked_changes);
+    g_tracked_changes.clear();
+    return result;
+}
+
+void record_changed_file(const std::string& path) {
+    if (!g_tracking_changes) return;
+    if (std::find(g_tracked_changes.begin(), g_tracked_changes.end(), path) == g_tracked_changes.end())
+        g_tracked_changes.push_back(path);
+}
+
+void save_project(const fs::path& destination, const Json& input, const Json& local,
+                  bool creating, bool dry_run, const FileChanges& source_changes,
+                  const FileChanges& expected_sources, const Json& expected_config,
+                  bool skip_agents_seed) {
+    auto config = input;
+    initialize_structure(config);
+    validate_config(config);
+    const auto root = creating
+        ? fs::absolute(destination).lexically_normal()
+        : resolve_project_root(destination);
+    // Check existing ancestors as well: junctions must not redirect writes outside the destination.
+    for (auto part = root; !part.empty(); part = part.parent_path()) {
+        if (is_redirect(part)) throw std::runtime_error("Destination contains a symlink/reparse point: " + part.string());
+        if (part == part.parent_path()) break;
+    }
+    if (creating && fs::exists(root) && (!fs::is_directory(root) || !fs::is_empty(root)))
+        throw std::runtime_error("Destination must be new or empty: " + root.string());
+    if (!creating && !fs::is_regular_file(checked_path(root, ".cmint/state.json")))
+        throw std::runtime_error("Not a managed cmint project: " + root.string());
+    if (!creating) {
+        const auto previous = project_config(root);
+        if (previous.at("namespace") != config.at("namespace") || previous.at("layout") != config.at("layout"))
+            throw std::runtime_error("Namespace/layout are fixed after creation to protect user C++ sources");
+    }
+    const auto shared = render_shared(config);
+    const auto machine = render_local(config, local);
+    const auto seeds = render_seeds(config);
+    std::optional<Lock> lock;
+    if (!dry_run) {
+        checked_path(root, ".cmint/lock");
+        lock.emplace(root);
+    }
+    if (!expected_config.empty() && project_config(root) != expected_config)
+        throw std::runtime_error("Project metadata changed during this operation; retry against the latest state");
+    for (const auto& [name, expected] : expected_sources) {
+        const auto path = checked_path(root, name);
+        const auto actual = fs::exists(path) ? std::optional(read_text(path)) : std::nullopt;
+        if (actual != expected)
+            throw std::runtime_error("Source changed during this operation: " + name + ". Retry after saving your edits.");
+    }
+    const auto state_path = checked_path(root, ".cmint/state.json");
+    const auto old_shared = load_state(state_path);
+    const auto old_local = load_state(checked_path(root, ".cmint/local-state.json"));
+    std::set<std::string> seeded;
+    if (fs::exists(state_path)) seeded = read_json(state_path).value("seeded", std::set<std::string>{});
+    Files previous = old_shared;
+    previous.insert(old_local.begin(), old_local.end());
+    Files next = shared;
+    next.insert(machine.begin(), machine.end());
+    bool overwritten = false;
+    for (const auto& [name, content] : previous) {
+        const auto path = checked_path(root, name);
+        if (fs::exists(path) && !fs::is_regular_file(path))
+            throw std::runtime_error("Managed path is not a regular file: " + name);
+        if (!fs::exists(path) || read_text(path) != content) overwritten = true;
+    }
+    for (const auto& [name, content] : next) {
+        const auto path = checked_path(root, name);
+        if (!previous.contains(name) && fs::exists(path))
+            throw std::runtime_error("Refusing to overwrite an unowned file: " + name);
+        (void)content;
+    }
+    for (const auto& [name, content] : seeds) {
+        const auto path = checked_path(root, name);
+        if (skip_agents_seed && name == "AGENTS.md") {
+            seeded.insert(name);
+            continue;
+        }
+        if (!seeded.contains(name) && !fs::exists(path) && !source_changes.contains(name)) {
+            next.emplace(name, content);
+        } else if (name == ".clangd" && fs::is_regular_file(path)) {
+            const auto existing = read_text(path);
+            // Only migrate the unmodified legacy seed; custom editor settings are user-owned.
+            if (existing == "CompileFlags:\n  CompilationDatabase: build/local\n" ||
+                existing == "CompileFlags:\r\n  CompilationDatabase: build/local\r\n")
+                next.emplace(name, content);
+        }
+        seeded.insert(name);
+    }
+    for (const auto& [name, content] : source_changes) {
+        checked_path(root, name);
+        if (previous.contains(name) || shared.contains(name) || machine.contains(name) ||
+            (!name.starts_with("src/") && !name.starts_with("include/") &&
+             !name.starts_with("apps/") && !name.starts_with("libraries/") && !name.starts_with("tests/")))
+            throw std::runtime_error("Source operation cannot modify managed/non-source path: " + name);
+        if (content) next[name] = *content;
+        seeded.insert(name);
+    }
+    for (const auto& f : config.at("files")) {
+        const auto name = f.at("path").get<std::string>();
+        const auto path = checked_path(root, name);
+        if (!next.contains(name) && !fs::is_regular_file(path))
+            throw std::runtime_error("Registered source missing: " + name + ". Restore it or use cmint remove file.");
+    }
+    next[".cmint/state.json"] = json_text(Json{
+        {"$comment", "cmint database. DO NOT EDIT OR DELETE. Must be committed with project.json and cmake/."},
+        {"schema", 1}, {"files", shared}, {"seeded", seeded}});
+    if (!machine.empty())
+        next[".cmint/local-state.json"] = json_text(Json{
+            {"$comment", "cmint machine-local database. DO NOT EDIT OR DELETE. Git-ignored."},
+            {"schema", 1}, {"files", machine}});
+
+    std::map<std::string, std::optional<std::string>> changes;
+    for (const auto& [name, content] : next) {
+        const auto path = checked_path(root, name);
+        if (!fs::exists(path) || read_text(path) != content) changes[name] = content;
+    }
+    for (const auto& [name, content] : previous) {
+        if (!next.contains(name)) changes[name] = std::nullopt;
+        (void)content;
+    }
+    for (const auto& [name, content] : source_changes)
+        if (!content) changes[name] = std::nullopt;
+    if (machine.empty() && fs::exists(checked_path(root, ".cmint/local-state.json")))
+        changes[".cmint/local-state.json"] = std::nullopt;
+    for (const auto& [name, content] : changes) {
+        record_changed_file(name);
+        std::cout << (dry_run ? "[dry-run] " : "") << (content ? "write  " : "remove ") << name << '\n';
+    }
+    if (dry_run) return;
+
+    std::map<std::string, std::optional<std::string>> backups;
+    for (const auto& [name, content] : changes) {
+        const auto path = checked_path(root, name);
+        backups[name] = fs::exists(path) ? std::optional(read_text(path)) : std::nullopt;
+        (void)content;
+    }
+    std::vector<std::string> completed;
+    try {
+        for (const auto& [name, content] : changes) {
+            const auto path = checked_path(root, name);
+            if (content) atomic_write(path, *content);
+            else fs::remove(path);
+            completed.push_back(name);
+        }
+    } catch (const std::exception& error) {
+        std::string failures;
+        for (auto it = completed.rbegin(); it != completed.rend(); ++it) {
+            try {
+                const auto path = checked_path(root, *it);
+                if (backups.at(*it)) atomic_write(path, *backups.at(*it));
+                else fs::remove(path);
+            } catch (const std::exception& rollback) {
+                failures += "\nRollback failed for " + *it + ": " + rollback.what();
+            }
+        }
+        throw std::runtime_error("Update failed: " + std::string(error.what()) + failures);
+    }
+    std::cout << (changes.empty() ? "Already up to date.\n" : "Project saved: " + root.string() + "\n");
+    if (overwritten) std::cerr << "Warning: manually changed/missing managed files were overwritten or regenerated.\n";
+}
+
+void sync_compile_commands(const fs::path& root) {
+    const auto source = checked_path(root, "build/local/compile_commands.json");
+    const auto commands = read_json(source);
+    if (!commands.is_array() || commands.empty()) throw std::runtime_error("Empty or invalid compile database");
+    for (const auto& entry : commands) {
+        const auto text_field = [&](const char* name) {
+            return entry.contains(name) && entry.at(name).is_string() &&
+                   !entry.at(name).get_ref<const std::string&>().empty();
+        };
+        bool valid = entry.is_object() && text_field("directory") && text_field("file") &&
+                     (entry.contains("command") || entry.contains("arguments"));
+        if (entry.contains("command")) valid = valid && text_field("command");
+        if (entry.contains("arguments")) {
+            const auto& arguments = entry.at("arguments");
+            valid = valid && arguments.is_array() && !arguments.empty() &&
+                    std::all_of(arguments.begin(), arguments.end(), [](const Json& argument) {
+                        return argument.is_string();
+                    }) && !arguments.front().get_ref<const std::string&>().empty();
+        }
+        if (!valid) throw std::runtime_error("Empty or invalid compile database entry in " + source.string());
+    }
+    atomic_write(checked_path(root, "compile_commands.json"), json_text(commands));
+}
+
+void configure_project(const fs::path& input_root, bool build, bool test, const std::string& test_name) {
+    const auto root = resolve_project_root(input_root);
+    const auto config = project_config(root);
+    validate_config(config);
+    if (test && !config.at("tests").get<bool>())
+        throw std::runtime_error("Tests are disabled. Run: cmint set <directory> tests true");
+    std::string test_target;
+    if (test) {
+        bool available = false;
+        for (const auto& entry : config.value("testCases", Json::array())) {
+            if (!test_name.empty() && entry.at("name") != test_name) continue;
+            if (entry.at("enabled") == false) continue;
+            available = true;
+            if (!test_name.empty())
+                test_target = entry.at("type") == "unit" ? entry.at("runner") : entry.at("target");
+        }
+        if (!available) throw std::runtime_error("No enabled tests match; use list test and edit test --enabled true");
+    }
+    const auto local = local_config(root);
+    if (local.empty()) throw std::runtime_error("Run cmint local before configuring this machine");
+    if (local.at("host") != host_os())
+        throw std::runtime_error("Local configuration belongs to another OS. Run cmint local <directory>");
+    if (config.at("vcpkg").get<bool>()) {
+        const auto vcpkg = local.value("vcpkgRoot", environment("VCPKG_ROOT"));
+        const auto effective = vcpkg.empty() ? environment("VCPKG_ROOT") : vcpkg;
+        if (effective.empty() || !fs::exists(fs::path(effective) / "scripts/buildsystems/vcpkg.cmake"))
+            throw std::runtime_error("Set a valid vcpkg root: cmint local <directory> --vcpkg-root <path>");
+    }
+    auto execute = [&](const std::vector<std::string>& arguments) {
+        std::cout << "Running:";
+        for (const auto& argument : arguments) std::cout << ' ' << argument;
+        std::cout << "\n(Build output follows when the command finishes.)\n" << std::flush;
+        const auto result = run(arguments, root);
+        std::cout << result.output;
+        if (result.code != 0) throw std::runtime_error(arguments.front() +
+            " failed with exit code " + std::to_string(result.code));
+    };
+    save_project(root, config, local, false, false);
+    // A changed compiler/triplet must not reuse a cache for a different ABI.
+    execute({"cmake", "--fresh", "--preset", "local"});
+    sync_compile_commands(root);
+    if (build || test) {
+        std::vector<std::string> arguments{"cmake", "--build", "--preset", "local"};
+        if (!test_target.empty()) arguments.insert(arguments.end(), {"--target", test_target});
+        execute(arguments);
+    }
+    if (test) {
+        std::vector<std::string> arguments{"ctest", "--preset", "local", "--no-tests=error"};
+        if (!test_name.empty()) arguments.insert(arguments.end(), {"-R", "^" + test_name + "$"});
+        execute(arguments);
+    }
+}
+
+int run_project(const fs::path& input_root, const std::string& target_query,
+                const std::vector<std::string>& args, bool no_build, bool yes) {
+    const auto root = resolve_project_root(input_root);
+    const auto config = project_config(root);
+    validate_config(config);
+    std::vector<std::string> executables;
+    for (const auto& t : config.at("targets")) {
+        if (t.at("kind") == "EXECUTABLE" && !t.value("test", false))
+            executables.push_back(t.at("name").get<std::string>());
+    }
+    if (executables.empty())
+        throw std::runtime_error("No executable targets in this project.");
+
+    std::string selected;
+    if (target_query.empty()) {
+        if (executables.size() == 1) {
+            selected = executables.front();
+        } else {
+            if (yes)
+                throw std::runtime_error("Multiple executables exist; specify a target name with --yes, or omit --yes to select interactively.");
+            selected = pick(executables, "Select executable to run");
+        }
+    } else {
+        const auto exact = std::find(executables.begin(), executables.end(), target_query);
+        if (exact != executables.end()) {
+            selected = *exact;
+        } else {
+            const auto matches = matching(executables, target_query, true);
+            if (matches.size() == 1) {
+                selected = matches.front();
+            } else {
+                if (yes)
+                    throw std::runtime_error(matches.empty()
+                        ? "Unknown executable target: " + target_query
+                        : "Ambiguous executable target: " + target_query);
+                selected = pick(executables, "Select executable to run", target_query);
+            }
+        }
+    }
+
+    if (!no_build) {
+        const auto local = local_config(root);
+        if (local.empty()) throw std::runtime_error("Run cmint local before building this machine");
+        if (local.at("host") != host_os())
+            throw std::runtime_error("Local configuration belongs to another OS. Run cmint local");
+        if (!fs::is_regular_file(checked_path(root, "build/local/CMakeCache.txt"))) {
+            configure_project(root, false, false);
+        } else {
+            save_project(root, config, local, false, false);
+        }
+        const std::vector<std::string> build_cmd{"cmake", "--build", "--preset", "local", "--target", selected};
+        std::cout << "Running:";
+        for (const auto& arg : build_cmd) std::cout << ' ' << arg;
+        std::cout << '\n' << std::flush;
+        const auto build_result = run(build_cmd, root);
+        if (!build_result.output.empty()) std::cout << build_result.output;
+        if (build_result.code != 0)
+            throw std::runtime_error("cmake failed with exit code " + std::to_string(build_result.code));
+    }
+
+    const std::string ext = host_os() == "Windows" ? ".exe" : "";
+    const auto binary = checked_path(root, "build/local/bin/" + selected + ext);
+    if (!fs::is_regular_file(binary))
+        throw std::runtime_error("Executable not built yet: " + binary.string() +
+                                 ". Run 'cmint build' or omit --no-build.");
+
+    std::vector<std::string> cmd{binary.string()};
+    cmd.insert(cmd.end(), args.begin(), args.end());
+    const auto result = run(cmd, root);
+    if (!result.output.empty()) std::cout << result.output << std::flush;
+    return result.code;
+}
+
+void clean_project(const fs::path& input_root, bool all, bool dry_run) {
+    const auto root = resolve_project_root(input_root);
+    (void)project_config(root);
+    std::vector<std::string> targets{"build", "compile_commands.json"};
+    if (all) targets.push_back("vcpkg_installed");
+    bool found_any = false;
+    for (const auto& relative : targets) {
+        const auto path = checked_path(root, relative);
+        std::error_code ec;
+        if (!fs::exists(path, ec)) continue;
+        found_any = true;
+        record_changed_file(relative);
+        std::cout << (dry_run ? "[dry-run] " : "") << "remove " << relative << '\n';
+        if (!dry_run) {
+            fs::remove_all(path, ec);
+            if (ec) throw std::runtime_error("Cannot remove " + path.string() + ": " + ec.message());
+        }
+    }
+    if (!found_any) std::cout << "Already clean.\n";
+}
+
+void install_project(const fs::path& input_root, const std::string& prefix_arg, bool no_build) {
+    const auto root = resolve_project_root(input_root);
+    const auto config = project_config(root);
+    validate_config(config);
+    const auto local = local_config(root);
+    if (local.empty()) throw std::runtime_error("Run cmint local before installing this machine");
+    if (local.at("host") != host_os())
+        throw std::runtime_error("Local configuration belongs to another OS. Run cmint local");
+
+    const auto build_dir = checked_path(root, "build/local");
+    if (!no_build) {
+        if (!fs::is_regular_file(build_dir / "CMakeCache.txt")) {
+            configure_project(root, true, false);
+        } else {
+            save_project(root, config, local, false, false);
+            const std::vector<std::string> build_cmd{"cmake", "--build", "--preset", "local"};
+            std::cout << "Running:";
+            for (const auto& arg : build_cmd) std::cout << ' ' << arg;
+            std::cout << '\n' << std::flush;
+            const auto build_result = run(build_cmd, root);
+            if (!build_result.output.empty()) std::cout << build_result.output;
+            if (build_result.code != 0)
+                throw std::runtime_error("cmake build failed with exit code " + std::to_string(build_result.code));
+        }
+    } else if (!fs::is_regular_file(build_dir / "CMakeCache.txt")) {
+        throw std::runtime_error("Project is not configured/built yet. Run 'cmint build' or omit --no-build.");
+    }
+
+    const auto destination = prefix_arg.empty()
+        ? (root / "dist" / config.at("name").get<std::string>()).lexically_normal()
+        : fs::absolute(fs::path(prefix_arg)).lexically_normal();
+    const std::vector<std::string> install_cmd{"cmake", "--install", build_dir.string(), "--prefix", destination.string()};
+    std::cout << "Running:";
+    for (const auto& arg : install_cmd) std::cout << ' ' << arg;
+    std::cout << '\n' << std::flush;
+    const auto result = run(install_cmd, root);
+    if (!result.output.empty()) std::cout << result.output;
+    if (result.code != 0)
+        throw std::runtime_error("cmake install failed with exit code " + std::to_string(result.code));
+    std::cout << "Installed to: " << destination.string() << '\n';
+}
+
+namespace {
+std::string strip_generated_header(std::string text, const std::string& prefix) {
+    if (text.starts_with(prefix + "\r\n")) return text.substr(prefix.size() + 2);
+    if (text.starts_with(prefix + "\n")) return text.substr(prefix.size() + 1);
+    return text;
+}
+
+std::string replace_all(std::string text, const std::string& from, const std::string& to) {
+    std::size_t pos = 0;
+    while ((pos = text.find(from, pos)) != std::string::npos) {
+        text.replace(pos, from.size(), to);
+        pos += to.size();
+    }
+    return text;
+}
+}
+
+void eject_project(const fs::path& input_root, bool yes, bool dry_run) {
+    const auto root = resolve_project_root(input_root);
+    (void)project_config(root);
+    for (auto part = root; !part.empty(); part = part.parent_path()) {
+        if (is_redirect(part)) throw std::runtime_error("Destination contains a symlink/reparse point: " + part.string());
+        if (part == part.parent_path()) break;
+    }
+    if (!yes && !dry_run) {
+        if (!confirm("Eject this project from cmint? (.cmint/ will be removed and CMake files become user-owned)", false))
+            throw InputCancelled("Eject cancelled.");
+    }
+
+    Files writes;
+    const auto managed_cmake = checked_path(root, ".cmint/cmake");
+    if (fs::is_directory(managed_cmake)) {
+        std::vector<fs::path> entries;
+        for (const auto& entry : fs::recursive_directory_iterator(managed_cmake)) {
+            if (entry.is_regular_file()) entries.push_back(entry.path());
+        }
+        std::sort(entries.begin(), entries.end());
+        for (const auto& file : entries) {
+            const auto rel = fs::relative(file, managed_cmake).generic_string();
+            const std::string dest_rel = "cmake/" + rel;
+            const auto dest_path = checked_path(root, dest_rel);
+            if (fs::exists(dest_path))
+                throw std::runtime_error("Cannot eject: destination file already exists: " + dest_rel);
+            auto content = strip_generated_header(
+                read_text(file), "# GENERATED BY cmint. DO NOT EDIT: changes will be overwritten.");
+            content = replace_all(std::move(content), ".cmint/cmake/", "cmake/");
+            writes.emplace(dest_rel, std::move(content));
+        }
+    }
+
+    const auto root_cmake = checked_path(root, "CMakeLists.txt");
+    if (fs::is_regular_file(root_cmake)) {
+        auto content = strip_generated_header(
+            read_text(root_cmake), "# GENERATED BY cmint. DO NOT EDIT: changes will be overwritten.");
+        content = replace_all(std::move(content), ".cmint/cmake/", "cmake/");
+        writes.emplace("CMakeLists.txt", std::move(content));
+    }
+
+    for (const auto* preset_name : {"CMakePresets.json", "CMakeUserPresets.json"}) {
+        const auto preset_path = checked_path(root, preset_name);
+        if (!fs::is_regular_file(preset_path)) continue;
+        auto doc = read_json(preset_path);
+        if (doc.is_object() && doc.contains("vendor") && doc.at("vendor").is_object()) {
+            doc["vendor"].erase("cmint/managed");
+            if (doc["vendor"].empty()) doc.erase("vendor");
+            writes.emplace(preset_name, json_text(doc));
+        }
+    }
+
+    const auto vcpkg_path = checked_path(root, "vcpkg.json");
+    if (fs::is_regular_file(vcpkg_path)) {
+        auto doc = read_json(vcpkg_path);
+        if (doc.is_object() && doc.contains("$comment") && doc.at("$comment").is_string() &&
+            doc.at("$comment").get_ref<const std::string&>().starts_with("GENERATED BY cmint")) {
+            doc.erase("$comment");
+            writes.emplace("vcpkg.json", json_text(doc));
+        }
+    }
+
+    for (const auto* vscode_file : {".vscode/settings.json", ".vscode/tasks.json",
+                                    ".vscode/launch.json", ".vscode/extensions.json"}) {
+        const auto path = checked_path(root, vscode_file);
+        if (!fs::is_regular_file(path)) continue;
+        const auto original = read_text(path);
+        const auto cleaned = strip_generated_header(
+            original, "// GENERATED BY cmint. DO NOT EDIT: changes will be overwritten.");
+        if (cleaned != original) writes.emplace(vscode_file, cleaned);
+    }
+
+    const auto gitignore_path = checked_path(root, ".gitignore");
+    if (fs::is_regular_file(gitignore_path)) {
+        const auto original = read_text(gitignore_path);
+        std::string cleaned;
+        std::size_t pos = 0;
+        while (pos < original.size()) {
+            const auto nl = original.find('\n', pos);
+            const auto line = nl == std::string::npos ? original.substr(pos) : original.substr(pos, nl - pos + 1);
+            auto trimmed = line;
+            while (!trimmed.empty() && (trimmed.back() == '\n' || trimmed.back() == '\r')) trimmed.pop_back();
+            if (trimmed != "/.cmint/local.json" && trimmed != "/.cmint/local-state.json" &&
+                trimmed != "/.cmint/lock/") {
+                cleaned += line;
+            }
+            if (nl == std::string::npos) break;
+            pos = nl + 1;
+        }
+        if (cleaned != original) writes.emplace(".gitignore", std::move(cleaned));
+    }
+
+    for (const auto& [name, content] : writes) {
+        record_changed_file(name);
+        std::cout << (dry_run ? "[dry-run] " : "") << "write  " << name << '\n';
+        (void)content;
+    }
+    record_changed_file(".cmint/");
+    std::cout << (dry_run ? "[dry-run] " : "") << "remove .cmint/\n";
+    if (dry_run) return;
+
+    {
+        checked_path(root, ".cmint/lock");
+        Lock lock(root);
+        std::map<std::string, std::optional<std::string>> backups;
+        for (const auto& [name, content] : writes) {
+            const auto path = checked_path(root, name);
+            backups[name] = fs::exists(path) ? std::optional(read_text(path)) : std::nullopt;
+            (void)content;
+        }
+        std::vector<std::string> completed;
+        try {
+            for (const auto& [name, content] : writes) {
+                atomic_write(checked_path(root, name), content);
+                completed.push_back(name);
+            }
+        } catch (const std::exception& error) {
+            std::string failures;
+            for (auto it = completed.rbegin(); it != completed.rend(); ++it) {
+                try {
+                    const auto path = checked_path(root, *it);
+                    if (backups.at(*it)) atomic_write(path, *backups.at(*it));
+                    else fs::remove(path);
+                } catch (const std::exception& rollback) {
+                    failures += "\nRollback failed for " + *it + ": " + rollback.what();
+                }
+            }
+            throw std::runtime_error("Eject failed: " + std::string(error.what()) + failures);
+        }
+    }
+
+    std::error_code ec;
+    fs::remove_all(checked_path(root, ".cmint"), ec);
+    if (ec) throw std::runtime_error("Cannot remove .cmint/: " + ec.message());
+    std::cout << "Project ejected: " << root.string()
+              << "\nYour project is now a standalone CMake project. Run 'cmake --preset <preset>' to build.\n";
+}
+}

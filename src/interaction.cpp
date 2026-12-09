@@ -1,0 +1,174 @@
+#include "cmint/scaffold.hpp"
+#include "terminal.hpp"
+
+#include <algorithm>
+#include <cctype>
+#include <charconv>
+#include <iomanip>
+#include <iostream>
+
+namespace cmint {
+std::string search_key(std::string text) {
+    std::replace(text.begin(), text.end(), '\\', '/');
+    for (auto& ch : text) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    return text;
+}
+
+std::vector<std::string> matching(const std::vector<std::string>& items, const std::string& query,
+                                  bool exact_first) {
+    const auto key = search_key(query);
+    std::vector<std::string> paths, names, partial;
+    for (const auto& item : items) {
+        const auto candidate = search_key(item);
+        if (candidate == key) paths.push_back(item);
+        if (search_key(fs::path(item).filename().string()) == key) names.push_back(item);
+        if (candidate.find(key) != std::string::npos) partial.push_back(item);
+    }
+    if (exact_first && !paths.empty()) return paths;
+    if (exact_first && !names.empty()) return names;
+    return partial;
+}
+
+namespace {
+void input_error(const std::string& message) {
+    std::cout << "  " << terminal::color(terminal::error) << "Error: " << message
+              << terminal::color(terminal::reset) << "\n  Try again; q cancels.\n";
+}
+}
+
+std::string pick(const std::vector<std::string>& items, const std::string& title,
+                 std::string query, const std::string& fallback, bool multiple,
+                 const InputValidator& validate, const std::map<std::string, std::string>& details) {
+    if (items.empty()) throw std::runtime_error("No items available: " + title);
+    constexpr std::size_t page_size = 12;
+    std::size_t page = 0;
+    const auto search = [&](const std::string& text, bool exact_first) {
+        auto found = matching(items, text, exact_first);
+        if (exact_first && !found.empty()) return found;
+        const auto key = search_key(text);
+        for (const auto& item : items)
+            if (details.contains(item) && search_key(details.at(item)).find(key) != std::string::npos &&
+                std::find(found.begin(), found.end(), item) == found.end())
+                found.push_back(item);
+        return found;
+    };
+    for (;;) {
+        const auto matches = search(query, false);
+        const auto pages = std::max<std::size_t>(1, (matches.size() + page_size - 1) / page_size);
+        page = std::min(page, pages - 1);
+        const bool paginated = pages > 1;
+        const bool searchable = items.size() > page_size || !query.empty();
+        std::cout << '\n' << terminal::color(terminal::heading) << title
+                  << terminal::color(terminal::reset);
+        if (paginated || !query.empty()) {
+            std::cout << " - " << matches.size() << " matches";
+            if (paginated) std::cout << "; page " << page + 1 << '/' << pages;
+        }
+        std::cout << '\n';
+        const auto end = std::min(matches.size(), (page + 1) * page_size);
+        std::size_t max_label = 0;
+        for (auto i = page * page_size; i < end; ++i)
+            if (details.contains(matches[i])) max_label = std::max(max_label, matches[i].size());
+        for (auto i = page * page_size; i < end; ++i) {
+            std::cout << "  " << std::setw(3) << i + 1 << "  " << matches[i];
+            if (details.contains(matches[i])) {
+                const auto pad = max_label > matches[i].size() ? max_label - matches[i].size() : 0;
+                std::cout << std::string(pad + 2, ' ') << details.at(matches[i]);
+            }
+            std::cout << '\n';
+        }
+        std::cout << "  Number/name to select";
+        if (searchable) std::cout << "; /text to search; / to reset";
+        if (paginated) std::cout << "; n/p page";
+        std::cout << "; q cancel.\n";
+        if (multiple) std::cout << "  Comma-separated numbers/names replace the list; '-' clears.\n";
+        const auto typed = prompt(fallback.empty() ? "Select" : "Select [" + fallback + "]", "");
+        const auto answer = typed.empty() ? fallback : typed;
+        if (typed == "n") { if (page + 1 < pages) ++page; continue; }
+        if (typed == "p") { if (page > 0) --page; continue; }
+        if (typed.starts_with('/')) { query = typed.substr(1); page = 0; continue; }
+        std::string result, problem;
+        const auto tokens = multiple ? split(answer, ',') : std::vector<std::string>{answer};
+        for (const auto& token : tokens) {
+            std::string selected;
+            std::size_t index = 0;
+            const auto parsed = std::from_chars(token.data(), token.data() + token.size(), index);
+            const bool number = !token.empty() && parsed.ec == std::errc{} &&
+                                parsed.ptr == token.data() + token.size();
+            if (!typed.empty() && number && index > page * page_size && index <= end)
+                selected = matches[index - 1];
+            else if (std::find(items.begin(), items.end(), token) != items.end()) selected = token;
+            else if (multiple && token == "-" && tokens.size() == 1) selected = token;
+            else {
+                if (number) {
+                    problem = "Select a number on this page.";
+                } else {
+                    const auto found = search(token, true);
+                    if (!token.empty() && found.size() == 1) selected = found.front();
+                    else {
+                        problem = found.empty() ? "No matches: " + token : "Ambiguous selection: " + token;
+                        query = token;
+                        page = 0;
+                    }
+                }
+            }
+            if (!problem.empty()) break;
+            if (!result.empty()) result += ',';
+            result += selected;
+        }
+        if (tokens.empty()) problem = "Enter a selection or '-' to clear.";
+        if (!problem.empty()) { input_error(problem); continue; }
+        try {
+            if (validate) validate(result);
+            return result;
+        } catch (const InputCancelled&) {
+            throw;
+        } catch (const std::runtime_error& error) {
+            input_error(error.what());
+        }
+    }
+}
+
+std::string input_value(const std::string& title, const std::string& fallback,
+                        const std::vector<std::string>& choices, const InputValidator& validate,
+                        bool multiple, const std::optional<std::string>& initial, bool yes,
+                        const std::map<std::string, std::string>& details) {
+    const auto checked = [&](const std::string& value) {
+        if (validate) validate(value);
+        if (!choices.empty()) {
+            for (const auto& item : multiple ? split(value, ',') : std::vector<std::string>{value}) {
+                if (multiple && value == "-") break;
+                if (std::find(choices.begin(), choices.end(), item) == choices.end())
+                    throw std::runtime_error("Invalid selection for " + title + ": " + item);
+            }
+        }
+    };
+    if (yes) {
+        const auto value = initial.value_or(fallback);
+        checked(value);
+        return value;
+    }
+    if (initial) {
+        try {
+            checked(*initial);
+            return *initial;
+        } catch (const InputCancelled&) {
+            throw;
+        } catch (const std::runtime_error& error) {
+            input_error(error.what());
+        }
+    }
+    if (!choices.empty()) return pick(choices, title, "", fallback, multiple, checked, details);
+    for (;;) {
+        const auto value = prompt(title + " (q cancels)", fallback);
+        try {
+            checked(value);
+            return value;
+        } catch (const InputCancelled&) {
+            throw;
+        } catch (const std::runtime_error& error) {
+            input_error(error.what());
+        }
+    }
+}
+}

@@ -1,0 +1,604 @@
+#include "cmint/scaffold.hpp"
+
+#include <algorithm>
+#include <cctype>
+#include <regex>
+#include <sstream>
+#include <stdexcept>
+
+namespace cmint {
+namespace {
+std::string upper(std::string text) {
+    std::transform(text.begin(), text.end(), text.begin(),
+        [](unsigned char ch) { return static_cast<char>(std::toupper(ch)); });
+    return text;
+}
+
+std::string preset_text(const Json& value) {
+    nlohmann::ordered_json ordered = nlohmann::ordered_json::object();
+    ordered["vendor"] = value.at("vendor");
+    for (const auto& [key, content] : value.items())
+        if (key != "vendor") ordered[key] = content;
+    return ordered.dump(2) + "\n";
+}
+
+Json condition(const std::string& os) {
+    return {{"type", "equals"}, {"lhs", "${hostSystemName}"}, {"rhs", os}};
+}
+
+std::string preset_family(const std::string& os, const std::string& family) {
+    if (os == "Windows" && (family == "msvc" || family == "clang-cl"))
+        return family == "msvc" ? "windows-msvc" : "windows-clang";
+    if (os == "Linux" && (family == "gcc" || family == "clang")) return "linux-" + family;
+    if (os == "Darwin" && (family == "gcc" || family == "clang")) return "macos-" + family;
+    throw std::runtime_error("Unsupported host/compiler combination: " + os + "/" + family);
+}
+
+std::string os_label(const std::string& os) {
+    if (os == "Darwin") return "macOS";
+    return os;
+}
+
+std::string family_label(const std::string& family) {
+    if (family == "msvc") return "MSVC";
+    if (family == "clang-cl") return "Clang-CL";
+    if (family == "clang") return "Clang";
+    if (family == "gcc") return "GCC";
+    return family;
+}
+
+std::string sanitizer_badge(const std::string& sanitizer) {
+    if (sanitizer == "address") return "ASan + UBSan";
+    if (sanitizer == "thread") return "TSan";
+    return "No Sanitizer";
+}
+
+Json presets(const Json& c) {
+    Json base{{"name", "base"}, {"hidden", true}, {"generator", "Ninja"},
+        {"binaryDir", "${sourceDir}/build/${presetName}"},
+        {"cacheVariables", {{"CMAKE_EXPORT_COMPILE_COMMANDS", true},
+            {"BUILD_TESTING", c.at("tests")}, {"CMINT_SANITIZER", "none"}, {"CMINT_LTO", false}}}};
+    if (c.at("vcpkg").get<bool>())
+        base["toolchainFile"] = "$env{VCPKG_ROOT}/scripts/buildsystems/vcpkg.cmake";
+    Json result{{"version", 6}, {"cmakeMinimumRequired", {{"major", 3}, {"minor", 28}, {"patch", 0}}},
+        {"configurePresets", Json::array({base})}, {"buildPresets", Json::array()},
+        {"testPresets", Json::array()}};
+    for (const auto& os : {"Windows", "Linux", "Darwin"}) {
+        const auto families = std::string(os) == "Windows"
+            ? std::vector<std::string>{"msvc", "clang-cl"}
+            : std::vector<std::string>{"gcc", "clang"};
+        for (const auto& family : families) {
+            const auto prefix = preset_family(os, family);
+            const auto compiler = family == "msvc" ? "cl" :
+                family == "clang-cl" ? "clang-cl" : family == "gcc" ? "g++" : "clang++";
+            Json compiler_base{{"name", prefix}, {"hidden", true}, {"inherits", "base"},
+                {"condition", condition(os)}, {"cacheVariables", {{"CMAKE_CXX_COMPILER", compiler}}}};
+            result["configurePresets"].push_back(compiler_base);
+            struct ModeSpec {
+                std::string suffix;
+                std::string build_type;
+                std::string sanitizer;
+                std::string description;
+            };
+            std::vector<ModeSpec> modes{
+                {"debug", "Debug", "none", "Debug build without runtime sanitizers"},
+                {"release", "Release", "none", "Optimized Release build without runtime sanitizers"},
+                {"relwithdebinfo", "RelWithDebInfo", "none", "Optimized build with debug info, without runtime sanitizers"}};
+            if (std::string(os) != "Windows") {
+                modes.push_back({"asan", "Debug", "address",
+                                 "Debug build with AddressSanitizer + UndefinedBehaviorSanitizer"});
+                modes.push_back({"tsan", "Debug", "thread",
+                                 "Debug build with ThreadSanitizer"});
+            }
+            for (const auto& mode : modes) {
+                const auto name = prefix + "-" + mode.suffix;
+                const auto display = os_label(os) + " | " + family_label(family) + " | " +
+                                     mode.build_type + " [" + sanitizer_badge(mode.sanitizer) + "]";
+                Json preset{{"name", name}, {"inherits", prefix},
+                    {"displayName", display},
+                    {"description", mode.description},
+                    {"cacheVariables", {{"CMAKE_BUILD_TYPE", mode.build_type}}}};
+                if (mode.sanitizer != "none")
+                    preset["cacheVariables"]["CMINT_SANITIZER"] = mode.sanitizer;
+                result["configurePresets"].push_back(preset);
+                result["buildPresets"].push_back({{"name", name}, {"displayName", display},
+                    {"configurePreset", name}});
+                result["testPresets"].push_back({{"name", name}, {"displayName", display},
+                    {"configurePreset", name},
+                    {"output", {{"outputOnFailure", true}}}, {"execution", {{"noTestsAction", "error"}}}});
+            }
+        }
+    }
+    return result;
+}
+
+const char* options_cmake = R"cmake(include(CheckIPOSupported)
+set(CMINT_SANITIZER "none" CACHE STRING "none, address, or thread (Unix only)")
+set_property(CACHE CMINT_SANITIZER PROPERTY STRINGS none address thread)
+option(CMINT_LTO "Enable checked interprocedural optimization" OFF)
+if(NOT CMINT_SANITIZER MATCHES "^(none|address|thread)$")
+    message(FATAL_ERROR "Unsupported CMINT_SANITIZER=${CMINT_SANITIZER}")
+endif()
+if(NOT CMINT_SANITIZER STREQUAL "none")
+    if(WIN32 OR NOT CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+        message(FATAL_ERROR "Generated sanitizer presets require GCC/Clang on Linux/macOS")
+    endif()
+    include(CheckCXXSourceCompiles)
+    if(CMINT_SANITIZER STREQUAL "address")
+        set(_sanitizer "-fsanitize=address,undefined")
+    else()
+        set(_sanitizer "-fsanitize=thread")
+    endif()
+    set(CMAKE_REQUIRED_FLAGS "${_sanitizer}")
+    set(CMAKE_REQUIRED_LINK_OPTIONS "${_sanitizer}")
+    unset(CMINT_SANITIZER_SUPPORTED CACHE)
+    check_cxx_source_compiles("int main() { return 0; }" CMINT_SANITIZER_SUPPORTED)
+    unset(CMAKE_REQUIRED_FLAGS)
+    unset(CMAKE_REQUIRED_LINK_OPTIONS)
+    if(NOT CMINT_SANITIZER_SUPPORTED)
+        message(FATAL_ERROR "This compiler/SDK cannot compile and link ${_sanitizer}")
+    endif()
+endif()
+if(CMINT_LTO)
+    check_ipo_supported(RESULT _ipo_ok OUTPUT _ipo_error LANGUAGES CXX)
+    if(NOT _ipo_ok)
+        message(FATAL_ERROR "LTO unavailable: ${_ipo_error}")
+    endif()
+endif()
+
+function(cmint_options target)
+    set_target_properties(${target} PROPERTIES CXX_EXTENSIONS OFF)
+    if(MSVC)
+        target_compile_options(${target} PRIVATE /W4 /permissive- /utf-8 /Zc:__cplusplus)
+    elseif(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+        target_compile_options(${target} PRIVATE -Wall -Wextra -Wpedantic)
+    endif()
+    if(NOT CMINT_SANITIZER STREQUAL "none")
+        target_compile_options(${target} PUBLIC "${_sanitizer}" -fno-omit-frame-pointer)
+        target_link_options(${target} PUBLIC "${_sanitizer}")
+    endif()
+    if(CMINT_LTO)
+        set_property(TARGET ${target} PROPERTY INTERPROCEDURAL_OPTIMIZATION TRUE)
+    endif()
+endfunction()
+)cmake";
+}
+
+Files render_shared(const Json& c) {
+    validate_config(c);
+    Files files;
+    const auto name = c.at("name").get<std::string>();
+    auto structure = c;
+    initialize_structure(structure);
+    structure["$comment"] = "cmint metadata. DO NOT EDIT OR DELETE. Commit this file and state.json together.";
+    files = render_structure(structure);
+    files["cmake/ProjectOptions.cmake"] = options_cmake;
+    std::ostringstream deps;
+    std::map<std::string, std::string> packages;
+    std::map<std::string, bool> test_only_packages;
+    for (const auto& dep : c.at("dependencies")) {
+        const auto package = dep.at("package").get<std::string>();
+        const auto mode = dep.value("mode", "CONFIG");
+        if (!package.empty()) {
+            const auto [it, inserted] = packages.emplace(package, mode);
+            if (!inserted && it->second != mode)
+                throw std::runtime_error("Conflicting find modes for CMake package: " + package);
+            bool test_use = false, business_use = false;
+            for (const auto& t : structure.at("targets"))
+                for (const auto& imported : dep.at("targets"))
+                    if (std::find(t.at("links").begin(), t.at("links").end(), imported) != t.at("links").end()) {
+                        if (t.value("test", false)) test_use = true;
+                        else business_use = true;
+                    }
+            const bool test_only = test_use && !business_use;
+            test_only_packages[package] = inserted ? test_only : test_only_packages.at(package) && test_only;
+        }
+    }
+    for (const auto& [package, mode] : packages) {
+        const bool test_only = test_only_packages.at(package);
+        if (test_only && c.at("tests") == false) continue;
+        if (test_only) deps << "if(PROJECT_IS_TOP_LEVEL AND BUILD_TESTING)\n    ";
+        deps << "find_package(" << package << " " << mode << " REQUIRED)\n";
+        if (test_only) deps << "endif()\n";
+    }
+    deps << "\nfunction(cmint_dependencies target)\n";
+    for (const auto& dep : c.at("dependencies")) {
+        if (dep.at("targets").empty()) continue;
+        deps << "    target_link_libraries(${target} " << dep.at("scope").get<std::string>();
+        for (const auto& target : dep.at("targets")) deps << " " << target.get<std::string>();
+        deps << ")\n";
+    }
+    deps << "endfunction()\n";
+    files["cmake/Dependencies.cmake"] = deps.str();
+
+    if (c.at("vcpkg").get<bool>()) {
+        auto port_name = name;
+        std::replace(port_name.begin(), port_name.end(), '_', '-');
+        Json manifest{{"name", port_name}, {"version-string", c.at("version")}, {"dependencies", Json::array()}};
+        if (!c.at("baseline").get<std::string>().empty()) manifest["builtin-baseline"] = c.at("baseline");
+        for (const auto& dep : c.at("dependencies")) {
+            Json port{{"name", dep.at("port")}, {"default-features", dep.at("defaultFeatures")}};
+            if (!dep.at("features").empty()) port["features"] = dep.at("features");
+            manifest["dependencies"].push_back(port);
+        }
+        files["vcpkg.json"] = json_text(manifest);
+    }
+    files["CMakePresets.json"] = json_text(presets(c));
+    files[".cmint/project.json"] = json_text(structure);
+    for (auto& [path, content] : files) {
+        if (path.ends_with(".cmake") || path.ends_with(".cmake.in") || path.ends_with("CMakeLists.txt")) {
+            if (!content.starts_with("# GENERATED BY"))
+                content.insert(0, "# GENERATED BY cmint. DO NOT EDIT: changes will be overwritten.\n");
+        }
+    }
+    auto shared_presets = Json::parse(files.at("CMakePresets.json"));
+    shared_presets["vendor"]["cmint/managed"] = "DO NOT EDIT: generated configuration is overwritten by cmint.";
+    files["CMakePresets.json"] = preset_text(shared_presets);
+    if (files.contains("vcpkg.json")) {
+        auto manifest = Json::parse(files.at("vcpkg.json"));
+        manifest["$comment"] = "GENERATED BY cmint. DO NOT EDIT: changes will be overwritten.";
+        files["vcpkg.json"] = json_text(manifest);
+    }
+    files[".cmint/README.md"] =
+        "# cmint project database\n\n"
+        "DO NOT manually edit or delete these metadata or generated build files.\n"
+        "Commit `project.json`, `state.json`, this file, and `cmake/` together with the project.\n"
+        "Use `cmint add/edit/remove/set/deps/status` commands to manage the project.\n"
+        "Registered business source files are tracked in `project.json`; edit their contents normally.\n"
+        "If you add or delete source files outside cmint, run `cmint status --sync` to reconcile metadata.\n"
+        "Manual changes to managed build files are overwritten on the next update with a warning.\n"
+        "`local.json`, `local-state.json`, and `lock/` are machine-local and Git-ignored.\n";
+    Files relocated;
+    for (auto& [path, content] : files) {
+        // Keep only the user extension point outside the metadata directory.
+        auto output_path = path.starts_with("cmake/") ? ".cmint/" + path : path;
+        relocated.emplace(std::move(output_path), std::move(content));
+    }
+    return relocated;
+}
+
+Files render_local(const Json& c, const Json& local) {
+    if (local.empty()) return {};
+    const auto os = local.at("host").get<std::string>();
+    const auto family = local.at("family").get<std::string>();
+    const auto type = local.at("buildType").get<std::string>();
+    if (type != "Debug" && type != "Release" && type != "RelWithDebInfo" && type != "MinSizeRel")
+        throw std::runtime_error("Build type must be Debug, Release, RelWithDebInfo or MinSizeRel");
+    const auto sanitizer = local.at("sanitizer").get<std::string>();
+    if (sanitizer != "none" && sanitizer != "address" && sanitizer != "thread")
+        throw std::runtime_error("Sanitizer must be none, address or thread");
+    if (os == "Windows" && sanitizer != "none")
+        throw std::runtime_error("Windows sanitizer presets are intentionally unsupported; choose none");
+    const auto arch = local.at("architecture").get<std::string>();
+    if (arch != "x64" && arch != "arm64" && arch != "x86")
+        throw std::runtime_error("Unsupported native architecture");
+    Json cache{{"CMAKE_CXX_COMPILER", local.at("compiler")}, {"CMAKE_BUILD_TYPE", type},
+        {"CMINT_SANITIZER", sanitizer}, {"CMINT_LTO", local.at("lto")}};
+    if (!local.at("ninja").get<std::string>().empty()) cache["CMAKE_MAKE_PROGRAM"] = local.at("ninja");
+    const auto launcher = local.value("launcher", "");
+    if (!launcher.empty() && launcher != "off" && launcher != "none") {
+        std::string resolved_launcher;
+        if (launcher == "auto") {
+            resolved_launcher = find_compiler_launcher();
+        } else if (launcher == "ccache" || launcher == "sccache") {
+            const auto found = find_program(launcher);
+            if (found.empty())
+                throw std::runtime_error("Requested compiler launcher not found on PATH: " + launcher);
+            resolved_launcher = fs::weakly_canonical(found).generic_string();
+        } else {
+            throw std::runtime_error("Unsupported compiler launcher: " + launcher +
+                                     " (use auto, ccache, sccache, or off)");
+        }
+        if (!resolved_launcher.empty()) cache["CMAKE_CXX_COMPILER_LAUNCHER"] = resolved_launcher;
+    }
+    auto env = local.at("environment");
+    if (c.at("vcpkg").get<bool>()) {
+        const auto vcpkg = local.at("vcpkgRoot").get<std::string>();
+        if (!vcpkg.empty()) env["VCPKG_ROOT"] = vcpkg;
+        const auto triplet = local.at("triplet").get<std::string>();
+        const auto default_triplet = arch + (os == "Windows" ? "-windows" : os == "Darwin" ? "-osx" : "-linux");
+        if (!triplet.empty() && !std::regex_match(triplet, std::regex("[a-z0-9]+(-[a-z0-9]+)*")))
+            throw std::runtime_error("Invalid vcpkg triplet");
+        cache["VCPKG_TARGET_TRIPLET"] = triplet.empty() ? default_triplet : triplet;
+        if (os == "Windows" && triplet.ends_with("-static"))
+            cache["CMAKE_MSVC_RUNTIME_LIBRARY"] = "MultiThreaded$<$<CONFIG:Debug>:Debug>";
+    }
+    std::string local_flags = sanitizer_badge(sanitizer);
+    if (local.at("lto").get<bool>()) local_flags += ", LTO";
+    if (cache.contains("CMAKE_CXX_COMPILER_LAUNCHER")) {
+        local_flags += ", " + fs::path(cache.at("CMAKE_CXX_COMPILER_LAUNCHER").get<std::string>()).stem().string();
+    }
+    const auto local_display = "Local | " + os_label(os) + " " + family_label(family) + " (" + arch + ") | " +
+                               type + " [" + local_flags + "]";
+    const auto local_desc = "Local detected toolchain (" + local.at("compiler").get<std::string>() + ")";
+    Json configure{{"name", "local"}, {"displayName", local_display}, {"description", local_desc},
+        {"inherits", preset_family(os, family)}, {"condition", condition(os)},
+        {"cacheVariables", cache}, {"environment", env}};
+    if (os == "Windows") configure["architecture"] = {{"value", arch}, {"strategy", "external"}};
+    Json user{{"version", 6}, {"configurePresets", Json::array({configure})},
+        {"buildPresets", Json::array({{{"name", "local"}, {"displayName", local_display}, {"configurePreset", "local"}}})},
+        {"testPresets", Json::array({{{"name", "local"}, {"displayName", local_display}, {"configurePreset", "local"},
+            {"output", {{"outputOnFailure", true}}}, {"execution", {{"noTestsAction", "error"}}}}})}};
+    user["vendor"]["cmint/managed"] = "DO NOT EDIT: generated configuration is overwritten by cmint.";
+    Json settings{{"cmake.useCMakePresets", "always"}, {"cmake.configureOnOpen", false},
+        {"cmake.defaultConfigurePreset", "local"}, {"cmake.defaultBuildPreset", "local"},
+        {"cmake.defaultTestPreset", "local"},
+        {"cmake.copyCompileCommands", "${workspaceFolder}/compile_commands.json"},
+        {"C_Cpp.default.configurationProvider", "ms-vscode.cmake-tools"},
+        {"C_Cpp.default.compileCommands", "${workspaceFolder}/compile_commands.json"}};
+    Json tasks{{"version", "2.0.0"}, {"tasks", Json::array({
+        {{"label", "Configure active CMake preset"}, {"type", "cmake"}, {"command", "configure"},
+            {"hide", true}, {"problemMatcher", Json::array()}},
+        {{"label", "CMake configure"}, {"type", "process"}, {"command", "cmake"},
+            {"args", {"-E", "copy_if_different", "${command:cmake.buildDirectory}/compile_commands.json",
+                "${workspaceFolder}/compile_commands.json"}},
+            {"dependsOn", "Configure active CMake preset"},
+            {"problemMatcher", Json::array()}},
+        {{"label", "CMake build"}, {"type", "cmake"}, {"command", "build"},
+            {"dependsOn", "CMake configure"}, {"group", {{"kind", "build"}, {"isDefault", true}}},
+            {"problemMatcher", os == "Windows" ? "$msCompile" : "$gcc"}}
+    })}};
+    Json launch{{"version", "0.2.0"}, {"configurations", Json::array()}};
+    if (!c.at("apps").empty()) {
+        Json debug{{"name", "Debug selected CMake executable"}, {"request", "launch"},
+            {"program", "${command:cmake.launchTargetPath}"}, {"cwd", "${workspaceFolder}"},
+            {"args", Json::array()}, {"preLaunchTask", "CMake build"}};
+        if (os == "Windows") {
+            debug["type"] = "cppvsdbg";
+        } else if (os == "Darwin") {
+            debug["type"] = "lldb";
+            debug["env"] = {{"ASAN_OPTIONS", "detect_leaks=0"}};
+        } else {
+            debug["type"] = "cppdbg";
+            debug["MIMode"] = "gdb";
+            debug["environment"] = Json::array({{{"name", "ASAN_OPTIONS"}, {"value", "detect_leaks=0"}}});
+            debug["setupCommands"] = Json::array({{{"text", "-enable-pretty-printing"}, {"ignoreFailures", true}}});
+        }
+        launch["configurations"].push_back(debug);
+    }
+    Json extensions{{"recommendations", {"ms-vscode.cmake-tools", "ms-vscode.cpptools"}}};
+    if (os == "Darwin") extensions["recommendations"].push_back("vadimcn.vscode-lldb");
+    const auto warning = "// GENERATED BY cmint. DO NOT EDIT: changes will be overwritten.\n";
+    auto machine = local;
+    machine["$comment"] = "cmint local metadata. DO NOT EDIT OR DELETE. Machine-specific; Git-ignored.";
+    return {{"CMakeUserPresets.json", preset_text(user)}, {".cmint/local.json", json_text(machine)},
+        {".vscode/settings.json", warning + json_text(settings)}, {".vscode/tasks.json", warning + json_text(tasks)},
+        {".vscode/launch.json", warning + json_text(launch)}, {".vscode/extensions.json", warning + json_text(extensions)}};
+}
+
+Files render_seeds(const Json& c) {
+    const auto ns = c.at("namespace").get<std::string>();
+    const auto layout = c.at("layout").get<std::string>();
+    const auto h = header_extension(c), s = source_extension(c);
+    const auto guard_label = header_guard(c) == "pragma" ? "#pragma once" : "#ifndef/#define include guards";
+    Files seeds{
+        {".gitignore", "/build/\n/dist/\n/out/\n/vcpkg_installed/\n/vcpkg/\n/CMakeUserPresets.json\n"
+            "/compile_commands.json\n/.cmint/local.json\n/.cmint/local-state.json\n"
+            "/.cmint/lock/\n/.vscode/\n/.vs/\n/.cache/\n.DS_Store\n*.user\n"},
+        {".clang-format", "# C++ style: LLVM with four-space indentation.\n"
+            "BasedOnStyle: LLVM\nLanguage: Cpp\nStandard: Latest\n"
+            "IndentWidth: 4\nTabWidth: 4\nUseTab: Never\nColumnLimit: 100\n"
+            "BreakBeforeBraces: Attach\nNamespaceIndentation: None\nAccessModifierOffset: -4\n"
+            "PointerAlignment: Left\nReferenceAlignment: Pointer\nDerivePointerAlignment: false\n"
+            "AllowShortFunctionsOnASingleLine: Empty\nAllowShortIfStatementsOnASingleLine: Never\n"
+            "AllowShortLoopsOnASingleLine: false\nAllowShortBlocksOnASingleLine: Never\n"
+            "BinPackArguments: false\nBinPackParameters: false\n"
+            "SortIncludes: CaseSensitive\nIncludeBlocks: Regroup\n"
+            "IncludeCategories:\n  - Regex: '^\"'\n    Priority: 1\n"
+            "  - Regex: '^<'\n    Priority: 2\n"
+            "SpaceBeforeParens: ControlStatements\nSpacesInAngles: Never\n"
+            "FixNamespaceComments: true\nReflowComments: true\n"},
+        {".clang-tidy", "Checks: >-\n  -*,\n  clang-analyzer-*,\n  bugprone-*,\n"
+            "  -bugprone-exception-escape,\n  performance-*,\n"
+            "  portability-*,\n  modernize-use-nullptr,\n  modernize-use-override,\n"
+            "  modernize-use-equals-default,\n  readability-braces-around-statements\n"
+            "WarningsAsErrors: ''\nHeaderFilterRegex: '.*'\nFormatStyle: file\n"
+            "CheckOptions:\n  readability-braces-around-statements.ShortStatementLines: '0'\n"},
+        {".clangd", "CompileFlags:\n  CompilationDatabase: .\n"},
+        {"cmake/User.cmake", "# User-owned CMake extension point; cmint never overwrites this file.\n"
+            "# Included after generated targets for custom compile flags, install rules, or extra CMake logic.\n"
+            "# Prefer `cmint add file` to register regular project source files.\n"},
+        {"AGENTS.md", "# AGENTS.md\n\n"
+            "This C++ project is managed by `cmint` (standard CMake + Ninja + vcpkg).\n\n"
+            "## Rules\n\n"
+            "1. **Do not hand-edit managed build files**: never edit `CMakeLists.txt`, `CMakePresets.json`, "
+            "`vcpkg.json`, or anything under `.cmint/`. Put custom CMake logic in `cmake/User.cmake`.\n"
+            "2. **Inspect structure first**: run `cmint tree` (or `cmint tree --json`) before reading files.\n"
+            "3. **Use CLI mutations**: add/edit/remove dependencies, targets, kits, and tests with `--yes --json`:\n"
+            "   - `cmint deps add <port> --target <target> --yes --json`\n"
+            "   - `cmint add target|kit|test <name> --yes --json`\n"
+            "   - `cmint build` / `cmint test` / `cmint run`\n"
+            "4. **Sync manual source edits**: after adding or deleting C++ files directly, run "
+            "`cmint status --sync --yes --json`.\n"},
+        {"README.md", "# " + c.at("name").get<std::string>() + "\n\n"
+            "C++ project managed by **cmint** (CMake + Ninja + optional vcpkg).\n\n"
+            "- **Layout**: `" + layout + "` | **Standard**: `C++" + std::to_string(c.at("standard").get<int>()) +
+            "` | **Extensions**: `" + h + "` / `" + s + "` | **Header Guard**: `" + guard_label + "`\n\n"
+            R"(## Quick start
+
+Requires CMake 3.28+, Ninja, and a C++ compiler. Run commands from anywhere inside the
+project directory (or pass `-C <path>`):
+
+```sh
+# 1. Detect and configure this machine's compiler, build type, and optional ccache/sccache.
+cmint local
+# 2. Configure, sync compile_commands.json, and build.
+cmint build
+# 3. Build and run an executable target (pass program arguments after --).
+cmint run
+cmint run -- --help
+```
+
+Executables are built under `build/local/bin`. Useful daily commands:
+
+```sh
+cmint test                  # Configure, build, and run enabled CTest cases
+cmint status                # Check for untracked/missing files or unlinked dependencies
+cmint status --sync         # Register manually added files and prune missing entries
+cmint clean                 # Remove build/ and compile_commands.json (--all also cleans vcpkg_installed/)
+cmint install               # Build and install artifacts to dist/<project> (or --prefix <dir>)
+```
+
+## Architecture and dependency inspection
+
+```sh
+# Print the UML architecture and dependency diagram from project metadata.
+cmint tree
+# Include registered source files, or focus on a specific target / kit / file.
+cmint tree --files
+cmint tree --target <target>
+cmint tree --kit <kit>
+cmint tree --file <file>
+# Dump the ASCII diagram directly to a file, or export the relationship graph as JSON.
+cmint tree -o architecture-depmap.txt
+cmint tree --json
+```
+
+## Targets, kits, classes, and files
+
+```sh
+# Add a library (STATIC, SHARED, INTERFACE) or executable target interactively.
+cmint add target networking
+# Add a kit (module directory) or header-only template kit (--template).
+cmint add kit http
+# Add a class (PascalCase name -> snake_case files); --template creates header-only.
+cmint add class HttpClient
+# Rename a class, its files, include guard, and registered identifier references.
+cmint edit class HttpClient --name Client --yes
+# Rename a registered source file and update CMake and direct #includes.
+cmint edit file library)" + s + " --name greeting" + s + R"( --yes
+# Preview structural removals before writing changes.
+cmint remove class Client --dry-run
+```
+
+For scripted use, pass `--yes` along with `--type STATIC|SHARED|INTERFACE|EXECUTABLE`,
+`--target`, `--kit`, `--visibility public|internal`, `--template`, `--links`, `--scope`,
+`--defines`, `--add-define`, `--remove-define`, `--system-libs`, or `--warnings-as-errors`.
+Run `cmint <command> --help` for full option lists.
+
+- **Browse & filter**: `cmint list target|kit|class|file|test` supports `--filter TEXT`,
+  `--target NAME`, `--kit NAME`, `--page N`, `--all`, and `--json`.
+- **Interactive prompts**: lists show up to 12 rows per page (`/text` filters, `/` resets,
+  `n`/`p` pages, comma-separated items for multi-select, `-` clears, `q` cancels).
+- **Source style**: new headers inherit this project's `headerGuard` setting (`guard` for
+  `#ifndef/#define` or `pragma` for `#pragma once`). Switch it anytime for newly created
+  headers with `cmint set header-guard pragma` or `cmint set header-guard guard`.
+- **Safe renames**: rename or remove registered files, classes, kits, and targets via
+  `cmint edit` / `cmint remove` so CMake lists, `#include` paths, and `CMINT_*` include
+  guards stay synchronized. Class/namespace renames operate on identifier tokens in
+  registered sources (skipping comments, literals, and include paths); review `git diff`
+  after large refactors.
+
+## Managed tests
+
+```sh
+cmint set tests true        # Enable managed CTest targets
+cmint add test              # Add a unit test (libraries) or command test (executables)
+cmint list test             # List configured tests
+cmint edit test <name> --enabled false --timeout 60 --yes
+cmint edit test <name> --args '["--check","hello world"]' --yes
+cmint edit test <name> --enabled true --yes
+cmint test --name <name> --yes
+cmint test --select         # Pick one enabled test interactively
+cmint remove test <name> --dry-run
+```
+
+Libraries default to `--type unit` (a standalone runner executable in `tests/<name>/src`
+linked to the tested library). Executables default to `--type command` (runs the built
+binary and checks its exit status). Timeout is `1..86400` seconds (default `30`); `--args`
+takes a JSON string array (`[]` clears). Unit test runners are never installed.
+
+## Dependencies (vcpkg)
+
+```sh
+# Add a vcpkg port, link it to target(s)/kit(s), and install/configure automatically.
+cmint deps add fmt
+cmint deps add spdlog[fmt] --target <target> --scope PUBLIC
+# Inspect the dependency graph (supports --filter, --target, --kit, --json).
+cmint deps list
+# Interactively or directly edit target/kit links, visibility, features, or CMake mapping.
+cmint deps edit fmt
+# Remove a port and unlink it from all targets and kits.
+cmint deps remove fmt
+# Configure this machine's vcpkg checkout and pin its commit as the team baseline.
+cmint local --vcpkg-root /path/to/vcpkg
+cmint baseline
+```
+
+Use `--no-install` on `deps add/edit/remove` to update metadata without running CMake/vcpkg
+immediately. Use `--package` and `--targets` (plus `--mode CONFIG|MODULE`) for ports without
+a built-in CMake mapping, or `--package -` for a manifest-only dependency.
+
+## Formatting, linting, and local toolchain
+
+```sh
+cmint format                # Format registered sources with clang-format
+cmint format --check        # Verify formatting without modifying files
+cmint lint                  # Build local targets and analyze them with clang-tidy
+```
+
+Customize `.clang-format` and `.clang-tidy` as needed; `cmint lint` never modifies source
+files. Local toolchain options in `cmint local`:
+
+- `--build-type Debug|Release|RelWithDebInfo|MinSizeRel`
+- `--launcher auto|ccache|sccache|off` (compiler cache)
+- `--sanitizer none|address|thread` (Unix only, checked at configure time)
+- `--lto on|off` (opt-in and compiler-checked)
+
+## Metadata and ownership
+
+Commit `.cmint/project.json`, `.cmint/state.json`, `.cmint/README.md`, and
+`.cmint/cmake/` together. Do not manually edit or delete managed CMake, preset, or
+metadata files; manual edits to managed build files are overwritten on the next update.
+
+User-owned files (never overwritten by cmint): business source files, `README.md`,
+`cmake/User.cmake`, `.clang-format`, `.clang-tidy`, and `.clangd`.
+Machine-local files (`CMakeUserPresets.json`, `compile_commands.json`, `.cmint/local.json`,
+`.vscode/`) remain Git-ignored.
+
+## Editor and debugging
+
+Open the folder in VS Code, install the recommended extensions, and select the `local`
+CMake preset (run `cmint local --yes` if local files were skipped after cloning).
+F5 launches `cppvsdbg` on Windows, `CodeLLDB` on macOS, and `GDB` on Linux.
+`cmint configure`, `cmint build`, `cmint test`, and VS Code tasks keep root
+`compile_commands.json` synchronized for `.clangd` and IntelliSense. If using plain CMake
+directly, run `cmint sync` after configuring.
+)"}
+    };
+    if (layout == "app") {
+        seeds["src/main" + s] = "#include <iostream>\n\nint main() {\n"
+            "    std::cout << \"Hello from " + ns + "!\\n\";\n    return 0;\n}\n";
+    } else {
+        seeds["include/" + ns + "/library" + h] =
+            "#include <string_view>\n#include <" + ns + "/export" + h + ">\n\nnamespace " + ns +
+            " {\n" + upper(ns) + "_EXPORT std::string_view greeting() noexcept;\n}\n";
+        seeds["src/internal/message" + h] = "#include <string_view>\n\nnamespace " +
+            ns + "::detail {\ninline constexpr std::string_view message = \"Hello from " + ns + "!\";\n}\n";
+        seeds["src/library" + s] = "#include <" + ns + "/library" + h + ">\n#include \"internal/message" + h + "\"\n\nnamespace " +
+            ns + " {\nstd::string_view greeting() noexcept { return detail::message; }\n}\n";
+        if (c.at("tests").get<bool>() && (!c.contains("files") ||
+            std::any_of(c.at("files").begin(), c.at("files").end(), [&](const Json& f) {
+                return f.at("path") == "tests/smoke" + s;
+            })))
+            seeds["tests/smoke" + s] = "#include <" + ns + "/library" + h + ">\n\nint main() {\n"
+                "    return " + ns + "::greeting().empty() ? 1 : 0;\n}\n";
+    }
+    for (auto& [path, content] : seeds) {
+        if (path.ends_with(h))
+            content = guarded_header(c, path, content);
+        else if (path.ends_with(s))
+            content.insert(0, owned_source_banner());
+    }
+    if (c.contains("targets")) {
+        for (const auto& t : c.at("targets")) {
+            if (t.at("kind") != "EXECUTABLE" || t.value("test", false)) continue;
+            const auto dir = t.at("root").get<std::string>();
+            const auto path = (dir.empty() ? "" : dir + "/") + "src/main" + s;
+            seeds[path] = owned_source_banner() +
+                "#include <iostream>\n\nint main() {\n    std::cout << \"Hello!\\n\";\n    return 0;\n}\n";
+        }
+    }
+    return seeds;
+}
+}

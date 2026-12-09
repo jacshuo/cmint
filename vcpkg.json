@@ -1,0 +1,6 @@
+{
+  "name": "cmint",
+  "version-string": "0.1.0",
+  "builtin-baseline": "3cb3f66bb768e04b8af95737adaaec3b4a583842",
+  "dependencies": ["cli11", "nlohmann-json"]
+}

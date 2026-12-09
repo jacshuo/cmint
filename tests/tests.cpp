@@ -1,0 +1,616 @@
+#include "cmint/scaffold.hpp"
+
+#include <chrono>
+#include <fstream>
+#include <iostream>
+#include <sstream>
+#include <stdexcept>
+
+namespace {
+using namespace cmint;
+void check(bool value, const std::string& message) {
+    if (!value) throw std::runtime_error(message);
+}
+template<class Function>
+void rejects(Function operation, const std::string& expected) {
+    try {
+        operation();
+    } catch (const std::exception& error) {
+        check(std::string(error.what()).find(expected) != std::string::npos,
+              "Unexpected error: " + std::string(error.what()));
+        return;
+    }
+    throw std::runtime_error("Expected failure: " + expected);
+}
+void write(const fs::path& path, const std::string& content) {
+    std::ofstream output(path, std::ios::binary);
+    output << content;
+    if (!output) throw std::runtime_error("Test fixture write failed");
+}
+
+void interactive_choices() {
+    const auto session = [](const std::string& text, const auto& operation) {
+        std::istringstream input(text);
+        std::ostringstream output;
+        const auto old_state = std::cin.rdstate();
+        auto* old_in = std::cin.rdbuf(input.rdbuf());
+        auto* old_out = std::cout.rdbuf(output.rdbuf());
+        struct Restore {
+            std::streambuf *in, *out;
+            std::ios::iostate state;
+            ~Restore() {
+                std::cin.rdbuf(in);
+                std::cin.clear(state);
+                std::cout.rdbuf(out);
+            }
+        } restore{old_in, old_out, old_state};
+        operation();
+        return output.str();
+    };
+    session("/clang\n1\n", [] {
+        check(pick({"1", "2"}, "Toolchain", "", "1", false, {},
+                   {{"1", "MSVC"}, {"2", "Clang"}}) == "2",
+              "Filtered row number must select the displayed toolchain, not an unfiltered ID");
+    });
+    session("\n", [] {
+        check(pick({"n", "p"}, "Names", "", "n") == "n", "Default name must not trigger navigation");
+    });
+    const auto compact = session("23\n", [] {
+        check(pick({"17", "20", "23"}, "Standard") == "23", "Numeric values must remain usable");
+    });
+    check(compact.find("page 1/1") == std::string::npos &&
+          compact.find("matches") == std::string::npos &&
+          compact.find("n/p page") == std::string::npos &&
+          compact.find("/text to search") == std::string::npos,
+          "Single-page unfiltered picker should hide paging and search chrome");
+    std::vector<std::string> choices;
+    for (int i = 1; i <= 25; ++i) choices.push_back("item" + std::to_string(i));
+    const auto pages = session("n\np\nn\n999\n13,item2\n", [&] {
+        check(pick(choices, "Multiple", "", "-", true) == "item13,item2",
+              "Multi-selection must support current-page numbers and names from other pages");
+    });
+    check(pages.find("page 2/3") != std::string::npos &&
+          pages.find("n/p page") != std::string::npos &&
+          pages.find("/text to search") != std::string::npos &&
+          pages.find("Select a number") != std::string::npos,
+          "Paging and invalid-number feedback missing");
+    session("q\n", [] { rejects([] { confirm("Continue", true); }, "Cancelled"); });
+    session("", [] { rejects([] { pick({"one"}, "Empty input"); }, "Input ended"); });
+}
+
+void exercise(const fs::path& root) {
+    auto config = default_config("hello-world");
+    config.erase("headerExtension");
+    config.erase("sourceExtension");
+    config["tests"] = true;
+    validate_config(config);
+    auto invalid = config;
+    invalid["apps"] = {"../escape"};
+    rejects([&] { validate_config(invalid); }, "Invalid");
+    invalid = config;
+    invalid["namespace"] = "class";
+    rejects([&] { validate_config(invalid); }, "keyword");
+    invalid = config;
+    invalid["name"] = "con";
+    rejects([&] { validate_config(invalid); }, "Reserved");
+    rejects([&] { dependency("some-unknown-port"); }, "mapping");
+
+    auto dep = dependency("fmt[header-only]");
+    check(dep.at("features") == Json::array({"header-only"}), "Feature parsing");
+    config["vcpkg"] = true;
+    config["dependencies"].push_back(dep);
+    auto generated = render_shared(config);
+    auto manifest = Json::parse(generated.at("vcpkg.json"));
+    check(manifest.at("dependencies").at(0).at("name") == "fmt", "Manifest port");
+    check(generated.at(".cmint/cmake/Dependencies.cmake").find("fmt::fmt") != std::string::npos, "CMake link mapping");
+    config["dependencies"].push_back(dependency("zlib", "ZLIB", "ZLIB::ZLIB", "PUBLIC", "MODULE"));
+    generated = render_shared(config);
+    check(generated.at(".cmint/cmake/Dependencies.cmake").find("find_package(ZLIB MODULE REQUIRED)") != std::string::npos,
+          "MODULE package lookup");
+    check(generated.at(".cmint/cmake/PackageConfig.cmake.in").find("find_dependency(ZLIB MODULE)") != std::string::npos,
+          "Installed package must retain MODULE dependency lookup");
+    invalid = config;
+    invalid["dependencies"][0]["targets"] = {"fmt::fmt);file(REMOVE"};
+    rejects([&] { validate_config(invalid); }, "Invalid CMake");
+    {
+        auto graph_cfg = config;
+        initialize_structure(graph_cfg);
+        graph_cfg["kits"].push_back({{"name", "net"}, {"target", "hello_world_core"},
+            {"visibility", "public"}, {"namespace", "hello_world::net"},
+            {"depends", Json::array()}, {"packages", Json::array({"fmt"})}});
+        validate_config(graph_cfg);
+        const auto graph = render_dependency_graph(graph_cfg);
+        check(graph.find("fmt") != std::string::npos &&
+              graph.find("target: hello_world_core") != std::string::npos &&
+              graph.find("kit: net") != std::string::npos,
+              "ASCII dependency graph must include port, target and kit");
+        auto bad_kit = graph_cfg;
+        bad_kit["kits"][0]["packages"] = Json::array({"missing-port"});
+        rejects([&] { validate_config(bad_kit); }, "unknown dependency");
+        auto unlinked_kit = graph_cfg;
+        unlinked_kit["targets"][0]["links"] = Json::array();
+        unlinked_kit["targets"][0]["linkScopes"] = Json::object();
+        rejects([&] { validate_config(unlinked_kit); }, "to link fmt::fmt");
+    }
+
+    Json local{{"host", "Windows"}, {"family", "msvc"}, {"compiler", "C:/fake/cl.exe"},
+        {"architecture", "arm64"}, {"ninja", "C:/fake/ninja.exe"}, {"environment", Json::object()},
+        {"vcpkgRoot", "C:/vcpkg"}, {"triplet", ""}, {"buildType", "Debug"}, {"sanitizer", "none"}, {"lto", false}};
+    const auto local_files = render_local(config, local);
+    const auto user = Json::parse(local_files.at("CMakeUserPresets.json"));
+    check(user["configurePresets"][0]["cacheVariables"]["VCPKG_TARGET_TRIPLET"] == "arm64-windows",
+          "Native arm64 triplet");
+    check(user["configurePresets"][0]["architecture"]["value"] == "arm64", "Native preset architecture");
+    const auto settings = Json::parse(local_files.at(".vscode/settings.json"), nullptr, true, true);
+    check(settings.at("cmake.copyCompileCommands") == "${workspaceFolder}/compile_commands.json" &&
+          settings.at("C_Cpp.default.compileCommands") == settings.at("cmake.copyCompileCommands") &&
+          !settings.contains("clangd.arguments"),
+          "Editors must share the database copied from the active preset");
+    local["sanitizer"] = "thread";
+    rejects([&] { render_local(config, local); }, "Windows sanitizer");
+    local["sanitizer"] = "none";
+    local["triplet"] = "arm64-windows-static";
+    const auto static_user = Json::parse(render_local(config, local).at("CMakeUserPresets.json"));
+    check(static_user["configurePresets"][0]["cacheVariables"].contains("CMAKE_MSVC_RUNTIME_LIBRARY"),
+          "Static vcpkg triplet matches CRT");
+
+    config["vcpkg"] = false;
+    config["dependencies"] = Json::array();
+    save_project(root, config, Json::object(), true, true);
+    check(!fs::exists(root), "Dry-run must not create destination");
+    save_project(root, config, Json::object(), true, false);
+    const auto clangd = root / ".clangd";
+    const auto root_database = "CompileFlags:\n  CompilationDatabase: .\n";
+    check(read_text(clangd) == root_database, "New clangd configuration must use the project root");
+    write(clangd, "CompileFlags:\r\n  CompilationDatabase: build/local\r\n");
+    const auto source = root / "src/library.cpp";
+    const auto user_code = read_text(source) + "\n// User-owned code\n";
+    write(source, user_code);
+    config["standard"] = 20;
+    save_project(root, config, Json::object(), false, false);
+    check(read_text(clangd) == root_database, "Refresh must migrate the untouched legacy clangd config");
+    check(read_text(source) == user_code, "Source overwritten by reconfiguration");
+    check(read_text(root / ".cmint/cmake/targets/hello_world_core.cmake").find("cxx_std_20") != std::string::npos, "Standard not updated");
+    const auto custom_clangd = "CompileFlags:\n  CompilationDatabase: build/my-preset\n";
+    write(clangd, custom_clangd);
+    config["apps"] = {"client", "server"};
+    save_project(root, config, Json::object(), false, false);
+    check(read_text(clangd) == custom_clangd, "Refresh must preserve a customized clangd config");
+    check(fs::exists(root / "apps/client/src/main.cpp") && fs::exists(root / "apps/server/src/main.cpp"), "New app seeds");
+    check(fs::exists(root / "apps/hello-world/src/main.cpp"), "Old user source must remain");
+    check(!fs::exists(root / ".cmint/cmake/targets/hello-world.cmake"), "Old managed target must be removed");
+
+    config["tests"] = false;
+    save_project(root, config, Json::object(), false, false);
+    check(fs::exists(root / "tests/smoke.cpp") && !fs::exists(root / ".cmint/cmake/Tests.cmake"),
+          "Disabling tests must retain test source but remove managed target");
+    const auto old_state = read_text(root / ".cmint/state.json");
+    auto preview = config;
+    preview["version"] = "2.0.0";
+    save_project(root, preview, Json::object(), false, true);
+    check(read_text(root / ".cmint/state.json") == old_state, "Dry-run changed an existing project");
+
+    const auto machine_root = root / "machine-project";
+    save_project(machine_root, config, local, true, false);
+    write(machine_root / ".vscode/settings.json", "{ \"userSetting\": true }\n");
+    local["buildType"] = "Release";
+    save_project(machine_root, config, local, false, false);
+    check(read_text(machine_root / ".vscode/settings.json").find("userSetting") == std::string::npos,
+          "Managed settings must be regenerated");
+
+    write(root / "CMakeLists.txt", read_text(root / "CMakeLists.txt") + "# manual edit\n");
+    config["standard"] = 17;
+    save_project(root, config, Json::object(), false, false);
+    check(read_text(root / "CMakeLists.txt").find("# manual edit") == std::string::npos, "Managed edits must be overwritten");
+    check(read_text(source) == user_code, "Conflict damaged source");
+    check(!fs::exists(root / ".cmint/lock"), "Lock leaked after conflict");
+
+    const auto state = Json::parse(old_state);
+    write(root / "CMakeLists.txt", state["files"]["CMakeLists.txt"]);
+    config["vcpkg"] = true;
+    write(root / "vcpkg.json", "{}\n");
+    rejects([&] { save_project(root, config, Json::object(), false, false); }, "unowned");
+    fs::remove(root / "vcpkg.json");
+    auto corrupt = state;
+    corrupt["files"]["../escape.txt"] = "bad";
+    write(root / ".cmint/state.json", json_text(corrupt));
+    rejects([&] { save_project(root, config, Json::object(), false, false); }, "Unsafe managed path");
+    write(root / ".cmint/state.json", old_state);
+    fs::remove(root / "CMakeLists.txt");
+    save_project(root, config, Json::object(), false, false);
+    check(fs::exists(root / "CMakeLists.txt"), "Missing managed configuration must be regenerated");
+}
+
+void structure(const fs::path& root) {
+    auto c = default_config("demo");
+    c.erase("headerExtension");
+    c.erase("sourceExtension");
+    c["tests"] = true;
+    initialize_structure(c);
+    save_project(root, c, Json::object(), true, false);
+    auto command = [&](const std::string& action, const std::string& kind,
+                       const std::string& name, const Json& options = Json::object(), bool preview = false) {
+        structure_command(root, action, kind, name, options, true, preview);
+    };
+    const auto original = read_text(root / "src/library.cpp");
+    command("edit", "file", "src/library.cpp", {{"name", "src/greeting.cpp"}}, true);
+    check(read_text(root / "src/library.cpp") == original && !fs::exists(root / "src/greeting.cpp"),
+          "Rename dry run must not move business files");
+    command("edit", "file", "src/library.cpp", {{"name", "src/greeting.cpp"}});
+    command("edit", "file", "include/demo/library.hpp", {{"name", "include/demo/greeting.hpp"}});
+    command("edit", "file", "src/internal/message.hpp", {{"name", "src/internal/text.hpp"}});
+    check(read_text(root / "src/greeting.cpp").find("#include <demo/greeting.hpp>") != std::string::npos &&
+          read_text(root / "src/greeting.cpp").find("text.hpp") != std::string::npos, "Rename must rewrite resolved includes");
+    check(read_text(root / "tests/smoke.cpp").find("<demo/greeting.hpp>") != std::string::npos, "Smoke includes updated");
+    c = project_config(root);
+    save_project(root, c, Json::object(), false, false);
+    check(!fs::exists(root / "src/library.cpp") && !fs::exists(root / "include/demo/library.hpp"),
+          "Renamed seed files must not be recreated");
+    command("add", "target", "net", {{"type", "SHARED"}});
+    command("add", "kit", "http", {{"target", "net"}, {"visibility", "public"}});
+    check(read_text(root / "libraries/net/src/http/kit.cpp").find("kit.hpp") != std::string::npos,
+          "Ordinary kits need a registered implementation including their header");
+    command("add", "kit", "generic", {{"target", "demo"}, {"template", true}});
+    check(fs::exists(root / "apps/demo/src/generic/kit.hpp") &&
+          !fs::exists(root / "apps/demo/src/generic/kit.cpp"), "Template kit must remain header-only");
+    rejects([&] { command("edit", "kit", "generic", {{"visibility", "public"}}); }, "must be internal");
+    command("remove", "kit", "generic");
+    command("add", "class", "Request", {{"kit", "http"}});
+    command("add", "class", "Cache", {{"kit", "http"}, {"template", true}});
+    command("add", "kit", "storage", {{"target", "net"}, {"visibility", "internal"}});
+    command("add", "class", "Store", {{"kit", "storage"}});
+    command("edit", "kit", "storage", {{"visibility", "public"}});
+    check(read_text(root / "libraries/net/src/storage/kit.cpp").find("demo/net/storage/kit.hpp") != std::string::npos,
+          "Changing kit visibility must update its implementation include");
+    check(read_text(root / "libraries/net/include/demo/net/storage/store.hpp").find("class DEMO_NET_EXPORT Store") != std::string::npos,
+          "Promoting a kit must export ordinary library classes");
+    command("edit", "kit", "storage", {{"visibility", "internal"}});
+    check(read_text(root / "libraries/net/src/internal/storage/store.hpp").find("class DEMO_NET_EXPORT Store") == std::string::npos,
+          "Demoting a kit must remove its class exports");
+    command("edit", "kit", "http", {{"depends", "storage"}});
+    rejects([&] { command("edit", "kit", "storage", {{"depends", "http"}}); }, "cycle");
+    command("add", "kit", "client", {{"target", "demo"}, {"depends", "http"}});
+    rejects([&] { command("edit", "kit", "client", {{"depends", "storage"}}); }, "Internal kit");
+    rejects([&] { command("remove", "kit", "http"); }, "Unknown kit dependency");
+    command("remove", "kit", "client");
+    const auto header = root / "libraries/net/include/demo/net/http/cache.hpp";
+    check(read_text(header).find("template <typename T>") != std::string::npos &&
+          read_text(header).find("#ifndef CMINT_") != std::string::npos &&
+          read_text(header).find("Generated by cmint (user-owned source file)") != std::string::npos &&
+          read_text(header).find("/**") == 0 &&
+          !fs::exists(root / "libraries/net/src/http/cache.cpp"), "Template uses a guarded header with block banner");
+    {
+        auto pragma_cfg = default_config("pragma-demo");
+        pragma_cfg["headerGuard"] = "pragma";
+        initialize_structure(pragma_cfg);
+        validate_config(pragma_cfg);
+        const auto pragma_seeds = render_seeds(pragma_cfg);
+        const auto& lib_h = pragma_seeds.at("include/pragma_demo/library.hxx");
+        check(lib_h.find("#pragma once\n") != std::string::npos &&
+              lib_h.find("#ifndef CMINT_") == std::string::npos &&
+              lib_h.find("/**") == 0, "headerGuard=pragma generates #pragma once headers with block banner");
+        const auto& seed_readme = pragma_seeds.at("README.md");
+        check(seed_readme.find("cmint deps add fmt") != std::string::npos &&
+              seed_readme.find("cmint deps add . ") == std::string::npos &&
+              seed_readme.find("#pragma once") != std::string::npos &&
+              pragma_seeds.at(".gitignore").find("/dist/\n") != std::string::npos,
+              "Generated README and .gitignore reflect current CLI commands and install artifacts");
+        auto bad_guard = default_config("bad-guard");
+        bad_guard["headerGuard"] = "invalid";
+        rejects([&] { validate_config(bad_guard); }, "Unsupported headerGuard");
+    }
+    const auto request = root / "libraries/net/src/http/request.cpp";
+    write(request, read_text(request) + "\n// Request stays in comments\n"
+        "const char* description = \"Request\";\nconst char* raw = R\"tag(Request)tag\";\n"
+        "const auto unicode_raw = u8R\"tag(Request)tag\";\nconstexpr auto count = 1'000;\n");
+    command("edit", "class", "Request", {{"name", "HttpRequest"}});
+    const auto renamed = read_text(root / "libraries/net/src/http/http_request.cpp");
+    check(renamed.find("HttpRequest::HttpRequest()") != std::string::npos &&
+          renamed.find("// Request stays") != std::string::npos &&
+          renamed.find("u8R\"tag(Request)tag\"") != std::string::npos &&
+          renamed.find("1'000") != std::string::npos, "Class rename must preserve comments and literals");
+    command("edit", "kit", "http", {{"name", "transport"}, {"namespace", "demo::net::transport"}});
+    check(fs::exists(root / "libraries/net/include/demo/net/transport/http_request.hpp") &&
+          !fs::exists(root / "libraries/net/src/http/http_request.cpp"), "Kit rename moves owned files");
+    check(read_text(root / "libraries/net/src/transport/http_request.cpp").find("namespace demo::net::transport") != std::string::npos,
+          "Kit namespace rename updates business code");
+    check(read_text(root / "libraries/net/src/transport/kit.cpp").find("namespace demo::net::transport") != std::string::npos,
+          "Kit rename must move and rewrite its implementation");
+    command("edit", "target", "demo", {{"links", "net,demo_core"}});
+    rejects([&] { command("remove", "target", "net"); }, "still linked");
+    command("edit", "target", "net", {{"links", "demo_core"}});
+    const auto state = read_text(root / ".cmint/state.json");
+    rejects([&] { command("edit", "target", "demo_core", {{"links", "net"}}); }, "cycle");
+    check(read_text(root / ".cmint/state.json") == state, "Invalid dependency edit changed database");
+    rejects([&] { command("add", "file", "../outside.cpp", {{"target", "demo_core"}}); }, "Source path");
+    rejects([&] { command("edit", "file", "src/greeting.cpp", {{"name", "src/internal/text.hpp"}}); }, "role");
+    command("remove", "class", "Cache");
+    check(!fs::exists(root / "libraries/net/include/demo/net/transport/cache.hpp"), "Class removal deletes its header");
+    command("edit", "target", "demo", {{"links", "demo_core"}});
+    command("remove", "target", "net");
+    check(!fs::exists(root / "libraries/net/src/transport/http_request.cpp"), "Target removal deletes registered sources");
+    c = project_config(root);
+    save_project(root, c, Json::object(), false, false);
+    check(!fs::exists(root / "libraries/net/include/demo/net/transport/cache.hpp"), "Deleted class must stay deleted");
+    write(root / ".cmint/project.json", "manually corrupted");
+    check(project_config(root).at("name") == "demo", "Read authoritative registry from snapshot");
+    save_project(root, c, Json::object(), false, false);
+    check(read_json(root / ".cmint/project.json").at("name") == "demo", "Metadata view regenerated");
+    const auto greeting = read_text(root / "src/greeting.cpp");
+    write(root / "src/greeting.cpp", greeting + "// concurrent business edit\n");
+    rejects([&] {
+        save_project(root, c, Json::object(), false, false,
+            FileChanges{{"src/greeting.cpp", std::string("stale replacement")}},
+            FileChanges{{"src/greeting.cpp", greeting}}, c);
+    }, "Source changed during");
+    check(read_text(root / "src/greeting.cpp").find("concurrent business edit") != std::string::npos,
+          "A stale source operation must not overwrite newly saved business code");
+    command("add", "file", "include/demo/only_test.hpp",
+            {{"target", "demo_core"}, {"visibility", "public"}});
+    const auto smoke = read_text(root / "tests/smoke.cpp");
+    write(root / "tests/smoke.cpp", "#include <demo/only_test.hpp>\n" + smoke);
+    const auto before_removal = read_text(root / ".cmint/state.json");
+    rejects([&] { command("remove", "file", "include/demo/only_test.hpp"); },
+            "Source still includes a file being removed: tests/smoke.cpp");
+    check(fs::exists(root / "include/demo/only_test.hpp") &&
+          read_text(root / ".cmint/state.json") == before_removal,
+          "Rejected test-header removal must preserve both source and registry");
+    write(root / "tests/smoke.cpp", smoke);
+    command("remove", "file", "include/demo/only_test.hpp");
+}
+
+void compile_database(const fs::path& root) {
+    fs::create_directories(root / "build/local");
+    const auto source = root / "build/local/compile_commands.json";
+    const auto destination = root / "compile_commands.json";
+    const Json entry{{"directory", root.generic_string()}, {"file", "main.cpp"},
+                     {"command", "c++ -c main.cpp"}};
+    write(source, json_text(Json::array({entry})));
+    sync_compile_commands(root);
+    const auto good = read_text(destination);
+    for (const auto& invalid : std::vector<Json>{
+             Json::array(), Json::object(), Json::array({Json::object()}),
+             Json::array({{{"directory", "."}, {"file", "main.cpp"}, {"arguments", {17}}}}),
+             Json::array({{{"directory", "."}, {"file", "main.cpp"}, {"command", ""}}})}) {
+        write(source, json_text(invalid));
+        rejects([&] { sync_compile_commands(root); }, "invalid compile database");
+        check(read_text(destination) == good, "Invalid database must not replace the usable editor database");
+    }
+    auto arguments = entry;
+    arguments.erase("command");
+    arguments["arguments"] = {"c++", "-c", "main.cpp", "-DVALUE="};
+    write(source, json_text(Json::array({arguments})));
+    sync_compile_commands(root);
+    check(read_json(destination).at(0).at("arguments") == arguments.at("arguments"),
+          "Argument-array compilation databases must remain supported");
+}
+
+void managed_tests(const fs::path &root) {
+    auto c = default_config("demo");
+    save_project(root, c, Json::object(), true, false);
+    auto command = [&](const std::string &action, const std::string &entity, const std::string &name,
+                       const Json &options = Json::object(), bool preview = false) {
+        structure_command(root, action, entity, name, options, true, preview);
+    };
+    const auto original = read_text(root / ".cmint/state.json");
+    command("add", "test", "core-check", {{"target", "demo_core"}}, true);
+    check(read_text(root / ".cmint/state.json") == original && !fs::exists(root / "tests"),
+          "Test preview must not modify the project");
+    command("add", "test", "core-check", {{"target", "demo_core"}});
+    command("add", "test", "app-check", {{"target", "demo"}});
+    c = project_config(root);
+    check(c.at("apps") == Json::array({"demo"}) && c.at("testCases").size() == 2 && c.at("tests") == true,
+          "Tests must not become application targets or create extra smoke tests");
+    command("add", "kit", "fixtures", {{"target", "core-check"}});
+    command("add", "file", "helper.cxx", {{"target", "core-check"}});
+    const auto business = std::string("#include \"fixtures/kit.hxx\"\nint main() { return 0; }\n");
+    write(root / "tests/core-check/src/main.cxx", business);
+    command("edit", "file", "tests/core-check/src/main.cxx", {{"name", "checks.cxx"}});
+    command("edit", "test", "core-check",
+            {{"name", "renamed"},
+             {"enabled", "false"},
+             {"args", "[\"hello world\", \"${literal}\", \"a;b\"]"},
+             {"timeout", "45"}});
+    check(read_text(root / "tests/renamed/src/checks.cxx") == business &&
+              !fs::exists(root / "tests/core-check/src/checks.cxx") &&
+              fs::exists(root / "tests/renamed/src/fixtures/kit.hxx"),
+          "Test rename must move owned files/kits and preserve business contents");
+    c = project_config(root);
+    const auto generated = render_shared(c);
+    check(generated.at(".cmint/cmake/Tests.cmake").find("TIMEOUT 45 DISABLED TRUE") != std::string::npos &&
+              generated.at(".cmint/cmake/targets/renamed.cmake").find("install(") == std::string::npos,
+          "Test properties must be generated and test runners must not be installed");
+    const auto before = read_text(root / ".cmint/state.json");
+    rejects([&] { command("add", "test", "app-check", {{"target", "demo"}}); }, "duplicate test");
+    rejects([&] { command("edit", "test", "renamed", {{"timeout", "0"}}); }, "timeout");
+    rejects([&] { command("edit", "test", "renamed", {{"args", "[17]"}}); }, "string array");
+    rejects([&] { command("edit", "test", "renamed", {{"args", "[\"$<CONFIG>\"]"}}); },
+            "generator expressions");
+    rejects([&] { command("edit", "test", "app-check", {{"target", "demo_core"}}); }, "Invalid selection");
+    rejects([&] { command("edit", "test", "renamed", {{"links", "-"}}); }, "must link");
+    rejects([&] { command("remove", "target", "demo"); }, "still has test");
+    rejects([&] { command("remove", "target", "renamed"); }, "manage a test runner");
+    check(read_text(root / ".cmint/state.json") == before, "Rejected test edits must be atomic");
+    command("edit", "target", "demo", {{"name", "client"}});
+    check(project_config(root).at("testCases").at(1).at("target") == "client",
+          "Target renames must update command tests");
+    command("add", "target", "other");
+    command("add", "kit", "shared-fixtures", {{"target", "demo_core"}, {"visibility", "public"}});
+    command("edit", "kit", "fixtures", {{"depends", "shared-fixtures"}});
+    command("edit", "test", "renamed", {{"target", "other"}, {"links", "other,demo_core"}});
+    c = project_config(root);
+    c["tests"] = false;
+    save_project(root, c, Json::object(), false, false);
+    check(fs::exists(root / "tests/renamed/src/checks.cxx") &&
+              !fs::exists(root / ".cmint/cmake/Tests.cmake"),
+          "Disabling tests must preserve their sources");
+    rejects([&] { command("remove", "target", "other"); }, "still has test");
+    command("remove", "test", "renamed");
+    command("remove", "test", "app-check");
+    c = project_config(root);
+    c["tests"] = true;
+    save_project(root, c, Json::object(), false, false);
+    check(c.at("testCases").empty() && !fs::exists(root / "tests/renamed/src/checks.cxx") &&
+              !fs::exists(root / "tests/smoke.cxx"),
+          "Deleted tests must not be seeded again");
+
+    // Load a pre-registry schema-2 snapshot without moving or replacing its smoke source.
+    const auto legacy = root / "legacy";
+    c = default_config("legacy");
+    c["tests"] = true;
+    save_project(legacy, c, Json::object(), true, false);
+    auto state = read_json(legacy / ".cmint/state.json");
+    auto metadata = Json::parse(state.at("files").at(".cmint/project.json").get<std::string>());
+    metadata.erase("testCases");
+    metadata["targets"].erase(metadata["targets"].end() - 1);
+    metadata["files"].erase(metadata["files"].end() - 1);
+    state["files"][".cmint/project.json"] = json_text(metadata);
+    write(legacy / ".cmint/state.json", json_text(state));
+    const auto smoke = read_text(legacy / "tests/smoke.cxx") + "// keep custom check\n";
+    write(legacy / "tests/smoke.cxx", smoke);
+    c = project_config(legacy);
+    check(c.at("testCases").at(0).at("runner") == "legacy_tests",
+          "Legacy smoke must enter the test registry");
+    save_project(legacy, c, Json::object(), false, false);
+    check(read_text(legacy / "tests/smoke.cxx") == smoke, "Migration must preserve test content");
+    structure_command(legacy, "edit", "file", "tests/smoke.cxx", {{"name", "checks.cxx"}}, true, false);
+    structure_command(legacy, "edit", "test", "smoke", {{"name", "legacy-check"}}, true, false);
+    check(read_text(legacy / "tests/legacy-check/src/checks.cxx") == smoke &&
+              !fs::exists(legacy / "tests/smoke.cxx"),
+          "Legacy smoke rename must not recreate its old file");
+}
+
+void ergonomics_and_toolchain(const fs::path& root) {
+    // 1. Toolchain discovery must exclude compiler cache wrappers (ccache/sccache).
+    for (const auto& tool : discover_toolchains()) {
+        auto lower = tool.compiler;
+        std::transform(lower.begin(), lower.end(), lower.begin(),
+                       [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
+        check(lower.find("ccache") == std::string::npos && lower.find("sccache") == std::string::npos,
+              "Compiler discovery must not pick a cache wrapper: " + tool.compiler);
+    }
+
+    // 2. Local preset launcher validation.
+    auto cfg = default_config("ergo");
+    Json local{{"host", "Linux"}, {"family", "gcc"}, {"compiler", "/usr/bin/g++"},
+               {"architecture", "x64"}, {"ninja", "/usr/bin/ninja"}, {"environment", Json::object()},
+               {"vcpkgRoot", ""}, {"triplet", ""}, {"buildType", "Debug"},
+               {"sanitizer", "none"}, {"lto", false}, {"launcher", "bogus-launcher"}};
+    rejects([&] { render_local(cfg, local); }, "Unsupported compiler launcher");
+    local["launcher"] = "off";
+    const auto off_presets = Json::parse(render_local(cfg, local).at("CMakeUserPresets.json"));
+    check(!off_presets["configurePresets"][0]["cacheVariables"].contains("CMAKE_CXX_COMPILER_LAUNCHER"),
+          "Disabled launcher must not emit CMAKE_CXX_COMPILER_LAUNCHER");
+    const auto local_display = off_presets["configurePresets"][0].at("displayName").get<std::string>();
+    check(local_display.find("Linux GCC (x64)") != std::string::npos &&
+              local_display.find("[No Sanitizer]") != std::string::npos &&
+              off_presets["buildPresets"][0].at("displayName") == local_display &&
+              off_presets["testPresets"][0].at("displayName") == local_display,
+          "Local preset displayName must clearly show platform, compiler, and sanitizer state: " + local_display);
+    local["sanitizer"] = "address";
+    local["lto"] = true;
+    const auto asan_presets = Json::parse(render_local(cfg, local).at("CMakeUserPresets.json"));
+    check(asan_presets["configurePresets"][0].at("displayName").get<std::string>().find("[ASan + UBSan, LTO]") != std::string::npos,
+          "Local ASan+LTO displayName mismatch");
+    const auto shared_presets = Json::parse(render_shared(cfg).at("CMakePresets.json"));
+    bool saw_no_san = false, saw_asan = false, saw_tsan = false;
+    for (const auto& p : shared_presets.at("configurePresets")) {
+        if (p.value("hidden", false)) continue;
+        const auto disp = p.at("displayName").get<std::string>();
+        if (disp.find("[No Sanitizer]") != std::string::npos) saw_no_san = true;
+        if (disp.find("[ASan + UBSan]") != std::string::npos) saw_asan = true;
+        if (disp.find("[TSan]") != std::string::npos) saw_tsan = true;
+    }
+    check(saw_no_san && saw_asan && saw_tsan, "Shared presets must clearly distinguish No Sanitizer, ASan + UBSan, and TSan");
+
+    // 3. Upward project root discovery from nested directories and source files.
+    save_project(root, cfg, Json::object(), true, false);
+    const auto nested = root / "apps/ergo/src";
+    check(resolve_project_root(nested) == root, "Must resolve project root from nested subdirectory");
+    check(resolve_project_root(nested / "main.cxx") == root, "Must resolve project root from source file");
+    const auto broken_child = root / "broken-child";
+    fs::create_directories(broken_child / ".cmint");
+    check(resolve_project_root(broken_child) == broken_child,
+          "Broken .cmint directory must not silently walk up to a parent project");
+    fs::remove_all(broken_child);
+
+    // 4. clean_project (dry-run, default clean, --all clean, idempotent).
+    fs::create_directories(root / "build/local");
+    fs::create_directories(root / "vcpkg_installed/arm64-osx");
+    write(root / "build/local/artifact.o", "obj");
+    write(root / "compile_commands.json", "[]");
+    write(root / "vcpkg_installed/arm64-osx/marker.txt", "pkg");
+    clean_project(nested, false, true);
+    check(fs::exists(root / "build/local/artifact.o") && fs::exists(root / "compile_commands.json"),
+          "clean --dry-run must not delete files");
+    clean_project(nested, false, false);
+    check(!fs::exists(root / "build") && !fs::exists(root / "compile_commands.json") &&
+              fs::exists(root / "vcpkg_installed/arm64-osx/marker.txt"),
+          "Default clean must remove build/ and compile_commands.json while preserving vcpkg_installed/");
+    clean_project(nested, true, false);
+    check(!fs::exists(root / "vcpkg_installed"), "clean --all must remove vcpkg_installed/");
+    clean_project(root, true, false);
+
+    // 5. INTERFACE target, target defines, platform systemLibs, warningsAsErrors, and injection guards.
+    structure_command(root, "add", "target", "hdrkit",
+                      {{"type", "INTERFACE"}, {"defines", "HDR_ENABLED=1"},
+                       {"systemLibs", "win:ws2_32,linux:pthread,framework:Foundation"}}, true, false);
+    const auto hdr_cmake = read_text(root / ".cmint/cmake/targets/hdrkit.cmake");
+    check(hdr_cmake.find("add_library(hdrkit INTERFACE)") != std::string::npos &&
+              hdr_cmake.find("target_compile_definitions(hdrkit INTERFACE \"HDR_ENABLED=1\")") != std::string::npos &&
+              hdr_cmake.find("if(WIN32)") != std::string::npos &&
+              hdr_cmake.find("if(UNIX AND NOT APPLE)") != std::string::npos &&
+              hdr_cmake.find("-framework Foundation") != std::string::npos &&
+              hdr_cmake.find("generate_export_header") == std::string::npos,
+          "INTERFACE target CMake generation mismatch:\n" + hdr_cmake);
+    structure_command(root, "edit", "target", "ergo_core",
+                      {{"defines", "CORE_FLAG=7"}, {"scope", "PUBLIC"},
+                       {"warningsAsErrors", "true"}}, true, false);
+    const auto core_cmake = read_text(root / ".cmint/cmake/targets/ergo_core.cmake");
+    check(core_cmake.find("target_compile_definitions(ergo_core PUBLIC \"CORE_FLAG=7\")") != std::string::npos &&
+              core_cmake.find("-Werror") != std::string::npos &&
+              core_cmake.find("/WX") != std::string::npos,
+          "Target defines or warnings-as-errors missing:\n" + core_cmake);
+    auto bad_cfg = project_config(root);
+    bad_cfg["targets"][0]["defines"] = Json::array({"BAD);file(REMOVE"});
+    rejects([&] { validate_config(bad_cfg); }, "Invalid or duplicate target define");
+    bad_cfg = project_config(root);
+    bad_cfg["targets"][0]["systemLibs"] = Json::array({"bad;rm"});
+    rejects([&] { validate_config(bad_cfg); }, "Invalid or duplicate system library");
+
+    // 6. status --sync detects untracked IDE-created files and missing deleted files.
+    const auto ide_file = root / "apps/ergo/src/ide_helper.cxx";
+    write(ide_file, "int ide_helper() { return 1; }\n");
+    status_command(root, true, true, false, false);
+    auto synced = project_config(root);
+    check(std::any_of(synced.at("files").begin(), synced.at("files").end(),
+                      [](const Json& f) { return f.at("path") == "apps/ergo/src/ide_helper.cxx"; }),
+          "status --sync did not register untracked source file");
+    fs::remove(ide_file);
+    status_command(root, true, true, false, false);
+    synced = project_config(root);
+    check(std::none_of(synced.at("files").begin(), synced.at("files").end(),
+                       [](const Json& f) { return f.at("path") == "apps/ergo/src/ide_helper.cxx"; }),
+          "status --sync did not prune missing source file");
+}
+}
+
+int main() {
+    const auto token = std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+    // macOS temp paths may start with /var, a system symlink to /private/var.
+    const auto root = fs::canonical(fs::temp_directory_path()) / ("cmint-test-" + token);
+    try {
+        interactive_choices();
+        exercise(root);
+        structure(root / "structure");
+        managed_tests(root / "managed-tests");
+        compile_database(root / "database");
+        ergonomics_and_toolchain(root / "ergonomics");
+        fs::remove_all(root);
+        std::cout << "All cmint tests passed\n";
+        return 0;
+    } catch (const std::exception& error) {
+        std::cerr << error.what() << "\nTest fixture retained for diagnosis: " << root << '\n';
+        return 1;
+    }
+}

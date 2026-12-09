@@ -1,0 +1,11 @@
+/build/
+/out/
+/dist/
+/vcpkg_installed/
+/CMakeUserPresets.json
+/compile_commands.json
+/.vs/
+/.cache/
+*.user
+*-depmap.txt
+.DS_Store

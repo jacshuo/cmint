@@ -1,0 +1,119 @@
+#pragma once
+
+#include <filesystem>
+#include <functional>
+#include <map>
+#include <optional>
+#include <stdexcept>
+#include <string>
+#include <vector>
+#include <nlohmann/json.hpp>
+
+namespace cmint {
+namespace fs = std::filesystem;
+using Json = nlohmann::json;
+using Files = std::map<std::string, std::string>;
+using FileChanges = std::map<std::string, std::optional<std::string>>;
+
+struct ProcessResult {
+    int code;
+    std::string output;
+};
+
+struct Toolchain {
+    std::string id;
+    std::string family;
+    std::string compiler;
+    std::string version;
+    std::string architecture;
+    std::string setup;
+    std::string ninja;
+};
+
+std::string host_os();
+std::string host_arch();
+std::string environment(const std::string& name);
+ProcessResult run(const std::vector<std::string>& arguments, const fs::path& cwd = {});
+fs::path find_program(const std::string& name);
+std::string find_compiler_launcher();
+std::vector<Toolchain> discover_toolchains();
+Json select_local(const std::vector<Toolchain>& tools, const std::string& id = "");
+void doctor();
+
+std::string read_text(const fs::path& path);
+fs::path resolve_project_root(const fs::path& start);
+fs::path project_path(const fs::path& root, const std::string& name);
+Json read_json(const fs::path& path);
+Json project_config(const fs::path& root);
+Json local_config(const fs::path& root);
+std::string json_text(const Json& value);
+Json default_config(const std::string& name);
+std::string header_extension(const Json& config);
+std::string source_extension(const Json& config);
+std::string header_guard(const Json& config);
+void validate_config(const Json& config);
+Json dependency(const std::string& port, const std::string& package = "",
+                const std::string& targets = "", const std::string& scope = "PRIVATE",
+                const std::string& mode = "CONFIG");
+std::optional<std::pair<std::string, std::string>> known_dependency_mapping(const std::string& port);
+std::vector<std::string> split(const std::string& text, char delimiter);
+std::string trim(std::string text);
+class InputCancelled : public std::runtime_error {
+public:
+    using std::runtime_error::runtime_error;
+};
+using InputValidator = std::function<void(const std::string&)>;
+std::string search_key(std::string text);
+std::vector<std::string> matching(const std::vector<std::string>& items, const std::string& query,
+                                  bool exact_first);
+std::string pick(const std::vector<std::string>& items, const std::string& title,
+                 std::string query = "", const std::string& fallback = "",
+                 bool multiple = false, const InputValidator& validate = {},
+                 const std::map<std::string, std::string>& details = {});
+std::string input_value(const std::string& title, const std::string& fallback,
+                        const std::vector<std::string>& choices = {},
+                        const InputValidator& validate = {}, bool multiple = false,
+                        const std::optional<std::string>& initial = std::nullopt, bool yes = false,
+                        const std::map<std::string, std::string>& details = {});
+std::string prompt(const std::string& label, const std::string& fallback);
+bool confirm(const std::string& label, bool fallback);
+Json wizard(Json config, bool editing);
+
+void initialize_structure(Json& config);
+void validate_structure(const Json& config);
+Files render_structure(const Json& config);
+void reconcile_structure(Json& config);
+void structure_command(const fs::path& root, const std::string& action,
+                       const std::string& entity, const std::string& name,
+                       const Json& options, bool yes, bool dry_run);
+void status_command(const fs::path& root, bool sync, bool yes, bool dry_run, bool json_output);
+void deps_command(const fs::path& root, const std::string& action,
+                  const std::string& port, const Json& options,
+                  bool yes, bool dry_run);
+void tree_command(const fs::path& root, const Json& options);
+std::string render_dependency_graph(const Json& config, const std::string& filter_port = "");
+std::string normalize_source_path(std::string path);
+std::string source_guard(const std::string& path);
+std::string owned_source_banner();
+std::string guarded_header(const Json& config, const std::string& path, const std::string& content);
+
+Files render_shared(const Json& config);
+Files render_local(const Json& config, const Json& local);
+Files render_seeds(const Json& config);
+
+void begin_change_tracking();
+std::vector<std::string> end_change_tracking();
+void record_changed_file(const std::string& path);
+
+void save_project(const fs::path& root, const Json& config, const Json& local,
+                  bool creating, bool dry_run, const FileChanges& source_changes = {},
+                  const FileChanges& expected_sources = {}, const Json& expected_config = Json::object(),
+                  bool skip_agents_seed = false);
+void sync_compile_commands(const fs::path& root);
+void configure_project(const fs::path& root, bool build, bool test, const std::string& test_name = "");
+int run_project(const fs::path& root, const std::string& target_query,
+                const std::vector<std::string>& args, bool no_build, bool yes);
+void clean_project(const fs::path& root, bool all, bool dry_run);
+void install_project(const fs::path& root, const std::string& prefix, bool no_build);
+void eject_project(const fs::path& root, bool yes, bool dry_run);
+}
