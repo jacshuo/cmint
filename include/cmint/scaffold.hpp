@@ -90,6 +90,12 @@ void status_command(const fs::path& root, bool sync, bool yes, bool dry_run, boo
 void deps_command(const fs::path& root, const std::string& action,
                   const std::string& port, const Json& options,
                   bool yes, bool dry_run);
+void vendor_command(const fs::path& root, const std::string& action,
+                    const std::string& name, const Json& options,
+                    bool yes, bool dry_run);
+void validate_vendors(const Json& config);
+std::string render_vendors(const Json& config);
+std::string render_vendor_graph(const Json& config, const std::string& filter_name = "");
 void tree_command(const fs::path& root, const Json& options);
 std::string render_dependency_graph(const Json& config, const std::string& filter_port = "");
 std::string normalize_source_path(std::string path);

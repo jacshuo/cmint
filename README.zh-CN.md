@@ -46,9 +46,12 @@ cmake --preset local && cmake --build --preset local
 
 ### 核心特性
 
-- **零锁死一键脱离（`cmint eject`）**：底层生成标准 `CMakeLists.txt`、`CMakePresets.json`、`vcpkg.json` 并保留 `cmake/User.cmake` 扩展点；随时执行 `cmint eject --yes` 可将托管模块迁回 `cmake/` 并删除 `.cmint/`，脱离后依然可直接 `cmake --preset` 编译、运行 `ctest` 并 `cmake --install` 导出 `Config.cmake`。
-- **Human-first, Agent-ready**：人用时提供可搜索分页交互向导与 ASCII UML 依赖图（`cmint tree`）；给 Copilot / Cursor / Claude Code 等 AI Agent 用时，提供 `--yes`、`--dry-run`、统一 `--json` 成功/错误契约、原子回滚，并在 `cmint new` 时默认生成精简 `AGENTS.md`（可用 `--no-agents` 跳过）。
-- **直击 C++ 中后期治理痛点**：自动读取 vcpkg `usage` 文件推导 CMake 映射、测试专用依赖严格隔离不污染导出 `Config.cmake`、本机配置（ASan/TSan/LTO/ccache）与团队配置分离、`cmint status --sync` 一键对齐 IDE 文件漂移。
+- **零锁死一键脱离（`cmint eject`）**：底层生成标准 `CMakeLists.txt`、`CMakePresets.json`、`vcpkg.json` 与 `Vendors.cmake` 并保留 `cmake/User.cmake` 扩展点；随时执行 `cmint eject --yes` 可将全部托管模块迁回 `cmake/` 并删除 `.cmint/`，脱离后依然可直接 `cmake --preset` 编译、运行 `ctest` 并 `cmake --install` 导出 `Config.cmake`。
+- **双轨外部依赖清晰分层（`deps` vs `vendor`）**：
+  - **`cmint deps`**：专管 **vcpkg 包管理器依赖**（声明式 `vcpkg.json` + `find_package`，自动探测 `usage` 映射，测试专属依赖严格隔离不污染导出包）。
+  - **`cmint vendor`**：专管 **本地/预编译外部库**（完全不依赖 vcpkg；支持同事交付的 `.dll`/`.lib`/`.so`/`.dylib`/`.a` + 头文件、本地纯头文件 SDK、以及自带 `CMakeLists.txt` 的本地源码子目录，自动配置 `POST_BUILD` 动态库拷贝与 `install` 规则）。
+- **Human-first, Agent-ready**：人用时，所有多选项操作均提供带默认值的可搜索分页交互向导与 ASCII UML 依赖图（`cmint tree`）；给 Copilot / Cursor / Claude Code 等 AI Agent 用时，提供与向导结果完全一致的 `--yes`、`--dry-run`、统一 `--json` 成功/错误契约、原子回滚，并在 `cmint new` 时默认生成精简 `AGENTS.md`（可用 `--no-agents` 跳过）。
+- **直击 C++ 中后期治理痛点**：支持 `.tpp`/`.inl`/`.ipp` 模板实现分离、持久化模板 kit、条件/字符串编译宏、库级自动生成 `<prefix>/version.<ext>` 配置头、本机配置（ASan/TSan/LTO/ccache）与团队配置分离、`cmint status --sync` 一键对齐 IDE 文件漂移。
 - **零路径心智与事务化安全**：像 `git`/`cargo` 一样在任意子目录直接执行，所有写入均支持原子替换、失败自动回滚、并发锁与 symlink/junction 防护。
 
 ---
@@ -62,14 +65,15 @@ cmake --preset local && cmake --build --preset local
   - [3. 修改工程共享配置与团队依赖基线（`set` / `edit` / `baseline`）](#3-修改工程共享配置与团队依赖基线set--edit--baseline)
   - [4. 清理产物、安装与一键脱离（`clean` / `install` / `eject`）](#4-清理产物安装与一键脱离clean--install--eject)
 - **中频（按迭代 / 按模块演进）**
-  - [5. 第三方依赖全托管（`deps add` / `edit` / `list` / `remove`）](#5-第三方依赖全托管deps-add--edit--list--remove)
-  - [6. 工程结构演进：target、kit、class、file 与安全重构](#6-工程结构演进targetkitclassfile-与安全重构)
-  - [7. 架构关系图、托管边界与 `cmake/User.cmake`](#7-架构关系图托管边界与-cmakeusercmake)
+  - [5. vcpkg 包依赖托管（`deps add` / `edit` / `list` / `remove`）](#5-vcpkg-包依赖托管deps-add--edit--list--remove)
+  - [6. 本地与预编译外部库托管（`vendor add` / `edit` / `list` / `remove`）](#6-本地与预编译外部库托管vendor-add--edit--list--remove)
+  - [7. 工程结构演进：target、kit、class、file 与安全重构](#7-工程结构演进targetkitclassfile-与安全重构)
+  - [8. 架构关系图、托管边界与 `cmake/User.cmake`](#8-架构关系图托管边界与-cmakeusercmake)
 - **高频（每天都在用的开发闭环）**
-  - [8. 日常编译与一键运行（`run` / `build` / `configure` / `sync`）](#8-日常编译与一键运行run--build--configure--sync)
-  - [9. 托管测试与独立测试隔离（`test` / `add test`）](#9-托管测试与独立测试隔离test--add-test)
-  - [10. 代码格式化、静态检查与 Sanitizer 体检（`format` / `lint` / ASan / TSan）](#10-代码格式化静态检查与-sanitizer-体检format--lint--asan--tsan)
-  - [11. VS Code 与 clangd 编辑器集成](#11-vs-code-与-clangd-编辑器集成)
+  - [9. 日常编译与一键运行（`run` / `build` / `configure` / `sync`）](#9-日常编译与一键运行run--build--configure--sync)
+  - [10. 托管测试与独立测试隔离（`test` / `add test`）](#10-托管测试与独立测试隔离test--add-test)
+  - [11. 代码格式化、静态检查与 Sanitizer 体检（`format` / `lint` / ASan / TSan）](#11-代码格式化静态检查与-sanitizer-体检format--lint--asan--tsan)
+  - [12. VS Code 与 clangd 编辑器集成](#12-vs-code-与-clangd-编辑器集成)
 
 ### 第二部分：项目从简单到复杂实战用例
 - [Level 1 · 极简单程序命令行工具（`app`）](#level-1--极简单程序命令行工具app)
@@ -237,9 +241,9 @@ cmint eject --yes
 
 ---
 
-## 5. 第三方依赖全托管（`deps add` / `edit` / `list` / `remove`）
+## 5. vcpkg 包依赖托管（`deps add` / `edit` / `list` / `remove`）
 
-**使用场景**：安装第三方 C++ 库、指定它归哪个 target 或 kit 依赖、调整 `PRIVATE`/`PUBLIC` 可见性、随时增删依赖链——全程无需手改 `CMakeLists.txt` 或 `vcpkg.json`。
+**作用域与使用场景**：`cmint deps` **专用于 vcpkg 生态包**（通过 `vcpkg.json` 声明依赖，由 vcpkg 按平台/triplet 自动下载编译，并通过 `find_package(...)` 接入）。如果你想集成同事交付的预编译 `.dll`/`.lib`/`.so`/`.dylib`/`.a` + 头文件、闭源/本地纯头文件 SDK，或自带 `CMakeLists.txt` 的本地子目录，请使用下一节的 [`cmint vendor`](#6-本地与预编译外部库托管vendor-add--edit--list--remove)。
 
 ### 5.1 交互式安装（推荐）
 
@@ -330,7 +334,69 @@ cmint deps remove fmt --yes
 
 ---
 
-## 6. 工程结构演进：target、kit、class、file 与安全重构
+## 6. 本地与预编译外部库托管（`vendor add` / `edit` / `list` / `remove`）
+
+**作用域与使用场景**：`cmint vendor` **专用于非 vcpkg 渠道的外部库**——包括同事或厂商交付的预编译二进制库（`.dll`/`.lib`、`.dylib`、`.so`、`.a` + 头文件）、本地纯头文件库（`INTERFACE`），以及自带 `CMakeLists.txt` 的本地源码子目录（`CMAKE`）。它**完全不依赖 vcpkg**，自动生成 `.cmint/cmake/Vendors.cmake`（含运行期动态库 `POST_BUILD` 自动拷贝与 `install` 规则），且在执行 `cmint eject` 后自动迁回 `cmake/Vendors.cmake`，保持 100% 标准纯 CMake。
+
+### 6.1 `deps` 与 `vendor` 的精确语义边界
+
+| 维度 | `cmint deps`（包管理器依赖） | `cmint vendor`（本地 / 预编译外部库） |
+| :--- | :--- | :--- |
+| **来源** | vcpkg 生态包（`fmt`、`spdlog`、`asio` 等） | 同事/厂商交付的 `.dll/.lib/.so/.dylib/.a` + 头文件、本地纯头文件 SDK、本地 CMake 子目录 |
+| **底层 CMake 机制** | `vcpkg.json` + `Dependencies.cmake` 中的 `find_package(...)` | `Vendors.cmake` 中的 `add_library(... IMPORTED GLOBAL)` 或 `add_subdirectory(...)` |
+| **是否依赖 vcpkg** | 必须开启 vcpkg（`vcpkg: true`） | **完全不依赖 vcpkg**（零 vcpkg 项目也可直接使用） |
+| **运行期 DLL 拷贝与安装** | 由 vcpkg applocal 自动处理 | **自动生成**：`POST_BUILD` 拷到所有依赖它的可执行文件/测试 runner 旁 + `install(FILES ...)` |
+| **UML 图标识（`cmint tree`）** | `<<vcpkg>>` | `<<vendor>>` |
+| **`cmint eject` 脱离后** | 标准 `cmake/Dependencies.cmake` + `vcpkg.json` | 标准 `cmake/Vendors.cmake` + `third_party/` |
+
+### 6.2 交互式与纯命令行接入（`vendor add`）
+
+所有多选项操作均提供带默认值的交互向导，且与纯命令行（`--yes --json`）运行结果完全一致。导入的 CMake target 默认为 `vendor::<name>`（`CMAKE` 类型默认 `<name>::<name>`），也支持通过 `--cmake-target` 自定义：
+
+```sh
+# 1. 交互式向导（推荐）：依次引导类型、CMake 目标名、头文件/库/DLL 路径、是否拷贝到 third_party/、以及绑定 target/kit
+cmint vendor add
+
+# 2. 接入同事交付的 Windows 动态库（--copy 自动规整拷贝到 third_party/foo/{include,lib,bin}，并自动配置 POST_BUILD 拷贝 DLL 与 install）
+cmint vendor add foo \
+  --type SHARED \
+  --include ../colleague/foo/include \
+  --lib win:../colleague/foo/lib/foo.lib \
+  --dll win:../colleague/foo/bin/foo.dll \
+  --defines FOO_DLL=1 \
+  --copy \
+  --target app \
+  --scope PRIVATE \
+  --yes
+
+# 3. 接入预编译静态库（STATIC）、本地纯头文件 SDK（INTERFACE）或本地 CMake 子目录（CMAKE）
+cmint vendor add math --type STATIC --include third_party/math/include --lib linux:third_party/math/libmath.a --yes
+cmint vendor add hdrsdk --type INTERFACE --include third_party/hdrsdk/include --yes
+cmint vendor add sublib --type CMAKE --source-dir third_party/sublib --cmake-target sublib::sublib --yes
+```
+
+### 6.3 查看、交互编辑多平台/多配置变体与移除（`vendor list` / `edit` / `remove`）
+
+```sh
+# 查看所有已登记的本地/预编译库及其 target/kit 链接图（支持 --filter / --target / --kit / --json）
+cmint vendor list
+
+# 交互式编辑菜单（add-link / remove-link / edit-visibility / edit-paths / remove-vendor）
+cmint vendor edit foo
+
+# 纯命令行补充 Windows Debug/Release 与 macOS dylib 多平台路径
+cmint vendor edit foo \
+  --lib win:debug:third_party/foo/lib/food.lib,win:release:third_party/foo/lib/foo.lib,macos:third_party/foo/lib/libfoo.dylib \
+  --dll win:debug:third_party/foo/bin/food.dll,win:release:third_party/foo/bin/foo.dll \
+  --yes
+
+# 移除登记并自动清理全部 target/kit 链接（加 --delete-files 可同时删除 third_party/<name>/）
+cmint vendor remove foo --delete-files --yes
+```
+
+---
+
+## 7. 工程结构演进：target、kit、class、file 与安全重构
 
 工程中的所有代码实体都遵循统一的三层关系：**`target`（编译单元：库/可执行程序/测试） → `kit`（模块目录，区分 `public`/`internal`） → `class` / `file`**。
 
@@ -375,7 +441,7 @@ cmint list class --json
 
 ---
 
-## 7. 架构关系图、托管边界与 `cmake/User.cmake`
+## 8. 架构关系图、托管边界与 `cmake/User.cmake`
 
 ```sh
 # 查看完整 UML 架构与依赖图（超长时自动提示选择 1 完整展示 或 2 导出为 <名称>-depmap.txt）
@@ -405,7 +471,7 @@ cmint tree --json
 
 ---
 
-## 8. 日常编译与一键运行（`run` / `build` / `configure` / `sync`）
+## 9. 日常编译与一键运行（`run` / `build` / `configure` / `sync`）
 
 **每天使用频率最高的核心开发流**：
 
@@ -431,7 +497,7 @@ cmint sync
 
 ---
 
-## 9. 托管测试与独立测试隔离（`test` / `add test`）
+## 10. 托管测试与独立测试隔离（`test` / `add test`）
 
 ```sh
 # 编译并运行全部已启用的测试
@@ -457,7 +523,7 @@ cmint deps add catch2 --package Catch2 --targets Catch2::Catch2WithMain --target
 
 ---
 
-## 10. 代码格式化、静态检查与 Sanitizer 体检（`format` / `lint` / ASan / TSan）
+## 11. 代码格式化、静态检查与 Sanitizer 体检（`format` / `lint` / ASan / TSan）
 
 ```sh
 # 格式化所有已登记的业务源码（--check 只检查不改文件，适合 CI）
@@ -483,7 +549,7 @@ cmint local --yes --sanitizer none
 
 ---
 
-## 11. VS Code 与 clangd 编辑器集成
+## 12. VS Code 与 clangd 编辑器集成
 
 `cmint local` 与 `configure` / `build` 会自动生成并维护：
 - `CMakeUserPresets.json`（VS Code CMake Tools 直接选择 `local` 预设）
@@ -641,11 +707,15 @@ cmint test
 | | `cmint set <字段> <值>` | 精确修改单个共享设置（支持 `-C` 或 `<目录> <字段> <值>`） |
 | | `cmint status [--sync]` | 扫描磁盘未登记源码、缺失文件、未链接依赖与 baseline，支持一键同步 |
 | | `cmint eject [--dry-run] [--yes]` | 一键脱离为 100% 独立标准 CMake 工程并删除 `.cmint/` |
-| **依赖全托管** | `cmint deps list` | ASCII 依赖链展示（支持 `--filter`/`--target`/`--kit`/`--json`） |
+| **vcpkg 包依赖（`deps`）** | `cmint deps list` | ASCII vcpkg 依赖链展示（支持 `--filter`/`--target`/`--kit`/`--json`） |
 | | `cmint deps add [端口]` | 交互式关联 target/kit 与 visibility，保存后自动安装编译 |
 | | `cmint deps edit [端口]` | ASCII 依赖链交互编辑（增删链接、改 visibility、改映射、卸载） |
-| | `cmint deps remove [端口]` | 移除依赖并清理所有 target/kit 链接 |
+| | `cmint deps remove [端口]` | 移除 vcpkg 依赖并清理所有 target/kit 链接 |
 | | `cmint baseline [目录]` | 锁定当前 vcpkg HEAD 为团队 `builtin-baseline` |
+| **本地/预编译库（`vendor`）** | `cmint vendor list` | 展示已接入的本地/预编译外部库（`SHARED`/`STATIC`/`INTERFACE`/`CMAKE`）与绑定图 |
+| | `cmint vendor add [名称]` | 交互/命令行接入 `.dll`/`.lib`/`.so`/`.dylib`/`.a`、纯头文件 SDK 或本地 CMake 子目录 |
+| | `cmint vendor edit [名称]` | 交互/命令行编辑路径、多平台/配置变体、`--cmake-target`、宏或 target/kit 链接 |
+| | `cmint vendor remove [名称]` | 移除外部库并清理全部链接（`--delete-files` 同步清理 `third_party/<名称>/`） |
 | **结构与测试** | `cmint add\|edit\|remove\|list target\|kit\|class\|file\|test` | 统一管理工程结构、重构改名与托管测试（支持分页与 `--json`） |
 | | `cmint tree [目录]` | 输出工程架构关系图（`--files`、`--json`） |
 | **日常开发闭环** | `cmint run [目标] [-- 参数...]` | 增量构建并运行可执行目标（透传参数与退出码） |

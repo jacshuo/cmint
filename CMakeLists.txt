@@ -21,6 +21,7 @@ add_library(cmint_core STATIC
     src/generator.cpp
     src/storage.cpp
     src/structure.cpp
+    src/vendor.cpp
 )
 target_include_directories(cmint_core PUBLIC include)
 target_compile_features(cmint_core PUBLIC cxx_std_20)

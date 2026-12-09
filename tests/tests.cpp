@@ -659,6 +659,54 @@ void ergonomics_and_toolchain(const fs::path& root) {
               read_text(root / "include/ergo/library.hxx").find("#pragma once") == std::string::npos,
           "Migration back to include guards did not restore readable guard");
 
+    // 5c. Local/prebuilt vendor management (SHARED/STATIC/INTERFACE/CMAKE, --copy, runtime copy, eject).
+    const auto ext_sdk = root.parent_path() / "colleague-sdk";
+    fs::create_directories(ext_sdk / "include");
+    fs::create_directories(ext_sdk / "lib");
+    fs::create_directories(ext_sdk / "bin");
+    fs::create_directories(ext_sdk / "sub");
+    write(ext_sdk / "include/foo.hpp", "#pragma once\nint foo_val();\n");
+    write(ext_sdk / "lib/foo.lib", "stub-implib\n");
+    write(ext_sdk / "bin/foo.dll", "stub-dll\n");
+    write(ext_sdk / "sub/CMakeLists.txt", "add_library(sub_lib INTERFACE)\nadd_library(sub::lib ALIAS sub_lib)\n");
+    vendor_command(root, "add", "foo", {
+        {"type", "SHARED"},
+        {"include", (ext_sdk / "include").string()},
+        {"lib", "win:" + (ext_sdk / "lib/foo.lib").string()},
+        {"dll", "win:" + (ext_sdk / "bin/foo.dll").string()},
+        {"defines", "FOO_DLL=1"},
+        {"copy", true},
+        {"target", "ergo_core"},
+        {"scope", "PUBLIC"}
+    }, true, false);
+    check(fs::exists(root / "third_party/foo/include/foo.hpp") &&
+              fs::exists(root / "third_party/foo/lib/win/foo.lib") &&
+              fs::exists(root / "third_party/foo/bin/win/foo.dll"),
+          "vendor add --copy must organize external artifacts into third_party/<name>/");
+    const auto vendors_cmake = read_text(root / ".cmint/cmake/Vendors.cmake");
+    check(vendors_cmake.find("add_library(vendor::foo SHARED IMPORTED GLOBAL)") != std::string::npos &&
+              vendors_cmake.find("IMPORTED_IMPLIB") != std::string::npos &&
+              vendors_cmake.find("IMPORTED_LOCATION") != std::string::npos &&
+              vendors_cmake.find("add_custom_command(TARGET ergo POST_BUILD") != std::string::npos &&
+              vendors_cmake.find("install(FILES") != std::string::npos,
+          "Vendors.cmake missing expected SHARED IMPORTED / POST_BUILD / install rules:\n" + vendors_cmake);
+    vendor_command(root, "add", "sub", {
+        {"type", "CMAKE"},
+        {"cmakeTarget", "sub::lib"},
+        {"sourceDir", (ext_sdk / "sub").string()},
+        {"copy", true},
+        {"target", "ergo"}
+    }, true, false);
+    const auto vendors_cmake2 = read_text(root / ".cmint/cmake/Vendors.cmake");
+    check(vendors_cmake2.find("add_subdirectory(\"${PROJECT_SOURCE_DIR}/third_party/sub\"") != std::string::npos &&
+              read_text(root / "CMakeLists.txt").find("include(.cmint/cmake/Vendors.cmake)") != std::string::npos &&
+              read_text(root / "CMakeLists.txt").find("cmint_vendor_runtime_setup()") != std::string::npos,
+          "CMAKE vendor or root CMakeLists.txt wiring missing:\n" + vendors_cmake2);
+    vendor_command(root, "remove", "foo", {{"deleteFiles", true}}, true, false);
+    vendor_command(root, "remove", "sub", {{"deleteFiles", true}}, true, false);
+    check(!fs::exists(root / "third_party/foo") && !fs::exists(root / "third_party/sub"),
+          "vendor remove --delete-files must clean up copied third_party/<name>/ directories");
+
     // 6. status --sync detects untracked IDE-created files and missing deleted files.
     const auto ide_file = root / "apps/ergo/src/ide_helper.cxx";
     write(ide_file, "int ide_helper() { return 1; }\n");

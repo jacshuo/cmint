@@ -62,6 +62,8 @@ if [[ -z "$CLI" ]]; then
 fi
 
 UNAME_S="$(uname -s)"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+VENDOR_FIXTURES="$SCRIPT_DIR/fixtures/vendor"
 if [[ "$UNAME_S" != "Darwin" && "$UNAME_S" != "Linux" ]]; then
     echo "Error: tests/e2e.sh supports macOS and Linux (detected: $UNAME_S); use tests/e2e.ps1 on Windows." >&2
     exit 1
@@ -877,6 +879,155 @@ invoke_check --cwd "$WORK" --input $'2\n\n' -- tree "$PROJECT" --target engine -
 [[ -f "$WORK/engine-depmap.txt" ]] && assert_true 1 "default depmap dumped" || assert_true 0 "tree overflow default dump missing"
 invoke_check -- tree "$PROJECT" --target engine -o "$WORK/explicit-depmap.txt"
 [[ -f "$WORK/explicit-depmap.txt" ]] && assert_true 1 "explicit depmap dumped" || assert_true 0 "tree -o dump missing"
+
+# 11c. Template lifecycle (.tpp/.inl, persistent template kits, class conversion),
+# conditional/string macros, --define-scope, version header, and header-guard --migrate.
+invoke_check -- add kit algos -C "$PROJECT" --target engine --visibility public --template --yes
+invoke_check -- edit kit algos -C "$PROJECT" --no-template --yes
+invoke_check -- edit kit algos -C "$PROJECT" --template --yes
+invoke_check -- add class RingBuf -C "$PROJECT" --kit algos --template-params "typename T, int N" --split-template --yes
+[[ -f "$PROJECT/include/sample/algos/ring_buf.hpp" && -f "$PROJECT/include/sample/algos/ring_buf.tpp" ]] \
+    && assert_true 1 "split template class created .hpp and .tpp" || assert_true 0 "missing split template files"
+invoke_check -- add file helper.inl -C "$PROJECT" --kit algos --yes
+[[ -f "$PROJECT/include/sample/algos/helper.inl" ]] && assert_true 1 "tracked .inl file" || assert_true 0 "missing .inl file"
+invoke_check -- edit class RingBuf -C "$PROJECT" --no-template --yes
+[[ -f "$PROJECT/src/algos/ring_buf.cpp" && ! -f "$PROJECT/include/sample/algos/ring_buf.tpp" ]] \
+    && assert_true 1 "template -> non-template conversion" || assert_true 0 "template -> non-template failed"
+invoke_check -- edit class RingBuf -C "$PROJECT" --template --template-params "typename Item" --yes
+[[ ! -f "$PROJECT/src/algos/ring_buf.cpp" ]] && assert_true 1 "non-template -> template conversion" || assert_true 0 "non-template -> template failed"
+invoke_check -- edit target engine -C "$PROJECT" --add-define 'unix:E2E_UNIX=1,debug:E2E_DBG=1,PUBLIC:E2E_LABEL="ok"' --yes
+invoke_check -- edit target engine -C "$PROJECT" --define-scope 'unix:E2E_UNIX=PUBLIC' --yes
+check_unchanged --error "Unsupported compile macro prefix|Invalid target define" -- edit target engine -C "$PROJECT" --add-define 'bogus:BAD=1' --yes
+check_unchanged --error "Invalid target define" -- edit target engine -C "$PROJECT" --add-define 'BAD_STR="unterminated' --yes
+check_unchanged --error "Define not found" -- edit target engine -C "$PROJECT" --define-scope 'NO_SUCH=PUBLIC' --yes
+invoke_check -- set header-guard pragma --migrate -C "$PROJECT"
+grep -q "#pragma once" "$PROJECT/include/sample/algos/ring_buf.hpp" && assert_true 1 "header-guard migrated to pragma" || assert_true 0 "migrate to pragma failed"
+invoke_check -- set header-guard guard --migrate -C "$PROJECT"
+grep -q "#ifndef CMINT_INCLUDE_SAMPLE_ALGOS_RING_BUF_HPP_INCLUDED" "$PROJECT/include/sample/algos/ring_buf.hpp" \
+    && assert_true 1 "header-guard migrated back to readable guard" || assert_true 0 "migrate to guard failed"
+check_unchanged --error "--migrate is only supported" -- set version 1.0.0 --migrate -C "$PROJECT"
+invoke_check -- build "$PROJECT"
+invoke_check -- edit target engine -C "$PROJECT" --remove-define unix:E2E_UNIX,debug:E2E_DBG,E2E_LABEL --yes
+invoke_check -- remove class RingBuf -C "$PROJECT" --yes
+invoke_check -- remove file include/sample/algos/helper.inl -C "$PROJECT" --yes
+invoke_check -- remove kit algos -C "$PROJECT" --yes
+
+# 11d. Real local/prebuilt vendor libraries (SHARED, STATIC, INTERFACE, CMAKE) + real vcpkg coexistence
+# + exhaustive option/boundary/error checks + real build/run/install + eject standalone build/run.
+VENDOR_BUILD_ROOT="$WORK/prebuilt-vendors"
+cmake -S "$VENDOR_FIXTURES/shared_math" -B "$VENDOR_BUILD_ROOT/shared_math" -G Ninja -DCMAKE_BUILD_TYPE=Release >/dev/null
+cmake --build "$VENDOR_BUILD_ROOT/shared_math" --parallel >/dev/null
+cmake -S "$VENDOR_FIXTURES/static_util" -B "$VENDOR_BUILD_ROOT/static_util" -G Ninja -DCMAKE_BUILD_TYPE=Release >/dev/null
+cmake --build "$VENDOR_BUILD_ROOT/static_util" --parallel >/dev/null
+if [[ "$UNAME_S" == "Darwin" ]]; then
+    VENDOR_PLAT="macos"
+    SHARED_BIN="$VENDOR_BUILD_ROOT/shared_math/libshared_math.dylib"
+else
+    VENDOR_PLAT="linux"
+    SHARED_BIN="$VENDOR_BUILD_ROOT/shared_math/libshared_math.so"
+fi
+STATIC_BIN="$VENDOR_BUILD_ROOT/static_util/libstatic_util.a"
+[[ -f "$SHARED_BIN" && -f "$STATIC_BIN" ]] && assert_true 1 "built real local vendor binaries" || assert_true 0 "failed to build local vendor fixtures"
+
+# Negative & boundary checks for vendor (all must fail without mutating project state or copying files).
+invoke_check -- vendor
+invoke_check -- vendor list -C "$PROJECT"
+invoke_check -- vendor list -C "$PROJECT" --json
+check_unchanged --error "Invalid vendor name" -- vendor add BAD_NAME -C "$PROJECT" --type INTERFACE --include "$VENDOR_FIXTURES/hdr_sdk/include" --yes
+check_unchanged --error "Invalid CMake target" -- vendor add badtgt -C "$PROJECT" --type INTERFACE --cmake-target "bad target!" --include "$VENDOR_FIXTURES/hdr_sdk/include" --yes
+check_unchanged --error "INTERFACE vendor cannot specify" -- vendor add badif -C "$PROJECT" --type INTERFACE --include "$VENDOR_FIXTURES/hdr_sdk/include" --lib "$STATIC_BIN" --yes
+check_unchanged --error "STATIC vendor cannot specify" -- vendor add badst -C "$PROJECT" --type STATIC --lib "$STATIC_BIN" --dll "$SHARED_BIN" --yes
+check_unchanged --error "CMAKE vendor cannot specify" -- vendor add badcm -C "$PROJECT" --type CMAKE --source-dir "$VENDOR_FIXTURES/cmake_sub" --lib "$STATIC_BIN" --yes
+check_unchanged --error "SHARED vendor cannot specify" -- vendor add badsh -C "$PROJECT" --type SHARED --source-dir "$VENDOR_FIXTURES/cmake_sub" --lib "$SHARED_BIN" --yes
+check_unchanged --error "required for STATIC" -- vendor add nolibs -C "$PROJECT" --type STATIC --include "$VENDOR_FIXTURES/static_util/include" --yes
+check_unchanged --error "required for SHARED" -- vendor add nosh -C "$PROJECT" --type SHARED --include "$VENDOR_FIXTURES/shared_math/include" --yes
+check_unchanged --error "Invalid characters in vendor path" -- vendor add badpath -C "$PROJECT" --type INTERFACE --include "bad;rm" --yes
+check_unchanged --error "does not exist" -- vendor add missingcopy -C "$PROJECT" --type INTERFACE --include "$WORK/does-not-exist" --copy --yes
+check_unchanged --error "Unknown target" -- vendor add badowner -C "$PROJECT" --type INTERFACE --include "$VENDOR_FIXTURES/hdr_sdk/include" --copy --target no-such-target --yes
+[[ ! -d "$PROJECT/third_party/badowner" ]] && assert_true 1 "failed vendor add did not copy files" || assert_true 0 "failed vendor add leaked third_party files"
+check_unchanged --error "Unknown kit" -- vendor add badkit -C "$PROJECT" --type INTERFACE --include "$VENDOR_FIXTURES/hdr_sdk/include" --kit no-such-kit --yes
+check_unchanged --error "No vendored libraries" -- vendor remove absent -C "$PROJECT" --yes
+
+# Dry-run must not write config or copy files.
+check_unchanged -- vendor add shared_math -C "$PROJECT" --type SHARED --include "$VENDOR_FIXTURES/shared_math/include" \
+    --lib "${VENDOR_PLAT}:${SHARED_BIN}" --dll "${VENDOR_PLAT}:${SHARED_BIN}" --copy --target sample --yes --dry-run
+[[ ! -d "$PROJECT/third_party/shared_math" ]] && assert_true 1 "vendor add --dry-run did not copy" || assert_true 0 "vendor add --dry-run copied files"
+
+# Real vendor add across all 4 types (CLI + interactive wizard + --copy + custom --cmake-target + --defines + --json).
+invoke_check -- vendor add shared_math -C "$PROJECT" --type SHARED \
+    --include "$VENDOR_FIXTURES/shared_math/include" \
+    --lib "${VENDOR_PLAT}:${SHARED_BIN}" \
+    --dll "${VENDOR_PLAT}:${SHARED_BIN}" \
+    --defines "VENDOR_SHARED_ENABLED=1" \
+    --copy --target engine --scope PUBLIC --yes --json
+check_unchanged --error "already exists" -- vendor add shared_math -C "$PROJECT" --type INTERFACE --include "$VENDOR_FIXTURES/hdr_sdk/include" --yes
+invoke_check -- vendor add static_util -C "$PROJECT" --type STATIC \
+    --include "$VENDOR_FIXTURES/static_util/include" \
+    --lib "${VENDOR_PLAT}:${STATIC_BIN}" \
+    --copy --target sample --scope PRIVATE --yes
+# Interactive wizard add for INTERFACE hdr_sdk (with --copy prompt answered 'y').
+HDR_WIZARD_INPUT="$(printf 'hdr_sdk\n3\n\n%s/hdr_sdk/include\n\ny\ntarget:sample\nPRIVATE\n' "$VENDOR_FIXTURES")"
+invoke_check --input "$HDR_WIZARD_INPUT" -- vendor add -C "$PROJECT"
+invoke_check -- vendor add cmake_sub -C "$PROJECT" --type CMAKE \
+    --source-dir "$VENDOR_FIXTURES/cmake_sub" \
+    --cmake-target "cmake_sub::cmake_sub" \
+    --copy --target sample --yes
+
+# Exercise vendor list filters/paging/json and vendor edit (CLI + interactive + cancel + error).
+invoke_check -- vendor list -C "$PROJECT" --filter shared --page 1 --page-size 10
+assert_true "$(regex_match "$LAST_OUT" 'shared_math \[SHARED\] -> vendor::shared_math')" "vendor list missing shared_math"
+invoke_check -- vendor list -C "$PROJECT" --target sample --all
+invoke_check -- vendor list -C "$PROJECT" --json
+check_unchanged --error "Supply edit flags" -- vendor edit shared_math -C "$PROJECT" --yes
+check_unchanged --error "Cancelled" --input $'cancel\n' -- vendor edit shared_math -C "$PROJECT"
+invoke_check -- vendor edit static_util -C "$PROJECT" --cmake-target custom::static_util --defines "VENDOR_STATIC_ON=1" --scope PRIVATE --yes
+invoke_check -- vendor edit hdr_sdk -C "$PROJECT" --add-target engine --remove-target engine --yes
+invoke_check --input $'edit-visibility\nengine\nPUBLIC\nsave\n' -- vendor edit shared_math -C "$PROJECT"
+
+# Coexistence with real vcpkg package (nlohmann-json) + real compilation, execution, runtime output check, and install!
+invoke_check -- deps add nlohmann-json -C "$PROJECT" --target sample --scope PRIVATE --yes
+SAVED_SAMPLE_MAIN="$(cat "$PROJECT/apps/sample/src/main.cpp")"
+write_fixture "$PROJECT/apps/sample/src/main.cpp" $'#include <iostream>\n#include <nlohmann/json.hpp>\n#include <sample/version.hpp>\n#include <shared_math.hpp>\n#include <static_util.hpp>\n#include <hdr_sdk.hpp>\n#include <cmake_sub.hpp>\n#if !defined(VENDOR_SHARED_ENABLED) || !defined(VENDOR_STATIC_ON)\n#error "Vendor defines not propagated"\n#endif\nint main() {\n    const int total = vendor_math::add_scaled(2, 3) + vendor_static::triple(4) + vendor_hdr::magic_offset() + vendor_sub::square(5);\n    nlohmann::json payload = {{"total", total}, {"ver", sample::version_string}};\n    std::cout << payload.dump() << "\\n";\n    return total == 94 ? 0 : 2;\n}\n'
+invoke_check -- build "$PROJECT"
+invoke_check -- run -C "$PROJECT" sample
+assert_true "$(regex_match "$LAST_OUT" '"total":94')" "Real vendor + vcpkg executable produced wrong output: $LAST_OUT"
+invoke_check -- install -C "$PROJECT" --prefix "$WORK/vendor-sdk-out"
+if [[ "$UNAME_S" == "Darwin" ]]; then
+    [[ -f "$WORK/vendor-sdk-out/lib/libshared_math.dylib" ]] && assert_true 1 "installed vendor dylib" || assert_true 0 "install missed vendor dylib"
+else
+    [[ -f "$WORK/vendor-sdk-out/lib/libshared_math.so" ]] && assert_true 1 "installed vendor so" || assert_true 0 "install missed vendor so"
+fi
+INSTALLED_RUN="$("$WORK/vendor-sdk-out/bin/sample")"
+assert_true "$(regex_match "$INSTALLED_RUN" '"total":94')" "Installed executable failed to load vendored shared library: $INSTALLED_RUN"
+
+# Standalone eject verification with real vendors + vcpkg: eject then build & run with plain CMake!
+EJECT_PROJECT="$WORK/eject-vendor-check"
+cp -R "$PROJECT" "$EJECT_PROJECT"
+rm -rf "$EJECT_PROJECT/build" "$EJECT_PROJECT/compile_commands.json"
+invoke_check -- eject -C "$EJECT_PROJECT" --dry-run
+[[ -d "$EJECT_PROJECT/.cmint" ]] && assert_true 1 "eject --dry-run kept .cmint" || assert_true 0 "eject --dry-run removed .cmint"
+invoke_check -- eject -C "$EJECT_PROJECT" --yes
+[[ ! -d "$EJECT_PROJECT/.cmint" && -f "$EJECT_PROJECT/cmake/Vendors.cmake" ]] \
+    && assert_true 1 "eject relocated Vendors.cmake and removed .cmint" || assert_true 0 "eject state invalid"
+(cd "$EJECT_PROJECT" && cmake --preset local >/dev/null && cmake --build --preset local --parallel >/dev/null)
+EJECTED_RUN="$("$EJECT_PROJECT/build/local/bin/sample")"
+assert_true "$(regex_match "$EJECTED_RUN" '"total":94')" "Ejected standalone CMake project failed to run with vendored libs: $EJECTED_RUN"
+
+# Restore main.cpp and verify vendor remove (--keep-files vs --delete-files & --dry-run).
+write_fixture "$PROJECT/apps/sample/src/main.cpp" "$SAVED_SAMPLE_MAIN"
+invoke_check -- deps remove nlohmann-json -C "$PROJECT" --yes
+invoke_check -- set "$PROJECT" vcpkg false
+check_unchanged -- vendor remove shared_math -C "$PROJECT" --delete-files --yes --dry-run
+[[ -d "$PROJECT/third_party/shared_math" ]] && assert_true 1 "vendor remove --dry-run kept files" || assert_true 0 "vendor remove --dry-run deleted files"
+invoke_check -- vendor remove hdr_sdk -C "$PROJECT" --keep-files --yes
+[[ -d "$PROJECT/third_party/hdr_sdk" ]] && assert_true 1 "vendor remove --keep-files preserved third_party/hdr_sdk" || assert_true 0 "vendor remove --keep-files deleted files"
+rm -rf "$PROJECT/third_party/hdr_sdk"
+invoke_check -- vendor remove shared_math -C "$PROJECT" --delete-files --yes
+invoke_check -- vendor remove static_util -C "$PROJECT" --delete-files --yes
+invoke_check -- vendor remove cmake_sub -C "$PROJECT" --delete-files --yes
+[[ ! -d "$PROJECT/third_party/shared_math" && ! -d "$PROJECT/third_party/static_util" && ! -d "$PROJECT/third_party/cmake_sub" ]] \
+    && assert_true 1 "vendor remove --delete-files cleaned third_party" || assert_true 0 "vendor remove --delete-files left files"
+invoke_check -- build "$PROJECT"
 
 # 12. Verify every discovered leaf command succeeded at least once.
 python3 - "$LEAF_COMMANDS_FILE" "$RECORDS_FILE" "$CLI" "$HAS_CLANG_TIDY" <<'PY'

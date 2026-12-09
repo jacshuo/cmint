@@ -46,9 +46,12 @@ cmake --preset local && cmake --build --preset local
 
 ### Why cmint?
 
-- **Zero lock-in (`cmint eject`)**: Generates standard `CMakeLists.txt`, `CMakePresets.json`, and `vcpkg.json`, keeps `cmake/User.cmake` as a clean escape hatch, and supports `cmint eject --yes` to relocate managed CMake modules into `cmake/`, remove `.cmint/`, and leave a 100% standalone CMake project (verified with `ctest` and `cmake --install`).
-- **Human-first, Agent-ready**: Humans get searchable, paginated interactive prompts and ASCII UML diagrams (`cmint tree`); AI coding agents (Copilot, Cursor, Claude Code) get a deterministic CLI with `--yes`, `--dry-run`, structured `--json` success/error output, atomic rollback, and an auto-generated concise `AGENTS.md` (`--no-agents` to opt out).
-- **Real C++ lifecycle governance**: Auto-detects CMake mappings from vcpkg `usage` files, isolates test-only dependencies from exported `Config.cmake`, separates machine-local presets (ASan/TSan/LTO/ccache) from team config, and reconciles IDE file drift via `cmint status --sync`.
+- **Zero lock-in (`cmint eject`)**: Generates standard `CMakeLists.txt`, `CMakePresets.json`, `vcpkg.json`, and `Vendors.cmake`, keeps `cmake/User.cmake` as a clean escape hatch, and supports `cmint eject --yes` to relocate all managed CMake modules into `cmake/`, remove `.cmint/`, and leave a 100% standalone CMake project (verified with `ctest` and `cmake --install`).
+- **Clear dual dependency model (`deps` vs `vendor`)**:
+  - **`cmint deps`** manages **vcpkg registry packages** declaratively (`vcpkg.json` + `find_package`, with `usage` auto-probing and test-only dependency isolation).
+  - **`cmint vendor`** manages **local / prebuilt external libraries** without requiring vcpkg (colleague-delivered `.dll`/`.lib`/`.so`/`.dylib`/`.a` + headers, local header-only SDKs, or local CMake subdirectories via `add_subdirectory`, with automatic `POST_BUILD` runtime DLL copy and `install` rules).
+- **Human-first, Agent-ready**: Humans get searchable, paginated interactive wizards (every multi-option workflow offers interactive prompts with defaults) and ASCII UML diagrams (`cmint tree`); AI coding agents (Copilot, Cursor, Claude Code) get a deterministic CLI with `--yes`, `--dry-run`, structured `--json` success/error output, atomic rollback, and an auto-generated concise `AGENTS.md` (`--no-agents` to opt out).
+- **Real C++ lifecycle governance**: Supports `.tpp`/`.inl`/`.ipp` split templates, persistent template kits, conditional/string compile macros, auto-generated `<prefix>/version.<ext>` headers, machine-local presets (ASan/TSan/LTO/ccache), and `cmint status --sync` for IDE file drift.
 - **Zero path friction & transactional safety**: Works from any subdirectory like `git`/`cargo`, with atomic file replacement, rollback on failure, lockfile protection, and symlink/junction guards.
 
 ---
@@ -62,13 +65,14 @@ cmake --preset local && cmake --build --preset local
   - [3. Shared Settings & Team Dependency Baseline (`set` / `edit` / `baseline`)](#3-shared-settings--team-dependency-baseline-set--edit--baseline)
   - [4. Clean, Install & Eject (`clean` / `install` / `eject`)](#4-clean-install--eject-clean--install--eject)
 - **Medium frequency (per feature / module)**
-  - [5. Managed vcpkg Dependencies (`deps add` / `edit` / `list` / `remove`)](#5-managed-vcpkg-dependencies-deps-add--edit--list--remove)
-  - [6. Architecture Evolution: `target`, `kit`, `class`, `file` & `status --sync`](#6-architecture-evolution-target-kit-class-file--status---sync)
-  - [7. UML Dependency Diagrams (`tree`) & Ownership Boundaries](#7-uml-dependency-diagrams-tree--ownership-boundaries)
+  - [5. Managed vcpkg Package Dependencies (`deps add` / `edit` / `list` / `remove`)](#5-managed-vcpkg-package-dependencies-deps-add--edit--list--remove)
+  - [6. Local & Prebuilt External Libraries (`vendor add` / `edit` / `list` / `remove`)](#6-local--prebuilt-external-libraries-vendor-add--edit--list--remove)
+  - [7. Architecture Evolution: `target`, `kit`, `class`, `file` & `status --sync`](#7-architecture-evolution-target-kit-class-file--status---sync)
+  - [8. UML Dependency Diagrams (`tree`) & Ownership Boundaries](#8-uml-dependency-diagrams-tree--ownership-boundaries)
 - **High frequency (daily loop)**
-  - [8. Build & Run (`run` / `build` / `configure` / `sync`)](#8-build--run-run--build--configure--sync)
-  - [9. Managed Tests & Test-Only Dependency Isolation (`test`)](#9-managed-tests--test-only-dependency-isolation-test)
-  - [10. Formatting, Static Analysis & Sanitizers (`format` / `lint` / ASan / TSan)](#10-formatting-static-analysis--sanitizers-format--lint--asan--tsan)
+  - [9. Build & Run (`run` / `build` / `configure` / `sync`)](#9-build--run-run--build--configure--sync)
+  - [10. Managed Tests & Test-Only Dependency Isolation (`test`)](#10-managed-tests--test-only-dependency-isolation-test)
+  - [11. Formatting, Static Analysis & Sanitizers (`format` / `lint` / ASan / TSan)](#11-formatting-static-analysis--sanitizers-format--lint--asan--tsan)
 
 ### Part 2: Projects From Simple to Complex
 - [Level 1 · Single Executable CLI (`app`)](#level-1--single-executable-cli-app)
@@ -182,7 +186,9 @@ cmint eject --dry-run            # Preview detaching from cmint (relocates .cmin
 cmint eject --yes                # Detach into a 100% standalone CMake project and remove .cmint/
 ```
 
-## 5. Managed vcpkg Dependencies (`deps add` / `edit` / `list` / `remove`)
+## 5. Managed vcpkg Package Dependencies (`deps add` / `edit` / `list` / `remove`)
+
+> **Scope of `deps`**: Use `cmint deps` exclusively for **vcpkg registry packages** (declarative `vcpkg.json` + CMake `find_package`, resolved and built by vcpkg per platform/triplet). For colleague-delivered binaries (`.dll`/`.lib`/`.so`/`.dylib`/`.a`), local header-only SDKs, or local CMake subdirectories, use [`cmint vendor`](#6-local--prebuilt-external-libraries-vendor-add--edit--list--remove) instead.
 
 ```sh
 # Interactive add: choose target(s)/kit(s) and PRIVATE/PUBLIC visibility, then auto-install & build
@@ -208,7 +214,59 @@ cmint deps remove fmt --yes
 
 > Built-in CMake mappings cover 20+ popular ports (`fmt`, `spdlog`, `nlohmann-json`, `cli11`, `catch2`, `gtest`, `benchmark`, `yaml-cpp`, `tomlplusplus`, `asio`, `entt`, `glm`, `glfw3`, `sdl2`, `sdl3`, `imgui`, `sqlite3`, `curl`, `protobuf`, etc.). For any other port, interactive mode automatically probes `$VCPKG_ROOT/ports/<port>/usage` for `find_package` and target hints.
 
-## 6. Architecture Evolution: `target`, `kit`, `class`, `file` & `status --sync`
+## 6. Local & Prebuilt External Libraries (`vendor add` / `edit` / `list` / `remove`)
+
+> **Scope of `vendor`**: Use `cmint vendor` for **non-vcpkg external libraries** — prebuilt binaries (`.dll`/`.lib`/`.so`/`.dylib`/`.a` + headers), local header-only libraries, or local CMake subdirectories (`add_subdirectory`). It does **not** require vcpkg, generates `.cmint/cmake/Vendors.cmake`, and cleanly relocates to `cmake/Vendors.cmake` on `cmint eject`.
+
+### `deps` vs `vendor` Semantic Boundary
+
+| Dimension | `cmint deps` (Package Manager) | `cmint vendor` (Local / Prebuilt) |
+|---|---|---|
+| **Source** | vcpkg ecosystem ports (`fmt`, `spdlog`, `asio`, …) | Prebuilt binaries (`.dll`/`.lib`/`.so`/`.dylib`/`.a`), local header-only SDKs, or local CMake subdirs |
+| **CMake mechanism** | `vcpkg.json` + `find_package(...)` in `Dependencies.cmake` | `add_library(... IMPORTED GLOBAL)` or `add_subdirectory(...)` in `Vendors.cmake` |
+| **Requires vcpkg?** | Yes (`vcpkg: true`) | **No** (works in zero-vcpkg projects) |
+| **Runtime DLL copy & install** | Handled by vcpkg applocal | **Automated** (`POST_BUILD` copy to linked executables/tests + `install(FILES ...)`) |
+| **UML label (`cmint tree`)** | `<<vcpkg>>` | `<<vendor>>` |
+| **After `cmint eject`** | Standard `cmake/Dependencies.cmake` + `vcpkg.json` | Standard `cmake/Vendors.cmake` + `third_party/` |
+
+### Supported Vendor Types & Usage
+
+Every multi-option `vendor` command provides an interactive wizard with defaults (identical result to pure CLI `--yes --json`):
+
+```sh
+# 1. Interactive wizard (guides type, CMake target [default: vendor::<name>], paths, --copy, and target/kit links)
+cmint vendor add
+
+# 2. SHARED prebuilt library (e.g. colleague-delivered Windows DLL + import lib; --copy organizes into third_party/foo/)
+cmint vendor add foo \
+  --type SHARED \
+  --include ../colleague/foo/include \
+  --lib win:../colleague/foo/lib/foo.lib \
+  --dll win:../colleague/foo/bin/foo.dll \
+  --defines FOO_DLL=1 \
+  --copy \
+  --target app \
+  --scope PRIVATE \
+  --yes
+
+# 3. Platform & Debug/Release variants (win:/macos:/linux:/unix:, debug:/release:/relwithdebinfo:/minsizerel:)
+cmint vendor edit foo \
+  --lib win:debug:third_party/foo/lib/food.lib,win:release:third_party/foo/lib/foo.lib,macos:third_party/foo/lib/libfoo.dylib \
+  --dll win:debug:third_party/foo/bin/food.dll,win:release:third_party/foo/bin/foo.dll \
+  --yes
+
+# 4. STATIC prebuilt library, INTERFACE header-only SDK, or CMAKE local subdirectory (add_subdirectory)
+cmint vendor add math --type STATIC --include third_party/math/include --lib linux:third_party/math/libmath.a --yes
+cmint vendor add hdrsdk --type INTERFACE --include third_party/hdrsdk/include --yes
+cmint vendor add sublib --type CMAKE --source-dir third_party/sublib --cmake-target sublib::sublib --yes
+
+# 5. Inspect dependency graph, interactively edit links/paths/target-name, or remove (--delete-files removes third_party/<name>/)
+cmint vendor list
+cmint vendor edit foo
+cmint vendor remove foo --delete-files --yes
+```
+
+## 7. Architecture Evolution: `target`, `kit`, `class`, `file` & `status --sync`
 
 ```sh
 # Targets: STATIC, SHARED, INTERFACE (header-only), or EXECUTABLE (every library generates <prefix>/version.<ext>)
@@ -236,7 +294,7 @@ cmint status                                                 # Detect untracked/
 cmint status --sync                                          # Register IDE-created files & prune deleted ones
 ```
 
-## 7. UML Dependency Diagrams (`tree`) & Ownership Boundaries
+## 8. UML Dependency Diagrams (`tree`) & Ownership Boundaries
 
 ```sh
 # Full UML component diagram (prompts 1=print / 2=dump to <name>-depmap.txt when output exceeds 40 lines)
@@ -249,10 +307,10 @@ cmint tree --file library.cxx
 cmint tree --target network -o network-depmap.txt
 ```
 
-- **User-owned**: All business sources (`src/`, `include/`, `apps/`, `libraries/`, `tests/`), `cmake/User.cmake`, `.clang-format`, `.clang-tidy`, `.clangd`, `README.md`.
+- **User-owned**: All business sources (`src/`, `include/`, `apps/`, `libraries/`, `tests/`, `third_party/`), `cmake/User.cmake`, `.clang-format`, `.clang-tidy`, `.clangd`, `README.md`.
 - **Tool-managed**: `CMakeLists.txt`, `CMakePresets.json`, `vcpkg.json`, `.cmint/cmake/**` (commit `.cmint/project.json` and `.cmint/state.json` to Git).
 
-## 8. Build & Run (`run` / `build` / `configure` / `sync`)
+## 9. Build & Run (`run` / `build` / `configure` / `sync`)
 
 ```sh
 # Incremental build & run (auto-selects the single executable; forwards args after '--' verbatim)
@@ -266,7 +324,7 @@ cmint configure
 cmint sync
 ```
 
-## 9. Managed Tests & Test-Only Dependency Isolation (`test`)
+## 10. Managed Tests & Test-Only Dependency Isolation (`test`)
 
 ```sh
 cmint test                              # Build & run all enabled tests
@@ -281,7 +339,7 @@ cmint edit test cli-smoke --args '["--version"]' --timeout 15 --yes
 cmint deps add catch2 --package Catch2 --targets Catch2::Catch2WithMain --target rpc-unit --yes
 ```
 
-## 10. Formatting, Static Analysis & Sanitizers (`format` / `lint` / ASan / TSan)
+## 11. Formatting, Static Analysis & Sanitizers (`format` / `lint` / ASan / TSan)
 
 ```sh
 cmint format                            # Format all registered business sources
@@ -374,11 +432,15 @@ cmint format --check && cmint lint && cmint test
 | | `cmint set <key> <value>` | Update one shared setting (`-C <dir>` optional) |
 | | `cmint status [--sync]` | Detect & sync disk source drift, missing files, unlinked deps |
 | | `cmint eject [--dry-run] [--yes]` | Detach into a 100% standalone CMake project and remove `.cmint/` |
-| **Dependencies** | `cmint deps list` | UML ASCII dependency graph (`--filter`/`--target`/`--kit`/`--json`) |
+| **vcpkg Dependencies (`deps`)** | `cmint deps list` | UML ASCII vcpkg dependency graph (`--filter`/`--target`/`--kit`/`--json`) |
 | | `cmint deps add [port]` | Interactive add with target/kit & visibility, auto-install & build |
 | | `cmint deps edit [port]` | Interactive UML dependency editor |
-| | `cmint deps remove [port]` | Remove package and unlink all targets/kits |
+| | `cmint deps remove [port]` | Remove vcpkg package and unlink all targets/kits |
 | | `cmint baseline [dir]` | Pin local vcpkg HEAD into `vcpkg.json` |
+| **Local / Prebuilt (`vendor`)** | `cmint vendor list` | Show vendored libraries (`SHARED`/`STATIC`/`INTERFACE`/`CMAKE`) & links |
+| | `cmint vendor add [name]` | Interactive/CLI add for DLL/lib/so/dylib, header-only SDK, or local CMake subdir |
+| | `cmint vendor edit [name]` | Interactive/CLI edit for paths, `--cmake-target`, defines, or target/kit links |
+| | `cmint vendor remove [name]` | Remove vendor and unlink all targets/kits (`--delete-files` cleans `third_party/`) |
 | **Structure** | `cmint add\|edit\|remove\|list target\|kit\|class\|file\|test` | Manage targets, kits, classes, files, and tests |
 | | `cmint tree [--target\|--kit\|--file]` | UML architecture diagram with overflow dump prompt |
 | **Build & Run** | `cmint run [target] [-- args...]` | Incremental build & run executable with arg/exit-code passthrough |

@@ -372,6 +372,39 @@ if(NOT interactive_macro_cmake MATCHES "if\\(WIN32\\)" OR
     message(FATAL_ERROR "Interactive macro editing did not persist conditional define:\n${interactive_macro_cmake}")
 endif()
 
+# Local/prebuilt vendor CLI + interactive wizard + tree + eject.
+set(vendor_project "${CMAKE_CURRENT_BINARY_DIR}/cli-vendor-${token}")
+run_cli(success new "${vendor_project}" --name vdemo --yes --no-local)
+file(WRITE "${vendor_project}/third_party/hdrsdk/include/hdrsdk.hpp" "#pragma once\ninline int hdr_val() { return 7; }\n")
+file(WRITE "${vendor_project}/third_party/sublib/CMakeLists.txt" "add_library(sublib INTERFACE)\nadd_library(sublib::sublib ALIAS sublib)\n")
+# Interactive vendor add (INTERFACE header-only with default vendor::hdrsdk target name).
+interact(success "hdrsdk\n3\n\nthird_party/hdrsdk/include\n\n\n\n" vendor add -C "${vendor_project}")
+run_cli(success vendor add sublib -C "${vendor_project}" --type CMAKE --source-dir third_party/sublib --target vdemo --yes --json)
+string(JSON vadd_ok GET "${cli_output}" ok)
+if(NOT vadd_ok)
+    message(FATAL_ERROR "vendor add --json failed: ${cli_output}")
+endif()
+run_cli(success vendor list -C "${vendor_project}")
+if(NOT cli_output MATCHES "hdrsdk \\[INTERFACE\\] -> vendor::hdrsdk" OR
+   NOT cli_output MATCHES "sublib \\[CMAKE\\] -> sublib::sublib")
+    message(FATAL_ERROR "vendor list output mismatch:\n${cli_output}")
+endif()
+run_cli(success tree "${vendor_project}")
+if(NOT cli_output MATCHES "<<vendor>>")
+    message(FATAL_ERROR "tree output did not label vendor dependency:\n${cli_output}")
+endif()
+# Ejecting a project with vendors relocates .cmint/cmake/Vendors.cmake -> cmake/Vendors.cmake.
+run_cli(success eject -C "${vendor_project}" --yes)
+if(EXISTS "${vendor_project}/.cmint" OR NOT EXISTS "${vendor_project}/cmake/Vendors.cmake")
+    message(FATAL_ERROR "eject did not relocate Vendors.cmake or remove .cmint")
+endif()
+file(READ "${vendor_project}/CMakeLists.txt" ejected_vendor_cmake)
+if(NOT ejected_vendor_cmake MATCHES "include\\(cmake/Vendors\\.cmake\\)" OR
+   ejected_vendor_cmake MATCHES "\\.cmint/cmake/")
+    message(FATAL_ERROR "ejected CMakeLists.txt still references .cmint or misses Vendors.cmake:\n${ejected_vendor_cmake}")
+endif()
+file(REMOVE_RECURSE "${vendor_project}")
+
 # Invalid supplied links and graph constraints retry only the dependency selection.
 run_cli(success add target linkbase -C "${project}" --yes)
 interact(success "linkbase\n" edit target demo_core -C "${project}" --name demo_core

@@ -210,6 +210,9 @@ Files render_shared(const Json& c) {
     }
     deps << "endfunction()\n";
     files["cmake/Dependencies.cmake"] = deps.str();
+    if (!structure.value("vendors", Json::array()).empty()) {
+        files["cmake/Vendors.cmake"] = render_vendors(structure);
+    }
 
     if (c.at("vcpkg").get<bool>()) {
         auto port_name = name;
@@ -404,8 +407,9 @@ Files render_seeds(const Json& c) {
             "1. **Do not hand-edit managed build files**: never edit `CMakeLists.txt`, `CMakePresets.json`, "
             "`vcpkg.json`, or anything under `.cmint/`. Put custom CMake logic in `cmake/User.cmake`.\n"
             "2. **Inspect structure first**: run `cmint tree` (or `cmint tree --json`) before reading files.\n"
-            "3. **Use CLI mutations**: add/edit/remove dependencies, targets, kits, classes, and tests with `--yes --json`:\n"
-            "   - `cmint deps add <port> --target <target> --yes --json`\n"
+            "3. **Use CLI mutations**: add/edit/remove dependencies, vendors, targets, kits, classes, and tests with `--yes --json`:\n"
+            "   - `cmint deps add <port> --target <target> --yes --json` (vcpkg packages)\n"
+            "   - `cmint vendor add <name> --type SHARED|STATIC|INTERFACE|CMAKE ... --yes --json` (local/prebuilt libs)\n"
             "   - `cmint add target|kit|class|test <name> --yes --json` (supports `--template`, `--split-template`, `--template-params`, `.tpp`/`.inl`/`.ipp`)\n"
             "   - `cmint edit target <name> --add-define 'win:NOMINMAX,debug:LOG=1,PUBLIC:APP=\"dev\"' --define-scope 'LOG=PUBLIC' --yes --json`\n"
             "   - `cmint build` / `cmint test` / `cmint run`\n"
@@ -537,6 +541,28 @@ cmint baseline
 Use `--no-install` on `deps add/edit/remove` to update metadata without running CMake/vcpkg
 immediately. Use `--package` and `--targets` (plus `--mode CONFIG|MODULE`) for ports without
 a built-in CMake mapping, or `--package -` for a manifest-only dependency.
+
+## Local and prebuilt libraries (`vendor`)
+
+Use `cmint vendor` (separate from `cmint deps` for vcpkg) to integrate non-vcpkg external
+libraries — prebuilt binaries (`.dll`/`.lib`/`.so`/`.dylib`/`.a` + headers), local header-only
+SDKs (`INTERFACE`), or local CMake subdirectories (`CMAKE` via `add_subdirectory`). Works with
+or without vcpkg, and stays standalone after `cmint eject`:
+
+```sh
+# Guided interactive wizard (default CMake target: vendor::<name>, or <name>::<name> for CMAKE).
+cmint vendor add
+# Prebuilt Windows DLL + import lib (--copy organizes files into third_party/<name>/ and wires POST_BUILD DLL copy + install).
+cmint vendor add foo --type SHARED --include ../foo/include \
+  --lib win:../foo/lib/foo.lib --dll win:../foo/bin/foo.dll --copy --target <target> --yes
+# Header-only SDK or local CMake subdirectory.
+cmint vendor add hdrsdk --type INTERFACE --include third_party/hdrsdk/include --yes
+cmint vendor add sublib --type CMAKE --source-dir third_party/sublib --cmake-target sublib::sublib --yes
+# Inspect, interactively edit paths/links/visibility, or remove (--delete-files cleans third_party/<name>/).
+cmint vendor list
+cmint vendor edit foo
+cmint vendor remove foo --delete-files --yes
+```
 
 ## Formatting, linting, and local toolchain
 

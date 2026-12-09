@@ -1,0 +1,7 @@
+cmake_minimum_required(VERSION 3.28)
+project(cmake_sub LANGUAGES CXX)
+add_library(cmake_sub STATIC src/cmake_sub.cpp)
+add_library(cmake_sub::cmake_sub ALIAS cmake_sub)
+target_include_directories(cmake_sub PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
+target_compile_features(cmake_sub PUBLIC cxx_std_17)
+set_target_properties(cmake_sub PROPERTIES POSITION_INDEPENDENT_CODE ON)

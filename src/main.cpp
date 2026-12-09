@@ -114,6 +114,14 @@ struct DependencyOptions {
     bool no_default_features{}, no_install{}, yes{}, dry_run{}, json{}, all{};
 };
 
+struct VendorOptions {
+    std::string directory{"."}, name, type, cmake_target, include, lib, dll, source_dir, defines;
+    std::string target, kit, scope, add_target, add_kit, remove_target, remove_kit;
+    std::string filter;
+    int page{1}, page_size{20};
+    bool copy{}, delete_files{}, yes{}, dry_run{}, json{}, all{};
+};
+
 struct StructureOptions {
     std::string directory{"."}, name, renamed, target, kit, visibility, type, links, name_space, depends, scope;
     std::string defines, add_define, remove_define, define_scope, system_libs, warnings_as_errors;
@@ -1093,6 +1101,145 @@ int dispatch(int argc, char** argv) {
         });
     });
 
+    VendorOptions vendor_list, vendor_add, vendor_edit, vendor_remove;
+    auto& vendor = *command("vendor", "Manage local/prebuilt libraries (DLL/lib/so/dylib, headers, or local CMake)",
+                            "Dependency commands");
+
+    auto& vlist = *vendor.add_subcommand("list", "Show vendored libraries and their target/kit links")
+        ->group("Dependency commands");
+    vlist.add_option("-C,--directory", vendor_list.directory, "Project directory (default: current)")->type_name("PATH");
+    vlist.add_option("--filter", vendor_list.filter, "Case-insensitive search across name, type, or CMake target");
+    vlist.add_option("--target", vendor_list.target, "Filter by linked project target");
+    vlist.add_option("--kit", vendor_list.kit, "Filter by linked kit");
+    vlist.add_option("--page", vendor_list.page, "Page number (default: 1)")->check(CLI::PositiveNumber);
+    vlist.add_option("--page-size", vendor_list.page_size, "Entries per page (default: 20; max: 100)")
+        ->check(CLI::Range(1, 100));
+    vlist.add_flag("--all", vendor_list.all, "Show all matching vendors");
+    vlist.add_flag("--json", vendor_list.json, "Print vendor mappings as JSON (for scripts)");
+    vlist.callback([&] {
+        Json opts = {
+            {"filter", vendor_list.filter}, {"target", vendor_list.target}, {"kit", vendor_list.kit},
+            {"page", vendor_list.page}, {"pageSize", vendor_list.page_size},
+            {"all", vendor_list.all}, {"json", vendor_list.json}
+        };
+        vendor_command(vendor_list.directory, "list", "", opts, false, false);
+    });
+
+    auto& vadd = *vendor.add_subcommand("add", "Add a local/prebuilt library (SHARED, STATIC, INTERFACE, or CMAKE)")
+        ->group("Dependency commands");
+    vadd.add_option("name", vendor_add.name, "Vendor name (lowercase, digits, '-' or '_'); omit to prompt");
+    vadd.add_option("-C,--directory", vendor_add.directory, "Project directory (default: current)")->type_name("PATH");
+    vadd.add_option("--type", vendor_add.type, "SHARED, STATIC, INTERFACE (header-only), or CMAKE (add_subdirectory)")
+        ->check(CLI::IsMember({"SHARED", "STATIC", "INTERFACE", "CMAKE"}));
+    vadd.add_option("--cmake-target", vendor_add.cmake_target, "CMake target name (default: vendor::<name>, or <name>::<name> for CMAKE)")
+        ->type_name("TARGET")->check(option_value);
+    vadd.add_option("--include", vendor_add.include, "Comma-separated include directory path(s)")
+        ->type_name("PATHS")->check(option_value);
+    vadd.add_option("--lib", vendor_add.lib, "Comma-separated link library path(s) (.lib/.a/.dylib/.so; supports win:/macos:/linux:, debug:/release:)")
+        ->type_name("PATHS")->check(option_value);
+    vadd.add_option("--dll,--runtime", vendor_add.dll, "Comma-separated runtime dynamic library path(s) (.dll/.dylib/.so) for POST_BUILD copy & install")
+        ->type_name("PATHS")->check(option_value);
+    vadd.add_option("--source-dir", vendor_add.source_dir, "Local directory containing CMakeLists.txt (for --type CMAKE)")
+        ->type_name("PATH")->check(option_value);
+    vadd.add_option("--defines", vendor_add.defines, "Extra INTERFACE compile macros (comma-separated)")
+        ->type_name("MACROS")->check(option_value);
+    vadd.add_flag("--copy,!--no-copy", vendor_add.copy, "Copy external vendor files into third_party/<name>/");
+    vadd.add_option("--target", vendor_add.target, "Comma-separated project target(s) to link")
+        ->type_name("TARGETS")->check(option_value);
+    vadd.add_option("--kit", vendor_add.kit, "Comma-separated kit(s) to link")
+        ->type_name("KITS")->check(option_value);
+    vadd.add_option("--scope", vendor_add.scope, "Link visibility: PRIVATE or PUBLIC")
+        ->check(CLI::IsMember({"PRIVATE", "PUBLIC"}))->type_name("SCOPE");
+    vadd.add_flag("--yes", vendor_add.yes, "Skip prompts and use defaults");
+    dry_run(vadd, vendor_add.dry_run);
+    vadd.add_flag("--json", vendor_add.json, "Print structured JSON summary (for scripts/agents)");
+    vadd.footer("Examples:\n"
+                "  cmint vendor add\n"
+                "  cmint vendor add foo --type SHARED --include ../foo/include --lib win:../foo/lib/foo.lib --dll win:../foo/bin/foo.dll --copy --yes\n"
+                "  cmint vendor add bar --type INTERFACE --include third_party/bar/include --yes\n"
+                "  cmint vendor add sub --type CMAKE --source-dir third_party/sub --cmake-target sub::sub --yes");
+    vadd.callback([&] {
+        Json opts = Json::object();
+        if (!vendor_add.type.empty()) opts["type"] = vendor_add.type;
+        if (!vendor_add.cmake_target.empty()) opts["cmakeTarget"] = vendor_add.cmake_target;
+        if (!vendor_add.include.empty()) opts["include"] = vendor_add.include;
+        if (!vendor_add.lib.empty()) opts["lib"] = vendor_add.lib;
+        if (!vendor_add.dll.empty()) opts["dll"] = vendor_add.dll;
+        if (!vendor_add.source_dir.empty()) opts["sourceDir"] = vendor_add.source_dir;
+        if (!vendor_add.defines.empty()) opts["defines"] = vendor_add.defines;
+        if (vadd.count("--copy")) opts["copy"] = vendor_add.copy;
+        if (!vendor_add.target.empty()) opts["target"] = vendor_add.target;
+        if (!vendor_add.kit.empty()) opts["kit"] = vendor_add.kit;
+        if (!vendor_add.scope.empty()) opts["scope"] = vendor_add.scope;
+        run_json_write("vendor add", vendor_add.dry_run, vendor_add.json, [&] {
+            vendor_command(vendor_add.directory, "add", vendor_add.name, opts, vendor_add.yes, vendor_add.dry_run);
+        });
+    });
+
+    auto& vedit = *vendor.add_subcommand("edit", "Edit a vendor's paths, CMake target, defines, or target/kit links")
+        ->group("Dependency commands");
+    vedit.add_option("name", vendor_edit.name, "Vendor name or partial match; omit to select interactively");
+    vedit.add_option("-C,--directory", vendor_edit.directory, "Project directory (default: current)")->type_name("PATH");
+    vedit.add_option("--cmake-target", vendor_edit.cmake_target, "Update CMake target name")
+        ->type_name("TARGET")->check(option_value);
+    vedit.add_option("--include", vendor_edit.include, "Replace include directory path(s) ('-' clears)")
+        ->type_name("PATHS")->check(option_value);
+    vedit.add_option("--lib", vendor_edit.lib, "Replace link library path(s) ('-' clears)")
+        ->type_name("PATHS")->check(option_value);
+    vedit.add_option("--dll,--runtime", vendor_edit.dll, "Replace runtime dynamic library path(s) ('-' clears)")
+        ->type_name("PATHS")->check(option_value);
+    vedit.add_option("--source-dir", vendor_edit.source_dir, "Update local CMake source directory")
+        ->type_name("PATH")->check(option_value);
+    vedit.add_option("--defines", vendor_edit.defines, "Replace INTERFACE compile macros ('-' clears)")
+        ->type_name("MACROS")->check(option_value);
+    vedit.add_option("--add-target", vendor_edit.add_target, "Comma-separated project target(s) to link")
+        ->type_name("TARGETS")->check(option_value);
+    vedit.add_option("--add-kit", vendor_edit.add_kit, "Comma-separated kit(s) to link")
+        ->type_name("KITS")->check(option_value);
+    vedit.add_option("--remove-target", vendor_edit.remove_target, "Comma-separated project target(s) to unlink")
+        ->type_name("TARGETS")->check(option_value);
+    vedit.add_option("--remove-kit", vendor_edit.remove_kit, "Comma-separated kit(s) to unlink")
+        ->type_name("KITS")->check(option_value);
+    vedit.add_option("--scope", vendor_edit.scope, "Link visibility: PRIVATE or PUBLIC")
+        ->check(CLI::IsMember({"PRIVATE", "PUBLIC"}))->type_name("SCOPE");
+    vedit.add_flag("--yes", vendor_edit.yes, "Skip prompts when applying explicit edit flags");
+    dry_run(vedit, vendor_edit.dry_run);
+    vedit.add_flag("--json", vendor_edit.json, "Print structured JSON summary (for scripts/agents)");
+    vedit.callback([&] {
+        Json opts = Json::object();
+        if (!vendor_edit.cmake_target.empty()) opts["cmakeTarget"] = vendor_edit.cmake_target;
+        if (!vendor_edit.include.empty()) opts["include"] = vendor_edit.include;
+        if (!vendor_edit.lib.empty()) opts["lib"] = vendor_edit.lib;
+        if (!vendor_edit.dll.empty()) opts["dll"] = vendor_edit.dll;
+        if (!vendor_edit.source_dir.empty()) opts["sourceDir"] = vendor_edit.source_dir;
+        if (!vendor_edit.defines.empty()) opts["defines"] = vendor_edit.defines;
+        if (!vendor_edit.add_target.empty()) opts["addTarget"] = vendor_edit.add_target;
+        if (!vendor_edit.add_kit.empty()) opts["addKit"] = vendor_edit.add_kit;
+        if (!vendor_edit.remove_target.empty()) opts["removeTarget"] = vendor_edit.remove_target;
+        if (!vendor_edit.remove_kit.empty()) opts["removeKit"] = vendor_edit.remove_kit;
+        if (!vendor_edit.scope.empty()) opts["scope"] = vendor_edit.scope;
+        run_json_write("vendor edit", vendor_edit.dry_run, vendor_edit.json, [&] {
+            vendor_command(vendor_edit.directory, "edit", vendor_edit.name, opts, vendor_edit.yes, vendor_edit.dry_run);
+        });
+    });
+
+    auto& vremove = *vendor.add_subcommand("remove", "Remove a vendor and unlink it from all targets/kits")
+        ->group("Dependency commands");
+    vremove.add_option("name", vendor_remove.name, "Vendor name or partial match; omit to select interactively");
+    vremove.add_option("-C,--directory", vendor_remove.directory, "Project directory (default: current)")->type_name("PATH");
+    vremove.add_flag("--delete-files,!--keep-files", vendor_remove.delete_files,
+                     "Also delete local copied directory third_party/<name>/");
+    vremove.add_flag("--yes", vendor_remove.yes, "Skip confirmation prompt");
+    dry_run(vremove, vendor_remove.dry_run);
+    vremove.add_flag("--json", vendor_remove.json, "Print structured JSON summary (for scripts/agents)");
+    vremove.callback([&] {
+        Json opts = Json::object();
+        if (vremove.count("--delete-files")) opts["deleteFiles"] = vendor_remove.delete_files;
+        run_json_write("vendor remove", vendor_remove.dry_run, vendor_remove.json, [&] {
+            vendor_command(vendor_remove.directory, "remove", vendor_remove.name, opts, vendor_remove.yes, vendor_remove.dry_run);
+        });
+    });
+
     command("doctor", "Inspect installed tools and compilers", "Toolchain and build")->callback(doctor);
     auto& local_cmd = *command("local", "Set up this machine's toolchain and presets", "Toolchain and build");
     directory(local_cmd, local.directory);
@@ -1286,6 +1433,8 @@ int dispatch(int argc, char** argv) {
         if (app.get_subcommands().empty()) std::cout << app.help();
         else if (deps.parsed() && deps.get_subcommands().empty()) {
             show_help(app, {"deps"});
+        } else if (vendor.parsed() && vendor.get_subcommands().empty()) {
+            show_help(app, {"vendor"});
         }
     } catch (const CLI::ParseError& error) {
         if (json_requested && error.get_exit_code() != 0) {

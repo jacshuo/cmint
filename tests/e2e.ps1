@@ -545,6 +545,162 @@ int main(int argc, char** argv) {
     $null = Invoke-Check @('tree', $project, '--target', 'engine', '--max-lines', '5') -Directory $work -InputText "2`n`n"
     Assert (Test-Path -LiteralPath (Join-Path $work 'engine-depmap.txt')) 'tree overflow default dump missing'
 
+    # Template lifecycle (.tpp/.inl, persistent template kits, class conversion),
+    # conditional/string macros, --define-scope, version header, and header-guard --migrate.
+    $null = Invoke-Check @('add', 'kit', 'algos', '-C', $project, '--target', 'engine', '--visibility', 'public', '--template', '--yes')
+    $null = Invoke-Check @('edit', 'kit', 'algos', '-C', $project, '--no-template', '--yes')
+    $null = Invoke-Check @('edit', 'kit', 'algos', '-C', $project, '--template', '--yes')
+    $null = Invoke-Check @('add', 'class', 'RingBuf', '-C', $project, '--kit', 'algos', '--template-params', 'typename T, int N', '--split-template', '--yes')
+    Assert ((Test-Path -LiteralPath (Join-Path $project 'include\sample\algos\ring_buf.hpp')) -and
+            (Test-Path -LiteralPath (Join-Path $project 'include\sample\algos\ring_buf.tpp'))) 'split template class missing .hpp/.tpp'
+    $null = Invoke-Check @('add', 'file', 'helper.inl', '-C', $project, '--kit', 'algos', '--yes')
+    $null = Invoke-Check @('edit', 'class', 'RingBuf', '-C', $project, '--no-template', '--yes')
+    Assert ((Test-Path -LiteralPath (Join-Path $project 'src\algos\ring_buf.cpp')) -and
+            -not (Test-Path -LiteralPath (Join-Path $project 'include\sample\algos\ring_buf.tpp'))) 'template -> non-template conversion failed'
+    $null = Invoke-Check @('edit', 'class', 'RingBuf', '-C', $project, '--template', '--template-params', 'typename Item', '--yes')
+    Assert (-not (Test-Path -LiteralPath (Join-Path $project 'src\algos\ring_buf.cpp'))) 'non-template -> template conversion failed'
+    $null = Invoke-Check @('edit', 'target', 'engine', '-C', $project, '--add-define', 'win:E2E_WIN=1,debug:E2E_DBG=1,PUBLIC:E2E_LABEL="ok"', '--yes')
+    $null = Invoke-Check @('edit', 'target', 'engine', '-C', $project, '--define-scope', 'win:E2E_WIN=PUBLIC', '--yes')
+    Check-Unchanged @('edit', 'target', 'engine', '-C', $project, '--add-define', 'bogus:BAD=1', '--yes') 'Unsupported compile macro prefix|Invalid target define'
+    Check-Unchanged @('edit', 'target', 'engine', '-C', $project, '--add-define', 'BAD_STR="unterminated', '--yes') 'Invalid target define'
+    Check-Unchanged @('edit', 'target', 'engine', '-C', $project, '--define-scope', 'NO_SUCH=PUBLIC', '--yes') 'Define not found'
+    $null = Invoke-Check @('set', 'header-guard', 'pragma', '--migrate', '-C', $project)
+    Assert (([IO.File]::ReadAllText((Join-Path $project 'include\sample\algos\ring_buf.hpp'))) -match '#pragma once') 'migrate to pragma failed'
+    $null = Invoke-Check @('set', 'header-guard', 'guard', '--migrate', '-C', $project)
+    Assert (([IO.File]::ReadAllText((Join-Path $project 'include\sample\algos\ring_buf.hpp'))) -match '#ifndef CMINT_INCLUDE_SAMPLE_ALGOS_RING_BUF_HPP_INCLUDED') 'migrate to guard failed'
+    Check-Unchanged @('set', 'version', '1.0.0', '--migrate', '-C', $project) '--migrate is only supported'
+    $null = Invoke-Check @('build', $project)
+    $null = Invoke-Check @('edit', 'target', 'engine', '-C', $project, '--remove-define', 'win:E2E_WIN,debug:E2E_DBG,E2E_LABEL', '--yes')
+    $null = Invoke-Check @('remove', 'class', 'RingBuf', '-C', $project, '--yes')
+    $null = Invoke-Check @('remove', 'file', 'include/sample/algos/helper.inl', '-C', $project, '--yes')
+    $null = Invoke-Check @('remove', 'kit', 'algos', '-C', $project, '--yes')
+
+    # Real local/prebuilt vendor libraries (SHARED DLL+LIB, STATIC LIB, INTERFACE, CMAKE) + real vcpkg coexistence
+    # + exhaustive option/boundary/error checks + real build/run/install + eject standalone build/run.
+    $vendorFixtures = Join-Path $PSScriptRoot 'fixtures\vendor'
+    $vendorBuildRoot = Join-Path $work 'prebuilt-vendors'
+    & cmake -S (Join-Path $vendorFixtures 'shared_math') -B (Join-Path $vendorBuildRoot 'shared_math') -G Ninja -DCMAKE_BUILD_TYPE=Release | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw 'Failed to configure shared_math fixture' }
+    & cmake --build (Join-Path $vendorBuildRoot 'shared_math') --parallel | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw 'Failed to build shared_math fixture' }
+    & cmake -S (Join-Path $vendorFixtures 'static_util') -B (Join-Path $vendorBuildRoot 'static_util') -G Ninja -DCMAKE_BUILD_TYPE=Release | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw 'Failed to configure static_util fixture' }
+    & cmake --build (Join-Path $vendorBuildRoot 'static_util') --parallel | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw 'Failed to build static_util fixture' }
+    $sharedLib = Join-Path $vendorBuildRoot 'shared_math\shared_math.lib'
+    $sharedDll = Join-Path $vendorBuildRoot 'shared_math\shared_math.dll'
+    $staticLib = Join-Path $vendorBuildRoot 'static_util\static_util.lib'
+    Assert ((Test-Path -LiteralPath $sharedLib) -and (Test-Path -LiteralPath $sharedDll) -and (Test-Path -LiteralPath $staticLib)) 'Prebuilt Windows vendor binaries missing'
+
+    # Negative & boundary checks for vendor.
+    $null = Invoke-Check @('vendor')
+    $null = Invoke-Check @('vendor', 'list', '-C', $project)
+    $null = Invoke-Check @('vendor', 'list', '-C', $project, '--json')
+    Check-Unchanged @('vendor', 'add', 'BAD_NAME', '-C', $project, '--type', 'INTERFACE', '--include', (Join-Path $vendorFixtures 'hdr_sdk\include'), '--yes') 'Invalid vendor name'
+    Check-Unchanged @('vendor', 'add', 'badtgt', '-C', $project, '--type', 'INTERFACE', '--cmake-target', 'bad target!', '--include', (Join-Path $vendorFixtures 'hdr_sdk\include'), '--yes') 'Invalid CMake target'
+    Check-Unchanged @('vendor', 'add', 'badif', '-C', $project, '--type', 'INTERFACE', '--include', (Join-Path $vendorFixtures 'hdr_sdk\include'), '--lib', $staticLib, '--yes') 'INTERFACE vendor cannot specify'
+    Check-Unchanged @('vendor', 'add', 'badst', '-C', $project, '--type', 'STATIC', '--lib', $staticLib, '--dll', $sharedDll, '--yes') 'STATIC vendor cannot specify'
+    Check-Unchanged @('vendor', 'add', 'badcm', '-C', $project, '--type', 'CMAKE', '--source-dir', (Join-Path $vendorFixtures 'cmake_sub'), '--lib', $staticLib, '--yes') 'CMAKE vendor cannot specify'
+    Check-Unchanged @('vendor', 'add', 'badsh', '-C', $project, '--type', 'SHARED', '--source-dir', (Join-Path $vendorFixtures 'cmake_sub'), '--lib', $sharedLib, '--yes') 'SHARED vendor cannot specify'
+    Check-Unchanged @('vendor', 'add', 'nolibs', '-C', $project, '--type', 'STATIC', '--include', (Join-Path $vendorFixtures 'static_util\include'), '--yes') 'required for STATIC'
+    Check-Unchanged @('vendor', 'add', 'nosh', '-C', $project, '--type', 'SHARED', '--include', (Join-Path $vendorFixtures 'shared_math\include'), '--yes') 'required for SHARED'
+    Check-Unchanged @('vendor', 'add', 'badpath', '-C', $project, '--type', 'INTERFACE', '--include', 'bad;rm', '--yes') 'Invalid characters in vendor path'
+    Check-Unchanged @('vendor', 'add', 'missingcopy', '-C', $project, '--type', 'INTERFACE', '--include', (Join-Path $work 'does-not-exist'), '--copy', '--yes') 'does not exist'
+    Check-Unchanged @('vendor', 'add', 'badowner', '-C', $project, '--type', 'INTERFACE', '--include', (Join-Path $vendorFixtures 'hdr_sdk\include'), '--copy', '--target', 'no-such-target', '--yes') 'Unknown target'
+    Assert (-not (Test-Path -LiteralPath (Join-Path $project 'third_party\badowner'))) 'failed vendor add leaked third_party files'
+    Check-Unchanged @('vendor', 'add', 'badkit', '-C', $project, '--type', 'INTERFACE', '--include', (Join-Path $vendorFixtures 'hdr_sdk\include'), '--kit', 'no-such-kit', '--yes') 'Unknown kit'
+    Check-Unchanged @('vendor', 'remove', 'absent', '-C', $project, '--yes') 'No vendored libraries'
+
+    Check-Unchanged @('vendor', 'add', 'shared_math', '-C', $project, '--type', 'SHARED', '--include', (Join-Path $vendorFixtures 'shared_math\include'),
+        '--lib', "win:$sharedLib", '--dll', "win:$sharedDll", '--copy', '--target', 'sample', '--yes', '--dry-run')
+    Assert (-not (Test-Path -LiteralPath (Join-Path $project 'third_party\shared_math'))) 'vendor add --dry-run copied files'
+
+    $null = Invoke-Check @('vendor', 'add', 'shared_math', '-C', $project, '--type', 'SHARED',
+        '--include', (Join-Path $vendorFixtures 'shared_math\include'),
+        '--lib', "win:$sharedLib", '--dll', "win:$sharedDll",
+        '--defines', 'VENDOR_SHARED_ENABLED=1', '--copy', '--target', 'engine', '--scope', 'PUBLIC', '--yes', '--json')
+    Check-Unchanged @('vendor', 'add', 'shared_math', '-C', $project, '--type', 'INTERFACE', '--include', (Join-Path $vendorFixtures 'hdr_sdk\include'), '--yes') 'already exists'
+    $null = Invoke-Check @('vendor', 'add', 'static_util', '-C', $project, '--type', 'STATIC',
+        '--include', (Join-Path $vendorFixtures 'static_util\include'),
+        '--lib', "win:$staticLib", '--copy', '--target', 'sample', '--scope', 'PRIVATE', '--yes')
+    $hdrIncPath = (Join-Path $vendorFixtures 'hdr_sdk\include') -replace '\\', '/'
+    $null = Invoke-Check @('vendor', 'add', '-C', $project) -InputText "hdr_sdk`n3`n`n$hdrIncPath`n`ny`ntarget:sample`nPRIVATE`n"
+    $null = Invoke-Check @('vendor', 'add', 'cmake_sub', '-C', $project, '--type', 'CMAKE',
+        '--source-dir', (Join-Path $vendorFixtures 'cmake_sub'), '--cmake-target', 'cmake_sub::cmake_sub',
+        '--copy', '--target', 'sample', '--yes')
+
+    $vlist = Invoke-Check @('vendor', 'list', '-C', $project, '--filter', 'shared', '--page', '1', '--page-size', '10')
+    Assert ($vlist.Out -match 'shared_math \[SHARED\] -> vendor::shared_math') 'vendor list missing shared_math'
+    $null = Invoke-Check @('vendor', 'list', '-C', $project, '--target', 'sample', '--all')
+    $null = Invoke-Check @('vendor', 'list', '-C', $project, '--json')
+    Check-Unchanged @('vendor', 'edit', 'shared_math', '-C', $project, '--yes') 'Supply edit flags'
+    Check-Unchanged @('vendor', 'edit', 'shared_math', '-C', $project) 'Cancelled' "cancel`n"
+    $null = Invoke-Check @('vendor', 'edit', 'static_util', '-C', $project, '--cmake-target', 'custom::static_util', '--defines', 'VENDOR_STATIC_ON=1', '--scope', 'PRIVATE', '--yes')
+    $null = Invoke-Check @('vendor', 'edit', 'hdr_sdk', '-C', $project, '--add-target', 'engine', '--remove-target', 'engine', '--yes')
+    $null = Invoke-Check @('vendor', 'edit', 'shared_math', '-C', $project) -InputText "edit-visibility`nengine`nPUBLIC`nsave`n"
+
+    $null = Invoke-Check @('deps', 'add', 'nlohmann-json', '-C', $project, '--target', 'sample', '--scope', 'PRIVATE', '--yes')
+    $sampleMain = Join-Path $project 'apps\sample\src\main.cpp'
+    $savedSampleMain = [IO.File]::ReadAllText($sampleMain)
+    Write-Fixture $sampleMain @"
+#include <iostream>
+#include <nlohmann/json.hpp>
+#include <sample/version.hpp>
+#include <shared_math.hpp>
+#include <static_util.hpp>
+#include <hdr_sdk.hpp>
+#include <cmake_sub.hpp>
+#if !defined(VENDOR_SHARED_ENABLED) || !defined(VENDOR_STATIC_ON)
+#error "Vendor defines not propagated"
+#endif
+int main() {
+    const int total = vendor_math::add_scaled(2, 3) + vendor_static::triple(4) + vendor_hdr::magic_offset() + vendor_sub::square(5);
+    nlohmann::json payload = {{"total", total}, {"ver", sample::version_string}};
+    std::cout << payload.dump() << "\n";
+    return total == 94 ? 0 : 2;
+}
+"@
+    $null = Invoke-Check @('build', $project)
+    $vrun = Invoke-Check @('run', '-C', $project, 'sample')
+    Assert ($vrun.Out -match '"total":94') "Real vendor + vcpkg executable produced wrong output: $($vrun.Out)"
+    $vendorSdkOut = Join-Path $work 'vendor-sdk-out'
+    $null = Invoke-Check @('install', '-C', $project, '--prefix', $vendorSdkOut)
+    Assert (Test-Path -LiteralPath (Join-Path $vendorSdkOut 'bin\shared_math.dll')) 'install missed vendor DLL in bin/'
+    $installedOut = & (Join-Path $vendorSdkOut 'bin\sample.exe')
+    Assert (($installedOut -join "`n") -match '"total":94') 'Installed executable failed to load vendored DLL'
+
+    $ejectProject = Join-Path $work 'eject-vendor-check'
+    Copy-Item -Recurse -Force -LiteralPath $project -Destination $ejectProject
+    Remove-Item -Recurse -Force -ErrorAction SilentlyContinue (Join-Path $ejectProject 'build'), (Join-Path $ejectProject 'compile_commands.json')
+    $null = Invoke-Check @('eject', '-C', $ejectProject, '--dry-run')
+    Assert (Test-Path -LiteralPath (Join-Path $ejectProject '.cmint')) 'eject --dry-run removed .cmint'
+    $null = Invoke-Check @('eject', '-C', $ejectProject, '--yes')
+    Assert ((-not (Test-Path -LiteralPath (Join-Path $ejectProject '.cmint'))) -and
+            (Test-Path -LiteralPath (Join-Path $ejectProject 'cmake\Vendors.cmake'))) 'eject did not relocate Vendors.cmake'
+    Push-Location $ejectProject
+    try {
+        & cmake --preset local | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw 'Ejected standalone cmake configure failed' }
+        & cmake --build --preset local --parallel | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw 'Ejected standalone cmake build failed' }
+        $ejectedOut = & (Join-Path $ejectProject 'build\local\bin\sample.exe')
+        Assert (($ejectedOut -join "`n") -match '"total":94') 'Ejected standalone executable failed'
+    } finally { Pop-Location }
+
+    Write-Fixture $sampleMain $savedSampleMain
+    $null = Invoke-Check @('deps', 'remove', 'nlohmann-json', '-C', $project, '--yes')
+    $null = Invoke-Check @('set', $project, 'vcpkg', 'false')
+    Check-Unchanged @('vendor', 'remove', 'shared_math', '-C', $project, '--delete-files', '--yes', '--dry-run')
+    Assert (Test-Path -LiteralPath (Join-Path $project 'third_party\shared_math')) 'vendor remove --dry-run deleted files'
+    $null = Invoke-Check @('vendor', 'remove', 'hdr_sdk', '-C', $project, '--keep-files', '--yes')
+    Assert (Test-Path -LiteralPath (Join-Path $project 'third_party\hdr_sdk')) 'vendor remove --keep-files deleted files'
+    Remove-Item -Recurse -Force (Join-Path $project 'third_party\hdr_sdk')
+    $null = Invoke-Check @('vendor', 'remove', 'shared_math', '-C', $project, '--delete-files', '--yes')
+    $null = Invoke-Check @('vendor', 'remove', 'static_util', '-C', $project, '--delete-files', '--yes')
+    $null = Invoke-Check @('vendor', 'remove', 'cmake_sub', '-C', $project, '--delete-files', '--yes')
+    Assert (-not (Test-Path -LiteralPath (Join-Path $project 'third_party\shared_math'))) 'vendor remove --delete-files left files'
+    $null = Invoke-Check @('build', $project)
+
     foreach ($leaf in $leafCommands) {
         $covered = @($records | Where-Object {
             $invocation = $_.arguments -join ' '

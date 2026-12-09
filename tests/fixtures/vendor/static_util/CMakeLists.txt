@@ -1,0 +1,6 @@
+cmake_minimum_required(VERSION 3.28)
+project(static_util LANGUAGES CXX)
+add_library(static_util STATIC src/static_util.cpp)
+target_include_directories(static_util PUBLIC include)
+target_compile_features(static_util PUBLIC cxx_std_17)
+set_target_properties(static_util PROPERTIES POSITION_INDEPENDENT_CODE ON)

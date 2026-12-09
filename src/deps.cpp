@@ -1270,6 +1270,8 @@ void tree_command(const fs::path& input_root, const Json& options) {
                 kit_section.push_back("      --- <<uses>> ---> kit " + dep_kit.get<std::string>());
             for (const auto& pkg : kit.value("packages", Json::array()))
                 kit_section.push_back("      --- <<vcpkg>> --> pkg " + pkg.get<std::string>());
+            for (const auto& vname : kit.value("vendors", Json::array()))
+                kit_section.push_back("      --- <<vendor>> -> vendor " + vname.get<std::string>());
         }
         if (!kit_section.empty()) {
             box_lines.push_back("---");
@@ -1327,6 +1329,9 @@ void tree_command(const fs::path& input_root, const Json& options) {
         diagram << '\n';
         for (const auto& line : build_uml_box(box_lines, 56)) diagram << "  " << line << '\n';
 
+        std::set<std::string> vendor_ctargets;
+        for (const auto& v : config.value("vendors", Json::array()))
+            vendor_ctargets.insert(v.at("cmakeTarget").get<std::string>());
         std::vector<std::string> edges;
         for (const auto& link : t.at("links")) {
             const auto lname = link.get<std::string>();
@@ -1334,7 +1339,7 @@ void tree_command(const fs::path& input_root, const Json& options) {
                 t.at("linkScopes").value(lname, kind == "EXECUTABLE" ? "PRIVATE" : "PUBLIC");
             const auto target_tag = target_kinds.contains(lname)
                 ? "[" + target_kinds.at(lname) + "]"
-                : "<<external>>";
+                : (vendor_ctargets.contains(lname) ? "<<vendor>>" : "<<vcpkg>>");
             edges.push_back("<<" + scope + ">> ---> " + lname + " " + target_tag);
         }
         for (const auto& slib : t.value("systemLibs", Json::array()))

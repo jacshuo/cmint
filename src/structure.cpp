@@ -957,10 +957,13 @@ void validate_structure(const Json& c) {
     require(expected_apps == actual_apps, "Executable list does not match the target registry");
     require(c.contains("testCases") || c.at("tests") == false || c.at("layout") == "app" || primary_library,
             "The initial core smoke test requires the primary library");
+    validate_vendors(c);
     std::set<std::string> visiting, visited;
     std::set<std::string> external;
     for (const auto& dep : c.at("dependencies"))
         for (const auto& imported : dep.at("targets")) external.insert(imported);
+    for (const auto& v : c.value("vendors", Json::array()))
+        external.insert(v.at("cmakeTarget").get<std::string>());
     std::function<void(const std::string&)> visit = [&](const std::string& n) {
         if (visited.contains(n)) return;
         require(visiting.insert(n).second, "Target dependency cycle: " + n);
@@ -1044,6 +1047,25 @@ void validate_structure(const Json& c) {
                                 owner.at("links").end(),
                             "Kit package dependency requires target " + owner.at("name").get<std::string>() +
                                 " to link " + imported.get<std::string>());
+            }
+        }
+        if (kit.contains("vendors")) {
+            require(kit.at("vendors").is_array(), "Kit vendors must be an array");
+            std::set<std::string> kit_vendors;
+            const auto& owner = target(c, kit.at("target"));
+            const auto all_vendors = c.value("vendors", Json::array());
+            for (const auto& vitem : kit.at("vendors")) {
+                require(vitem.is_string(), "Kit vendor entry must be a string");
+                const auto vname = vitem.get<std::string>();
+                require(kit_vendors.insert(vname).second, "Duplicate kit vendor dependency: " + vname);
+                const auto found = std::find_if(all_vendors.begin(), all_vendors.end(),
+                                                [&](const Json& v) { return v.at("name") == vname; });
+                require(found != all_vendors.end(), "Kit refers to unknown vendor: " + vname);
+                const auto ctarget = found->at("cmakeTarget").get<std::string>();
+                require(std::find(owner.at("links").begin(), owner.at("links").end(), ctarget) !=
+                            owner.at("links").end(),
+                        "Kit vendor dependency requires target " + owner.at("name").get<std::string>() +
+                            " to link " + ctarget);
             }
         }
     }
@@ -1155,6 +1177,9 @@ Files render_structure(const Json& c) {
             "if(PROJECT_IS_TOP_LEVEL)\n    option(BUILD_TESTING \"Build tests\" "
          << (c.at("tests").get<bool>() ? "ON" : "OFF") << ")\nendif()\n"
          << "include(.cmint/cmake/ProjectOptions.cmake)\ninclude(.cmint/cmake/Dependencies.cmake)\n";
+    if (!c.value("vendors", Json::array()).empty()) {
+        root << "include(.cmint/cmake/Vendors.cmake)\n";
+    }
     const auto ns = c.at("namespace").get<std::string>();
     std::string package = std::string(managed) + "@PACKAGE_INIT@\ninclude(CMakeFindDependencyMacro)\n";
     std::set<std::string> packages;
@@ -1403,7 +1428,11 @@ Files render_structure(const Json& c) {
         }
         files["cmake/Tests.cmake"] = tests;
     }
-    root << "endif()\ninclude(cmake/User.cmake OPTIONAL)\n";
+    root << "endif()\n";
+    if (!c.value("vendors", Json::array()).empty()) {
+        root << "cmint_vendor_runtime_setup()\n";
+    }
+    root << "include(cmake/User.cmake OPTIONAL)\n";
     files["CMakeLists.txt"] = root.str();
     return files;
 }
