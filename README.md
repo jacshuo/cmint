@@ -161,7 +161,7 @@ cmint show                       # Print shared project config as JSON
 cmint set standard 20            # Update one shared setting without passing a path
 cmint set version 1.2.0
 cmint set library-type SHARED    # STATIC or SHARED
-cmint set header-guard pragma    # guard (#ifndef/#define, default) or pragma (#pragma once)
+cmint set header-guard pragma    # guard (#ifndef/#define, default) or pragma (#pragma once); add --migrate to convert existing headers
 cmint set apps client,server
 cmint set tests true
 cmint edit                       # Re-open interactive project wizard
@@ -211,21 +211,26 @@ cmint deps remove fmt --yes
 ## 6. Architecture Evolution: `target`, `kit`, `class`, `file` & `status --sync`
 
 ```sh
-# Targets: STATIC, SHARED, INTERFACE (header-only), or EXECUTABLE
+# Targets: STATIC, SHARED, INTERFACE (header-only), or EXECUTABLE (every library generates <prefix>/version.<ext>)
 cmint add target network --type SHARED --namespace demo::net --yes
 cmint add target protocol --type INTERFACE --defines PROTO_V2=1 --yes
-cmint edit target network --add-define ENABLE_TRACY=1 --scope PRIVATE --yes
-cmint edit target network --remove-define ENABLE_TRACY --yes
+cmint edit target network --add-define 'win:NOMINMAX,debug:ENABLE_TRACY=1,PUBLIC:APP_CHANNEL="dev"' --yes
+cmint edit target network --define-scope 'debug:ENABLE_TRACY=PUBLIC' --yes
+cmint edit target network --remove-define debug:ENABLE_TRACY --yes
+cmint edit target network                                    # Interactive mode includes optional macro manager
 cmint edit target network --system-libs win:ws2_32,linux:pthread,framework:Foundation --warnings-as-errors true --yes
 
-# Kits (public/internal modules inside a target) & Classes
+# Kits (public/internal modules inside a target) & Classes (including split .tpp templates & conversions)
 cmint add kit http --target network --visibility public --yes
-cmint add kit cache --target network --template --yes        # Header-only template kit
+cmint add kit cache --target network --template --yes        # Persistent template kit (classes default to templates)
 cmint add class Request --kit http --yes
+cmint add class RingBuffer --kit cache --template-params "typename T, std::size_t N" --split-template --yes
 cmint edit class Request --name HttpRequest --yes            # Renames files, include guards, symbol & references
+cmint edit class HttpRequest --template --yes                # Convert class between template and non-template
 
-# Files & IDE drift synchronization
+# Files (.hxx/.cxx/.tpp/.inl/.ipp) & IDE drift synchronization
 cmint add file parser.cxx --target network --yes
+cmint add file detail.inl --target protocol --yes
 cmint edit file parser --name token_parser.cxx --yes         # Rewrites direct #includes automatically
 cmint status                                                 # Detect untracked/missing files & unlinked deps
 cmint status --sync                                          # Register IDE-created files & prune deleted ones

@@ -107,7 +107,7 @@ if(regenerated MATCHES "hand edit")
     message(FATAL_ERROR "Managed file was not overwritten")
 endif()
 set(class_input "${project}/interactive-input.txt")
-file(WRITE "${class_input}" "\n\n\ny\n")
+file(WRITE "${class_input}" "\n\n\ny\n\n\n")
 execute_process(COMMAND "${CLI}" add class Box -C "${project}"
     INPUT_FILE "${class_input}" RESULT_VARIABLE status OUTPUT_VARIABLE output ERROR_VARIABLE error)
 if(NOT status EQUAL 0)
@@ -342,8 +342,34 @@ endif()
 run_cli(success set header-guard guard -C "${project}/pragma-demo")
 run_cli(success add class Gadget -C "${project}/pragma-demo" --visibility public --yes)
 file(READ "${project}/pragma-demo/include/pragma_demo/gadget.hxx" guard_class_header)
-if(NOT guard_class_header MATCHES "#ifndef CMINT_" OR guard_class_header MATCHES "#pragma once")
+if(NOT guard_class_header MATCHES "#ifndef CMINT_INCLUDE_PRAGMA_DEMO_GADGET_HXX_INCLUDED" OR guard_class_header MATCHES "#pragma once")
     message(FATAL_ERROR "set header-guard guard did not switch generated header style:\n${guard_class_header}")
+endif()
+# Batch migrate existing tracked headers with --migrate.
+run_cli(success set header-guard pragma --migrate -C "${project}/pragma-demo")
+file(READ "${project}/pragma-demo/include/pragma_demo/gadget.hxx" migrated_pragma)
+if(NOT migrated_pragma MATCHES "#pragma once" OR migrated_pragma MATCHES "#ifndef CMINT_")
+    message(FATAL_ERROR "set header-guard pragma --migrate did not convert existing header:\n${migrated_pragma}")
+endif()
+run_cli(success set header-guard guard --migrate -C "${project}/pragma-demo")
+file(READ "${project}/pragma-demo/include/pragma_demo/library.hxx" migrated_guard)
+if(NOT migrated_guard MATCHES "#ifndef CMINT_INCLUDE_PRAGMA_DEMO_LIBRARY_HXX_INCLUDED" OR migrated_guard MATCHES "#pragma once")
+    message(FATAL_ERROR "set header-guard guard --migrate did not convert existing header:\n${migrated_guard}")
+endif()
+
+# Persistent template kit + interactive split template class + interactive macro editing.
+run_cli(success add kit containers -C "${project}/pragma-demo" --visibility public --template --yes)
+interact(success "containers\ny\ntypename K, typename V\ny\n" add class FastMap -C "${project}/pragma-demo")
+if(NOT EXISTS "${project}/pragma-demo/include/pragma_demo/containers/fast_map.hxx" OR
+   NOT EXISTS "${project}/pragma-demo/include/pragma_demo/containers/fast_map.tpp")
+    message(FATAL_ERROR "Interactive split template class did not create .hxx and .tpp")
+endif()
+interact(success "\n\n\n\ny\nadd\nTRACE_MODE\n1\nwin\ndebug\nPUBLIC\ndone\n"
+    edit target pragma_demo_core -C "${project}/pragma-demo")
+file(READ "${project}/pragma-demo/.cmint/cmake/targets/pragma_demo_core.cmake" interactive_macro_cmake)
+if(NOT interactive_macro_cmake MATCHES "if\\(WIN32\\)" OR
+   NOT interactive_macro_cmake MATCHES "CONFIG:Debug>:TRACE_MODE=1")
+    message(FATAL_ERROR "Interactive macro editing did not persist conditional define:\n${interactive_macro_cmake}")
 endif()
 
 # Invalid supplied links and graph constraints retry only the dependency selection.

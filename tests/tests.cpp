@@ -573,10 +573,91 @@ void ergonomics_and_toolchain(const fs::path& root) {
           "Target defines or warnings-as-errors missing:\n" + core_cmake);
     auto bad_cfg = project_config(root);
     bad_cfg["targets"][0]["defines"] = Json::array({"BAD);file(REMOVE"});
-    rejects([&] { validate_config(bad_cfg); }, "Invalid or duplicate target define");
+    rejects([&] { validate_config(bad_cfg); }, "Invalid target define");
     bad_cfg = project_config(root);
     bad_cfg["targets"][0]["systemLibs"] = Json::array({"bad;rm"});
     rejects([&] { validate_config(bad_cfg); }, "Invalid or duplicate system library");
+
+    // 5b. Template files (.tpp/.inl), persistent template kits, split templates, class conversion,
+    // conditional/string defines, version header generation, and header guard migration.
+    check(source_guard("include/ergo/library.hxx") == "CMINT_INCLUDE_ERGO_LIBRARY_HXX_INCLUDED",
+          "source_guard should produce readable include guard names");
+    check(fs::exists(root / ".cmint/cmake/templates/ergo_core_version.hxx.in") &&
+              fs::exists(root / ".cmint/cmake/templates/hdrkit_version.hxx.in"),
+          "Library targets (STATIC/SHARED/INTERFACE) must generate version header templates");
+    const auto hdrkit_cmake = read_text(root / ".cmint/cmake/targets/hdrkit.cmake");
+    check(hdrkit_cmake.find("configure_file") != std::string::npos &&
+              hdrkit_cmake.find("ergo/hdrkit/version.hxx") != std::string::npos &&
+              hdrkit_cmake.find("PROJECT_BINARY_DIR}/include") != std::string::npos,
+          "INTERFACE target cmake must configure and expose generated version header:\n" + hdrkit_cmake);
+
+    // .tpp / .inl files allowed in INTERFACE targets and tracked normally.
+    structure_command(root, "add", "file", "detail.inl", {{"target", "hdrkit"}, {"kit", "-"}}, true, false);
+    check(fs::exists(root / "libraries/hdrkit/include/ergo/hdrkit/detail.inl"),
+          ".inl header-like file should be supported in INTERFACE targets");
+
+    // Persistent template kit: classes added to it default to template=true.
+    structure_command(root, "add", "kit", "algos",
+                      {{"target", "ergo_core"}, {"visibility", "public"}, {"template", true}}, true, false);
+    structure_command(root, "add", "class", "RingBuffer",
+                      {{"kit", "algos"}, {"templateParams", "typename T, std::size_t N"}, {"splitTemplate", true}},
+                      true, false);
+    check(fs::exists(root / "include/ergo/algos/ring_buffer.hxx") &&
+              fs::exists(root / "include/ergo/algos/ring_buffer.tpp") &&
+              !fs::exists(root / "src/algos/ring_buffer.cxx"),
+          "Template kit must default classes to template and support split .tpp");
+    const auto rb_h = read_text(root / "include/ergo/algos/ring_buffer.hxx");
+    const auto rb_tpp = read_text(root / "include/ergo/algos/ring_buffer.tpp");
+    check(rb_h.find("template <typename T, std::size_t N>") != std::string::npos &&
+              rb_h.find("#include \"ring_buffer.tpp\"") != std::string::npos &&
+              rb_tpp.find("RingBuffer<T, N>::RingBuffer() = default;") != std::string::npos,
+          "Split template class content mismatch:\n" + rb_h + "\n---\n" + rb_tpp);
+
+    // Renaming split template class renames both .hxx and .tpp and rewrites #include.
+    structure_command(root, "edit", "class", "RingBuffer", {{"name", "CircularQueue"}}, true, false);
+    check(fs::exists(root / "include/ergo/algos/circular_queue.hxx") &&
+              fs::exists(root / "include/ergo/algos/circular_queue.tpp") &&
+              read_text(root / "include/ergo/algos/circular_queue.hxx").find("circular_queue.tpp") != std::string::npos,
+          "Renaming split template class must rename .tpp and rewrite #include");
+
+    // Convert template class -> non-template -> template.
+    structure_command(root, "edit", "class", "CircularQueue", {{"template", false}}, true, false);
+    check(!fs::exists(root / "include/ergo/algos/circular_queue.tpp") &&
+              fs::exists(root / "src/algos/circular_queue.cxx") &&
+              read_text(root / "include/ergo/algos/circular_queue.hxx").find("ERGO_EXPORT CircularQueue") != std::string::npos,
+          "Template -> non-template class conversion failed");
+    structure_command(root, "edit", "class", "CircularQueue",
+                      {{"template", true}, {"templateParams", "typename Item"}}, true, false);
+    check(!fs::exists(root / "src/algos/circular_queue.cxx") &&
+              read_text(root / "include/ergo/algos/circular_queue.hxx").find("template <typename Item>") != std::string::npos,
+          "Non-template -> template class conversion failed");
+
+    // Conditional macros, string literal macros, per-define scope prefix, and --define-scope.
+    structure_command(root, "edit", "target", "ergo_core",
+                      {{"addDefine", "win:NOMINMAX,debug:ENABLE_ASSERTS=1,PUBLIC:APP_CHANNEL=\"dev\""}}, true, false);
+    structure_command(root, "edit", "target", "ergo_core",
+                      {{"defineScope", "debug:ENABLE_ASSERTS=PUBLIC"}}, true, false);
+    const auto updated_core_cmake = read_text(root / ".cmint/cmake/targets/ergo_core.cmake");
+    check(updated_core_cmake.find("if(WIN32)\n    target_compile_definitions(ergo_core PRIVATE \"NOMINMAX\")\nendif()") != std::string::npos &&
+              updated_core_cmake.find("target_compile_definitions(ergo_core PUBLIC \"$<$<CONFIG:Debug>:ENABLE_ASSERTS=1>\")") != std::string::npos &&
+              updated_core_cmake.find("target_compile_definitions(ergo_core PUBLIC \"APP_CHANNEL=\\\"dev\\\"\")") != std::string::npos,
+          "Conditional/string/per-scope defines CMake mismatch:\n" + updated_core_cmake);
+
+    // Header guard migration (guard -> pragma -> guard).
+    auto mig_cfg = project_config(root);
+    mig_cfg["headerGuard"] = "pragma";
+    auto [to_pragma_changes, to_pragma_exp] = plan_header_guard_migration(root, mig_cfg);
+    check(!to_pragma_changes.empty(), "Expected tracked headers to migrate to #pragma once");
+    save_project(root, mig_cfg, local_config(root), false, false, to_pragma_changes, to_pragma_exp, project_config(root));
+    check(read_text(root / "include/ergo/library.hxx").find("#pragma once") != std::string::npos &&
+              read_text(root / "include/ergo/library.hxx").find("#ifndef ") == std::string::npos,
+          "Migration to #pragma once did not convert tracked header");
+    mig_cfg["headerGuard"] = "guard";
+    auto [to_guard_changes, to_guard_exp] = plan_header_guard_migration(root, mig_cfg);
+    save_project(root, mig_cfg, local_config(root), false, false, to_guard_changes, to_guard_exp, project_config(root));
+    check(read_text(root / "include/ergo/library.hxx").find("#ifndef CMINT_INCLUDE_ERGO_LIBRARY_HXX_INCLUDED") != std::string::npos &&
+              read_text(root / "include/ergo/library.hxx").find("#pragma once") == std::string::npos,
+          "Migration back to include guards did not restore readable guard");
 
     // 6. status --sync detects untracked IDE-created files and missing deleted files.
     const auto ide_file = root / "apps/ergo/src/ide_helper.cxx";

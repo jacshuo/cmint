@@ -96,6 +96,7 @@ std::string normalize_source_path(std::string path);
 std::string source_guard(const std::string& path);
 std::string owned_source_banner();
 std::string guarded_header(const Json& config, const std::string& path, const std::string& content);
+std::pair<FileChanges, FileChanges> plan_header_guard_migration(const fs::path& root, const Json& config);
 
 Files render_shared(const Json& config);
 Files render_local(const Json& config, const Json& local);

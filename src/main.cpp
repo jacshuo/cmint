@@ -116,10 +116,11 @@ struct DependencyOptions {
 
 struct StructureOptions {
     std::string directory{"."}, name, renamed, target, kit, visibility, type, links, name_space, depends, scope;
-    std::string defines, add_define, remove_define, system_libs, warnings_as_errors;
+    std::string defines, add_define, remove_define, define_scope, system_libs, warnings_as_errors;
+    std::string template_params;
     std::string filter, enabled, timeout, arguments;
     int page{1}, page_size{20};
-    bool yes{}, dry_run{}, templated{}, json{}, all{};
+    bool yes{}, dry_run{}, templated{}, split_template{}, json{}, all{};
 };
 
 class HelpFormatter final : public CLI::Formatter {
@@ -786,12 +787,15 @@ int dispatch(int argc, char** argv) {
                     cmd->add_option("--type", options->type, "STATIC, SHARED, INTERFACE (header-only) or EXECUTABLE")
                         ->check(CLI::IsMember({"STATIC", "SHARED", "INTERFACE", "EXECUTABLE"}));
                     cmd->add_option("--links", options->links, "Comma-separated project/third-party library targets; '-' clears");
-                    cmd->add_option("--defines", options->defines, "Replace all compile macros (e.g. FOO,BAR=1); '-' clears");
+                    cmd->add_option("--defines", options->defines,
+                                    "Replace all compile macros (supports win:/macos:/linux:/unix:, debug:/release:, PUBLIC:/PRIVATE:, \"str\"); '-' clears");
                     if (action == "edit") {
                         cmd->add_option("--add-define", options->add_define,
-                                        "Add or update compile macro(s) without replacing others (e.g. FOO=2)");
+                                        "Add or update compile macro(s) without replacing others (e.g. win:NOMINMAX,debug:LOG=1,PUBLIC:API=2)");
                         cmd->add_option("--remove-define", options->remove_define,
-                                        "Remove compile macro(s) by name (e.g. FOO)");
+                                        "Remove compile macro(s) by name or condition+name (e.g. FOO or debug:LOG)");
+                        cmd->add_option("--define-scope", options->define_scope,
+                                        "Change visibility of existing macro(s) without changing value (e.g. FOO=PUBLIC,debug:LOG=PRIVATE)");
                     }
                     cmd->add_option("--system-libs", options->system_libs,
                                     "Comma-separated system libs (supports win:, macos:, linux:, unix:, framework:); '-' clears");
@@ -821,12 +825,20 @@ int dispatch(int argc, char** argv) {
                 }
                 if ((kind == "class" || kind == "file") && action == "add")
                     cmd->add_option("--kit", options->kit, "Kit name, or '-' for none");
-                if (kind == "class" && action == "add") {
-                    cmd->add_flag("--template,!--no-template", options->templated, "Generate a header-only template class");
-                }
-                if (kind == "kit" && action == "add") {
+                if (kind == "class") {
                     cmd->add_flag("--template,!--no-template", options->templated,
-                                  "Header-only kit for templates; otherwise generate header + implementation");
+                                  action == "add" ? "Generate a header-only template class"
+                                                  : "Convert class between template and non-template");
+                    cmd->add_flag("--split-template,!--no-split-template", options->split_template,
+                                  "Split template implementation into a companion .tpp file");
+                    cmd->add_option("--template-params", options->template_params,
+                                    "Template parameter list inside template <...> (default: typename T)");
+                }
+                if (kind == "kit") {
+                    cmd->add_flag("--template,!--no-template", options->templated,
+                                  action == "add"
+                                      ? "Header-only kit for templates; classes added to it default to templates"
+                                      : "Mark or unmark this kit as a template kit");
                 }
             }
             cmd->callback([options, cmd, action, entity] {
@@ -835,13 +847,16 @@ int dispatch(int argc, char** argv) {
                     {"name", options->renamed}, {"target", options->target}, {"kit", options->kit},
                     {"visibility", options->visibility}, {"type", options->type}, {"links", options->links},
                     {"defines", options->defines}, {"addDefine", options->add_define},
-                    {"removeDefine", options->remove_define}, {"systemLibs", options->system_libs},
-                    {"warningsAsErrors", options->warnings_as_errors},
+                    {"removeDefine", options->remove_define}, {"defineScope", options->define_scope},
+                    {"systemLibs", options->system_libs}, {"warningsAsErrors", options->warnings_as_errors},
+                    {"templateParams", options->template_params},
                     {"namespace", options->name_space}, {"depends", options->depends}, {"scope", options->scope},
                     {"enabled", options->enabled}, {"timeout", options->timeout}, {"args", options->arguments}})
                     if (!pair.second.empty()) values[pair.first] = pair.second;
                 if (cmd->get_option_no_throw("--template") && cmd->count("--template"))
                     values["template"] = options->templated;
+                if (cmd->get_option_no_throw("--split-template") && cmd->count("--split-template"))
+                    values["splitTemplate"] = options->split_template;
                 if (action == "list") {
                     values["filter"] = options->filter;
                     values["page"] = options->page;
@@ -903,15 +918,17 @@ int dispatch(int argc, char** argv) {
         tree_command(tree_directory, opts);
     });
 
-    bool set_json{};
+    bool set_json{}, set_migrate{}, set_yes{};
     auto& set = *command("set", "Change one shared project setting", "Project commands");
     set.add_option("-C,--directory", set_directory, "Project directory (default: current or parent)")->type_name("PATH");
     set.add_option("args", set_args, "<key> <value> (or legacy: <directory> <key> <value>)")
         ->expected(2, 3)->required()->type_name("ARGS");
+    set.add_flag("--migrate", set_migrate, "With header-guard: convert existing tracked header files to the new style");
+    set.add_flag("--yes", set_yes, "Skip interactive confirmation prompts");
     dry_run(set, set_dry_run);
     set.add_flag("--json", set_json, "Print structured JSON summary (for scripts/agents)");
     set.footer("Keys: name, version, standard, apps, library-type, header-guard, tests, vcpkg, baseline\n"
-               "Examples:\n  cmint set standard 20\n  cmint set header-guard pragma\n  cmint set version 1.2.0 -C ./hello");
+               "Examples:\n  cmint set standard 20\n  cmint set header-guard pragma --migrate\n  cmint set version 1.2.0 -C ./hello");
     set.callback([&] {
         run_json_write("set", set_dry_run, set_json, [&] {
             const std::string target_dir = set_args.size() == 3 ? set_args[0] : set_directory;
@@ -919,8 +936,25 @@ int dispatch(int argc, char** argv) {
             const std::string value = set_args.size() == 3 ? set_args[2] : set_args[1];
             const auto root = resolve_project_root(target_dir);
             auto config = project_config(root);
+            const auto old_config = config;
+            const auto old_guard = header_guard(config);
             set_value(config, key, value);
-            save_project(root, config, load_local(root), false, set_dry_run);
+            const bool is_guard_key = (key == "header-guard" || key == "headerGuard");
+            if (set_migrate && !is_guard_key)
+                throw std::runtime_error("--migrate is only supported with 'set header-guard <guard|pragma>'");
+            bool do_migrate = set_migrate;
+            if (!do_migrate && is_guard_key && !set_yes && !set_json && terminal::is_tty() &&
+                header_guard(config) != old_guard) {
+                do_migrate = confirm("Migrate existing tracked header files to " +
+                                     std::string(header_guard(config) == "pragma" ? "#pragma once" : "include guards"),
+                                     false);
+            }
+            if (do_migrate) {
+                auto [changes, expected] = plan_header_guard_migration(root, config);
+                save_project(root, config, load_local(root), false, set_dry_run, changes, expected, old_config);
+            } else {
+                save_project(root, config, load_local(root), false, set_dry_run);
+            }
         });
     });
 

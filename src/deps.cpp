@@ -1264,7 +1264,8 @@ void tree_command(const fs::path& input_root, const Json& options) {
             const auto kname = kit.at("name").get<std::string>();
             if (!focus_kit_q.empty() && !visible_kits.contains(kname)) continue;
             const auto vis = kit.at("visibility").get<std::string>();
-            kit_section.push_back("  <<" + vis + ">> kit " + kname + " [" + vis + "] (" + kit_path_summary(t, kit) + ")");
+            const auto tmpl_tag = kit.value("template", false) ? ", template" : "";
+            kit_section.push_back("  <<" + vis + ">> kit " + kname + " [" + vis + tmpl_tag + "] (" + kit_path_summary(t, kit) + ")");
             for (const auto& dep_kit : kit.at("depends"))
                 kit_section.push_back("      --- <<uses>> ---> kit " + dep_kit.get<std::string>());
             for (const auto& pkg : kit.value("packages", Json::array()))
@@ -1280,8 +1281,13 @@ void tree_command(const fs::path& input_root, const Json& options) {
         for (const auto& cls : config.at("classes")) {
             if (cls.at("target") != tname) continue;
             if (!focus_kit_q.empty() && !visible_kits.contains(cls.at("kit").get<std::string>())) continue;
+            std::string tmpl_suffix;
+            if (cls.at("template") == true) {
+                tmpl_suffix = "<" + cls.value("templateParams", std::string("typename T")) + ">";
+                if (!cls.value("source", std::string()).empty()) tmpl_suffix += " [split]";
+            }
             class_section.push_back("  class " + cls.at("name").get<std::string>() +
-                (cls.at("template") == true ? "<T>" : "") + " [kit=" + cls.at("kit").get<std::string>() + "]");
+                tmpl_suffix + " [kit=" + cls.at("kit").get<std::string>() + "]");
         }
         if (!class_section.empty()) {
             box_lines.push_back("---");

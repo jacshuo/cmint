@@ -404,11 +404,12 @@ Files render_seeds(const Json& c) {
             "1. **Do not hand-edit managed build files**: never edit `CMakeLists.txt`, `CMakePresets.json`, "
             "`vcpkg.json`, or anything under `.cmint/`. Put custom CMake logic in `cmake/User.cmake`.\n"
             "2. **Inspect structure first**: run `cmint tree` (or `cmint tree --json`) before reading files.\n"
-            "3. **Use CLI mutations**: add/edit/remove dependencies, targets, kits, and tests with `--yes --json`:\n"
+            "3. **Use CLI mutations**: add/edit/remove dependencies, targets, kits, classes, and tests with `--yes --json`:\n"
             "   - `cmint deps add <port> --target <target> --yes --json`\n"
-            "   - `cmint add target|kit|test <name> --yes --json`\n"
+            "   - `cmint add target|kit|class|test <name> --yes --json` (supports `--template`, `--split-template`, `--template-params`, `.tpp`/`.inl`/`.ipp`)\n"
+            "   - `cmint edit target <name> --add-define 'win:NOMINMAX,debug:LOG=1,PUBLIC:APP=\"dev\"' --define-scope 'LOG=PUBLIC' --yes --json`\n"
             "   - `cmint build` / `cmint test` / `cmint run`\n"
-            "4. **Sync manual source edits**: after adding or deleting C++ files directly, run "
+            "4. **Sync manual source edits**: after adding or deleting C++ files (including `.tpp`/`.inl`/`.ipp`) directly, run "
             "`cmint status --sync --yes --json`.\n"},
         {"README.md", "# " + c.at("name").get<std::string>() + "\n\n"
             "C++ project managed by **cmint** (CMake + Ninja + optional vcpkg).\n\n"
@@ -458,15 +459,15 @@ cmint tree --json
 ## Targets, kits, classes, and files
 
 ```sh
-# Add a library (STATIC, SHARED, INTERFACE) or executable target interactively.
+# Add a library (STATIC, SHARED, INTERFACE) or executable target interactively (with optional macro editor).
 cmint add target networking
-# Add a kit (module directory) or header-only template kit (--template).
+# Add a kit (module directory) or persistent template kit (--template: classes default to templates).
 cmint add kit http
-# Add a class (PascalCase name -> snake_case files); --template creates header-only.
+# Add a class (PascalCase name -> snake_case files); --template supports --template-params and --split-template (.tpp).
 cmint add class HttpClient
-# Rename a class, its files, include guard, and registered identifier references.
+# Convert a class between template and non-template, or rename it with its files/guards/references.
 cmint edit class HttpClient --name Client --yes
-# Rename a registered source file and update CMake and direct #includes.
+# Rename a registered source file (.hxx/.cxx/.tpp/.inl/.ipp) and update CMake and direct #includes.
 cmint edit file library)" + s + " --name greeting" + s + R"( --yes
 # Preview structural removals before writing changes.
 cmint remove class Client --dry-run
@@ -474,17 +475,23 @@ cmint remove class Client --dry-run
 
 For scripted or AI agent use, pass `--yes`, `--dry-run`, and `--json` (structured success/error
 JSON) along with `--type STATIC|SHARED|INTERFACE|EXECUTABLE`, `--target`, `--kit`,
-`--visibility public|internal`, `--template`, `--links`, `--scope`, `--defines`,
-`--add-define`, `--remove-define`, `--system-libs`, or `--warnings-as-errors`.
+`--visibility public|internal`, `--template`, `--split-template`, `--template-params`,
+`--links`, `--scope`, `--defines`, `--add-define`, `--remove-define`, `--define-scope`,
+`--system-libs`, or `--warnings-as-errors`. Macros support platform/config prefixes
+(`win:`, `macos:`, `linux:`, `unix:`, `debug:`, `release:`), per-macro visibility prefixes
+(`PUBLIC:`/`PRIVATE:`), and quoted string values (e.g. `APP_CHANNEL="dev"`).
 Run `cmint <command> --help` for full option lists.
 
 - **Browse & filter**: `cmint list target|kit|class|file|test` supports `--filter TEXT`,
   `--target NAME`, `--kit NAME`, `--page N`, `--all`, and `--json`.
 - **Interactive prompts**: lists show up to 12 rows per page (`/text` filters, `/` resets,
   `n`/`p` pages, comma-separated items for multi-select, `-` clears, `q` cancels).
+- **Generated headers**: each library target (`STATIC`/`SHARED`/`INTERFACE`) automatically
+  generates and installs `<include_prefix>/version)" + h + R"(` (version macros + `constexpr` constants),
+  and `STATIC`/`SHARED` targets also generate `<include_prefix>/export)" + h + R"(`.
 - **Source style**: new headers inherit this project's `headerGuard` setting (`guard` for
-  `#ifndef/#define` or `pragma` for `#pragma once`). Switch it anytime for newly created
-  headers with `cmint set header-guard pragma` or `cmint set header-guard guard`.
+  `#ifndef/#define` or `pragma` for `#pragma once`). Switch it anytime with
+  `cmint set header-guard pragma` (add `--migrate` to convert existing tracked headers too).
 - **Safe renames**: rename or remove registered files, classes, kits, and targets via
   `cmint edit` / `cmint remove` so CMake lists, `#include` paths, and `CMINT_*` include
   guards stay synchronized. Class/namespace renames operate on identifier tokens in

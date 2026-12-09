@@ -449,7 +449,7 @@ invoke_check -- remove kit exegeneric -C "$PROJECT" --yes
 
 invoke_check -- add class Request -C "$PROJECT" --kit http --yes
 invoke_check -- add class Cache -C "$PROJECT" --kit cache --template --yes
-invoke_check --input $'\n\n\ny\n' -- add class Box -C "$PROJECT"
+invoke_check --input $'\n\n\ny\n\n\n' -- add class Box -C "$PROJECT"
 [[ ! -f "$PROJECT/src/box.cpp" ]] && assert_true 1 "template class" || assert_true 0 "Template has a cpp"
 check_unchanged --error "already exists" -- add class Request -C "$PROJECT" --kit http --yes
 check_unchanged --error "Source path" -- add file ../outside.cpp -C "$PROJECT" --yes

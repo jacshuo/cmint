@@ -156,7 +156,7 @@ try {
     $null = Invoke-Check @('remove', 'kit', 'exegeneric', '-C', $project, '--yes')
     $null = Invoke-Check @('add', 'class', 'Request', '-C', $project, '--kit', 'http', '--yes')
     $null = Invoke-Check @('add', 'class', 'Cache', '-C', $project, '--kit', 'cache', '--template', '--yes')
-    $null = Invoke-Check @('add', 'class', 'Box', '-C', $project) -InputText "`n`n`ny`n"
+    $null = Invoke-Check @('add', 'class', 'Box', '-C', $project) -InputText "`n`n`ny`n`n`n"
     Assert (-not (Test-Path -LiteralPath (Join-Path $project 'src\box.cpp'))) 'Template has a cpp'
     Check-Unchanged @('add', 'class', 'Request', '-C', $project, '--kit', 'http', '--yes') 'already exists'
     Check-Unchanged @('add', 'file', '..\outside.cpp', '-C', $project, '--yes') 'Source path'

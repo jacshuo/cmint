@@ -13,7 +13,8 @@
 #include <stdexcept>
 
 namespace cmint {
-std::string source_guard(const std::string& path) {
+namespace {
+std::string legacy_source_guard(const std::string& path) {
     static constexpr char hex[] = "0123456789ABCDEF";
     std::string result = "CMINT_";
     for (unsigned char ch : path) {
@@ -24,6 +25,32 @@ std::string source_guard(const std::string& path) {
             result += hex[ch & 15];
         }
     }
+    return result + "_INCLUDED";
+}
+}
+
+std::string source_guard(const std::string& path) {
+    static constexpr char hex[] = "0123456789ABCDEF";
+    std::string result = "CMINT_";
+    bool last_underscore = true;
+    for (unsigned char ch : path) {
+        if (std::isalnum(ch)) {
+            result += static_cast<char>(std::toupper(ch));
+            last_underscore = false;
+        } else if (ch == '/' || ch == '\\' || ch == '.' || ch == '-' || ch == '_') {
+            if (!last_underscore) {
+                result += '_';
+                last_underscore = true;
+            }
+        } else {
+            if (!last_underscore) result += '_';
+            result += hex[ch >> 4];
+            result += hex[ch & 15];
+            result += '_';
+            last_underscore = true;
+        }
+    }
+    while (result.size() > 6 && result.back() == '_') result.pop_back();
     return result + "_INCLUDED";
 }
 
@@ -113,6 +140,199 @@ std::string export_macro(const Json& t) {
 bool implementation(const std::string& path) {
     const auto ext = fs::path(path).extension().string();
     return ext == ".cpp" || ext == ".cc" || ext == ".cxx";
+}
+
+bool template_impl(const std::string& path) {
+    const auto ext = fs::path(path).extension().string();
+    return ext == ".tpp" || ext == ".inl" || ext == ".ipp";
+}
+
+bool header_like(const std::string& path) {
+    const auto ext = fs::path(path).extension().string();
+    return ext == ".h" || ext == ".hh" || ext == ".hpp" || ext == ".hxx" || template_impl(path);
+}
+
+std::string to_lower_copy(std::string s) {
+    std::transform(s.begin(), s.end(), s.begin(),
+                   [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
+    return s;
+}
+
+std::vector<std::string> split_csv_quoted(const std::string& text) {
+    std::vector<std::string> out;
+    std::string current;
+    bool in_quotes = false;
+    for (std::size_t i = 0; i < text.size(); ++i) {
+        const char ch = text[i];
+        if (ch == '"' && (i == 0 || text[i - 1] != '\\')) {
+            in_quotes = !in_quotes;
+            current += ch;
+        } else if (ch == ',' && !in_quotes) {
+            auto part = trim(current);
+            if (!part.empty()) out.push_back(std::move(part));
+            current.clear();
+        } else {
+            current += ch;
+        }
+    }
+    auto part = trim(current);
+    if (!part.empty()) out.push_back(std::move(part));
+    return out;
+}
+
+struct ParsedDefine {
+    std::string scope;      // Optional: PUBLIC, PRIVATE, INTERFACE (input-only prefix)
+    std::string platform;   // Optional: win, macos, linux, unix
+    std::string config;     // Optional: debug, release, relwithdebinfo, minsizerel
+    std::string name;       // Macro identifier
+    bool has_value{false};
+    std::string value;      // Raw value after '=' (may be quoted string)
+
+    std::string condition_prefix() const {
+        std::string p;
+        if (!platform.empty()) p += platform + ":";
+        if (!config.empty()) p += config + ":";
+        return p;
+    }
+    std::string key() const { return condition_prefix() + name; }
+    std::string canonical() const { return key() + (has_value ? "=" + value : ""); }
+    std::string raw_def() const { return name + (has_value ? "=" + value : ""); }
+};
+
+std::string normalize_platform_prefix(const std::string& token) {
+    const auto lower = to_lower_copy(token);
+    if (lower == "win" || lower == "windows") return "win";
+    if (lower == "macos" || lower == "darwin") return "macos";
+    if (lower == "linux") return "linux";
+    if (lower == "unix") return "unix";
+    return "";
+}
+
+std::string normalize_config_prefix(const std::string& token) {
+    const auto lower = to_lower_copy(token);
+    if (lower == "debug" || lower == "release" || lower == "relwithdebinfo" || lower == "minsizerel")
+        return lower;
+    return "";
+}
+
+std::string cmake_config_name(const std::string& config_lower) {
+    if (config_lower == "debug") return "Debug";
+    if (config_lower == "release") return "Release";
+    if (config_lower == "relwithdebinfo") return "RelWithDebInfo";
+    if (config_lower == "minsizerel") return "MinSizeRel";
+    return "";
+}
+
+ParsedDefine parse_define(const std::string& raw, bool allow_scope_prefix = false) {
+    ParsedDefine parsed;
+    std::string rest = trim(raw);
+    require(!rest.empty(), "Empty compile macro entry");
+    const auto eq_pos = rest.find('=');
+    std::string head = eq_pos == std::string::npos ? rest : rest.substr(0, eq_pos);
+    if (eq_pos != std::string::npos) {
+        parsed.has_value = true;
+        parsed.value = rest.substr(eq_pos + 1);
+    }
+    // Peel optional scope / platform / config prefixes before macro name.
+    while (true) {
+        const auto colon = head.find(':');
+        if (colon == std::string::npos) break;
+        const auto tok = head.substr(0, colon);
+        const auto up = upper(tok);
+        if (allow_scope_prefix && parsed.scope.empty() &&
+            (up == "PUBLIC" || up == "PRIVATE" || up == "INTERFACE")) {
+            parsed.scope = up;
+            head = head.substr(colon + 1);
+            continue;
+        }
+        if (const auto plat = normalize_platform_prefix(tok); !plat.empty() && parsed.platform.empty()) {
+            parsed.platform = plat;
+            head = head.substr(colon + 1);
+            continue;
+        }
+        if (const auto cfg = normalize_config_prefix(tok); !cfg.empty() && parsed.config.empty()) {
+            parsed.config = cfg;
+            head = head.substr(colon + 1);
+            continue;
+        }
+        throw std::runtime_error("Unsupported compile macro prefix '" + tok + "' in: " + raw +
+                                 " (expected win/macos/linux/unix, debug/release/relwithdebinfo/minsizerel" +
+                                 (allow_scope_prefix ? ", or PUBLIC/PRIVATE/INTERFACE" : "") + ")");
+    }
+    static const std::regex ident_re(R"([A-Za-z_][A-Za-z0-9_]*)");
+    require(std::regex_match(head, ident_re), "Invalid target define: " + raw);
+    parsed.name = head;
+    if (parsed.has_value) {
+        require(parsed.value.find(';') == std::string::npos &&
+                parsed.value.find('\r') == std::string::npos &&
+                parsed.value.find('\n') == std::string::npos &&
+                parsed.value.find("$<") == std::string::npos,
+                "Invalid target define value (no ';', newlines, or '$<'): " + raw);
+        if (!parsed.value.empty() && parsed.value.front() == '"') {
+            require(parsed.value.size() >= 2 && parsed.value.back() == '"',
+                    "Invalid target define (unterminated string literal): " + raw);
+            const auto inner = parsed.value.substr(1, parsed.value.size() - 2);
+            require(inner.find('"') == std::string::npos,
+                    "Invalid target define (unescaped quote inside string literal): " + raw);
+        } else {
+            require(parsed.value.find('"') == std::string::npos,
+                    "Invalid target define (wrap string values in quotes): " + raw);
+        }
+    }
+    return parsed;
+}
+
+std::string escape_cmake_define(const std::string& def) {
+    std::string out;
+    out.reserve(def.size() + 4);
+    for (char ch : def) {
+        if (ch == '\\' || ch == '"') out += '\\';
+        out += ch;
+    }
+    return out;
+}
+
+std::string normalize_template_params(std::string params) {
+    params = trim(std::move(params));
+    if (params.empty()) return "typename T";
+    require(params.find('\n') == std::string::npos && params.find('\r') == std::string::npos &&
+            params.find(';') == std::string::npos && params.find('{') == std::string::npos &&
+            params.find('}') == std::string::npos,
+            "Invalid template parameter list: " + params);
+    return params;
+}
+
+// Extract parameter identifiers from a template parameter list like "typename K, typename V = int" -> "K, V".
+std::string template_arg_list(const std::string& params) {
+    std::string result;
+    int depth = 0;
+    std::vector<std::string> parts;
+    std::string cur;
+    for (char ch : params) {
+        if (ch == '<' || ch == '(') ++depth;
+        else if (ch == '>' || ch == ')') --depth;
+        if (ch == ',' && depth == 0) {
+            parts.push_back(trim(cur));
+            cur.clear();
+        } else {
+            cur += ch;
+        }
+    }
+    if (!trim(cur).empty()) parts.push_back(trim(cur));
+    for (auto part : parts) {
+        const auto eq = part.find('=');
+        if (eq != std::string::npos) part = trim(part.substr(0, eq));
+        // Strip variadic ellipsis to extract identifier, re-append if needed.
+        bool variadic = part.find("...") != std::string::npos;
+        std::smatch match;
+        std::string name;
+        const std::regex last_ident(R"(([A-Za-z_][A-Za-z0-9_]*)\s*$)");
+        if (std::regex_search(part, match, last_ident)) name = match[1].str();
+        if (name.empty()) continue;
+        if (!result.empty()) result += ", ";
+        result += name + (variadic ? "..." : "");
+    }
+    return result.empty() ? "T" : result;
 }
 
 void add_file(Json& c, const std::string& path, const std::string& name,
@@ -229,8 +449,7 @@ std::vector<std::string> source_files(const fs::path& root, const Json& owner) {
                 continue;
             }
             if (!it->is_regular_file()) continue;
-            const auto ext = it->path().extension().string();
-            if (implementation(leaf) || ext == ".h" || ext == ".hh" || ext == ".hpp" || ext == ".hxx")
+            if (implementation(leaf) || header_like(leaf))
                 result.push_back(it->path().lexically_relative(root).generic_string());
         }
     }
@@ -366,6 +585,11 @@ void list_entries(const Json& c, const std::string& entity, const Json& opts) {
             << (entry.value("kit", "").empty() ? "" : " / " + entry.at("kit").get<std::string>()) << ']';
         if (entry.contains("kind")) std::cout << "  " << entry.at("kind").get<std::string>();
         if (entry.contains("visibility")) std::cout << "  " << entry.at("visibility").get<std::string>();
+        if (entity == "kit" && entry.value("template", false)) std::cout << "  [template]";
+        if (entity == "class" && entry.value("template", false)) {
+            std::cout << "  <" << entry.value("templateParams", std::string("typename T")) << ">";
+            if (!entry.value("source", std::string()).empty()) std::cout << " [split]";
+        }
         if (entity == "test")
             std::cout << "  " << entry.at("type").get<std::string>()
                       << (entry.at("enabled") == true ? " enabled" : " disabled")
@@ -558,7 +782,7 @@ std::string rename_identifier(const std::string& text, const std::string& from, 
 std::string normalize_source_path(std::string path) {
     std::replace(path.begin(), path.end(), '\\', '/');
     require(
-        std::regex_match(path, std::regex("[A-Za-z0-9_-]+(/[A-Za-z0-9_-]+)*\\.(hpp|h|hh|hxx|cpp|cc|cxx)")),
+        std::regex_match(path, std::regex("[A-Za-z0-9_-]+(/[A-Za-z0-9_-]+)*\\.(hpp|h|hh|hxx|tpp|inl|ipp|cpp|cc|cxx)")),
         "Source path/filename must use simple names and a C++ extension (paths are project-relative): " +
             path);
     for (const auto& part : fs::path(path)) {
@@ -661,13 +885,13 @@ void validate_structure(const Json& c) {
                 "Target kind must be STATIC, SHARED, INTERFACE or EXECUTABLE");
         if (t.contains("defines")) {
             require(t.at("defines").is_array(), "Target defines must be an array");
-            std::set<std::string> defs;
-            const std::regex def_re(R"([A-Za-z_][A-Za-z0-9_]*(=[^;\r\n"$<]+)?)");
+            std::set<std::string> def_keys;
             for (const auto& def : t.at("defines")) {
                 require(def.is_string(), "Target define must be a string");
                 const auto value = def.get<std::string>();
-                require(std::regex_match(value, def_re) && defs.insert(value).second,
-                        "Invalid or duplicate target define: " + value);
+                const auto parsed = parse_define(value, false);
+                require(def_keys.insert(parsed.key()).second,
+                        "Duplicate target define: " + value);
             }
         }
         if (t.contains("defineScopes")) {
@@ -794,6 +1018,8 @@ void validate_structure(const Json& c) {
                 "Invalid kit visibility");
         require(kit.at("visibility") != "public" || target(c, kit.at("target")).at("kind") != "EXECUTABLE",
                 "Executable kits must be internal");
+        if (kit.contains("template"))
+            require(kit.at("template").is_boolean(), "Kit template flag must be boolean");
         const auto ns = kit.at("namespace").get<std::string>();
         require(std::regex_match(ns, std::regex("[a-z][a-z0-9_]*(::[a-z][a-z0-9_]*)*")),
                 "Invalid kit namespace");
@@ -900,6 +1126,8 @@ void validate_structure(const Json& c) {
                 require(std::string(field) == "source" && cls.at("template") == true, "Missing class file");
                 continue;
             }
+            if (std::string(field) == "source" && cls.at("template") == true)
+                require(template_impl(p), "Template class split source must use .tpp/.inl/.ipp: " + p);
             require(std::any_of(c.at("files").begin(), c.at("files").end(),
                                 [&](const Json& f) {
                                     return f.at("path") == p && f.at("target") == cls.at("target") &&
@@ -984,7 +1212,33 @@ Files render_structure(const Json& c) {
         for (const auto& def : t.value("defines", Json::array())) {
             const auto value = def.get<std::string>();
             const auto scope = header_only ? std::string("INTERFACE") : def_scopes.value(value, "PRIVATE");
-            out << "target_compile_definitions(" << n << " " << scope << " \"" << value << "\")\n";
+            const auto parsed = parse_define(value, false);
+            std::string expr = escape_cmake_define(parsed.raw_def());
+            if (!parsed.config.empty()) {
+                expr = "$<$<CONFIG:" + cmake_config_name(parsed.config) + ">:" + expr + ">";
+            }
+            const auto emit_def = [&](const std::string& indent = "") {
+                out << indent << "target_compile_definitions(" << n << " " << scope << " \"" << expr << "\")\n";
+            };
+            if (parsed.platform.empty()) {
+                emit_def();
+            } else if (parsed.platform == "win") {
+                out << "if(WIN32)\n";
+                emit_def("    ");
+                out << "endif()\n";
+            } else if (parsed.platform == "macos") {
+                out << "if(APPLE)\n";
+                emit_def("    ");
+                out << "endif()\n";
+            } else if (parsed.platform == "linux") {
+                out << "if(UNIX AND NOT APPLE)\n";
+                emit_def("    ");
+                out << "endif()\n";
+            } else if (parsed.platform == "unix") {
+                out << "if(UNIX)\n";
+                emit_def("    ");
+                out << "endif()\n";
+            }
         }
         for (const auto& slib : t.value("systemLibs", Json::array())) {
             const auto raw = slib.get<std::string>();
@@ -1032,11 +1286,43 @@ Files render_structure(const Json& c) {
         }
         if (library) {
             libraries = true;
-            out << "add_library(" << ns << "::" << alias << " ALIAS " << n << ")\n";
+            const auto version_rel = include_prefix(t) + "/version" + header_extension(c);
+            const auto version_tmpl = "cmake/templates/" + n + "_version" + header_extension(c) + ".in";
+            auto macro_prefix = include_prefix(t);
+            std::replace(macro_prefix.begin(), macro_prefix.end(), '/', '_');
+            macro_prefix = upper(macro_prefix);
+            const auto target_ns = t.at("namespace").get<std::string>();
+            std::ostringstream ver_body;
+            ver_body << "#define " << macro_prefix << "_VERSION_MAJOR @PROJECT_VERSION_MAJOR@\n"
+                     << "#define " << macro_prefix << "_VERSION_MINOR @PROJECT_VERSION_MINOR@\n"
+                     << "#define " << macro_prefix << "_VERSION_PATCH @PROJECT_VERSION_PATCH@\n"
+                     << "#define " << macro_prefix << "_VERSION_STRING \"@PROJECT_VERSION@\"\n\n"
+                     << "namespace " << target_ns << " {\n"
+                     << "inline constexpr int version_major = @PROJECT_VERSION_MAJOR@;\n"
+                     << "inline constexpr int version_minor = @PROJECT_VERSION_MINOR@;\n"
+                     << "inline constexpr int version_patch = @PROJECT_VERSION_PATCH@;\n"
+                     << "inline constexpr const char* version_string = \"@PROJECT_VERSION@\";\n"
+                     << "}\n";
+            std::string ver_header = "/* GENERATED BY cmint. DO NOT EDIT: changes will be overwritten. */\n";
+            if (header_guard(c) == "pragma") {
+                ver_header += "#pragma once\n\n" + ver_body.str();
+            } else {
+                const auto guard = source_guard("include/" + version_rel);
+                ver_header += "#ifndef " + guard + "\n#define " + guard + "\n\n" + ver_body.str() +
+                              "\n#endif // " + guard + "\n";
+            }
+            files[version_tmpl] = std::move(ver_header);
+
+            out << "add_library(" << ns << "::" << alias << " ALIAS " << n << ")\n"
+                << "configure_file(\n"
+                << "    \"${PROJECT_SOURCE_DIR}/.cmint/" << version_tmpl << "\"\n"
+                << "    \"${PROJECT_BINARY_DIR}/include/" << version_rel << "\"\n"
+                << "    @ONLY)\n";
             if (header_only) {
                 out << "set_target_properties(" << n << " PROPERTIES EXPORT_NAME " << alias << ")\n"
                     << "target_include_directories(" << n << " INTERFACE\n"
                     << "    \"$<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/" << prefix(t) << "include>\"\n"
+                    << "    \"$<BUILD_INTERFACE:${PROJECT_BINARY_DIR}/include>\"\n"
                     << "    \"$<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>\")\n"
                     << "install(TARGETS " << n << " EXPORT " << ns << "Targets)\n";
             } else {
@@ -1073,6 +1359,8 @@ Files render_structure(const Json& c) {
                 out << "install(FILES \"${PROJECT_BINARY_DIR}/include/" << include_prefix(t)
                     << "/export" << header_extension(c) << "\" DESTINATION \"${CMAKE_INSTALL_INCLUDEDIR}/" << include_prefix(t) << "\")\n";
             }
+            out << "install(FILES \"${PROJECT_BINARY_DIR}/include/" << version_rel
+                << "\" DESTINATION \"${CMAKE_INSTALL_INCLUDEDIR}/" << include_prefix(t) << "\")\n";
         } else if (!t.value("test", false)) {
             out << "install(TARGETS " << n << " RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})\n";
         }
@@ -1294,38 +1582,143 @@ StructurePlan prepare_structure(const fs::path& root, const Json& old, const std
             }
         }
     } else if (entity == "target" || entity == "library" || entity == "exe") {
+        auto manage_defines_interactive = [](Json& t) {
+            const bool header_only = t.at("kind") == "INTERFACE";
+            for (;;) {
+                auto defs = t.value("defines", Json::array());
+                auto scopes = t.value("defineScopes", Json::object());
+                std::cout << '\n' << terminal::color(terminal::heading) << "Compile macros for "
+                          << t.at("name").get<std::string>() << " (" << defs.size() << ")"
+                          << terminal::color(terminal::reset) << '\n';
+                if (defs.empty()) {
+                    std::cout << "  (none)\n";
+                } else {
+                    for (std::size_t i = 0; i < defs.size(); ++i) {
+                        const auto val = defs[i].get<std::string>();
+                        const auto sc = header_only ? std::string("INTERFACE") : scopes.value(val, "PRIVATE");
+                        std::cout << "  " << (i + 1) << "  [" << sc << "] " << val << '\n';
+                    }
+                }
+                std::vector<std::string> actions{"done", "add"};
+                std::map<std::string, std::string> details{
+                    {"done", "Finish macro editing"},
+                    {"add", "Add or update a macro (supports win:/macos:/linux:/unix:, debug:/release:, string values)"}};
+                if (!defs.empty()) {
+                    actions.push_back("remove");
+                    details["remove"] = "Remove an existing macro";
+                    if (!header_only) {
+                        actions.push_back("scope");
+                        details["scope"] = "Change visibility (PRIVATE/PUBLIC) of one macro without changing its value";
+                    }
+                }
+                const auto act = input_value("Macro action", "done", actions, {}, false, std::nullopt, false, details);
+                if (act == "done") break;
+                if (act == "add") {
+                    const auto name = input_value("Macro name (e.g. FOO or ENABLE_LOG)", "", {},
+                        [](const std::string& v) { (void)parse_define(v, false); });
+                    const auto value = prompt("Macro value (optional; wrap strings in quotes like \"dev\")", "");
+                    const auto plat = input_value("Platform condition", "none",
+                        {"none", "win", "macos", "linux", "unix"});
+                    const auto cfg = input_value("Build configuration condition", "none",
+                        {"none", "debug", "release", "relwithdebinfo", "minsizerel"});
+                    const auto scope = header_only
+                        ? std::string("INTERFACE")
+                        : input_value("Macro visibility", "PRIVATE", {"PRIVATE", "PUBLIC"});
+                    std::string expr;
+                    if (plat != "none") expr += plat + ":";
+                    if (cfg != "none") expr += cfg + ":";
+                    expr += name;
+                    if (!value.empty()) expr += "=" + value;
+                    const auto parsed = parse_define(expr, false);
+                    const auto canonical = parsed.canonical();
+                    const auto key = parsed.key();
+                    bool replaced = false;
+                    for (auto& existing : defs) {
+                        const auto old_val = existing.get<std::string>();
+                        if (parse_define(old_val, false).key() == key) {
+                            scopes.erase(old_val);
+                            existing = canonical;
+                            scopes[canonical] = scope;
+                            replaced = true;
+                            break;
+                        }
+                    }
+                    if (!replaced) {
+                        defs.push_back(canonical);
+                        scopes[canonical] = scope;
+                    }
+                    t["defines"] = defs;
+                    t["defineScopes"] = scopes;
+                } else if (act == "remove") {
+                    std::vector<std::string> items;
+                    for (const auto& d : defs) items.push_back(d.get<std::string>());
+                    const auto picked = pick(items, "Select macro to remove");
+                    defs.erase(std::remove(defs.begin(), defs.end(), picked), defs.end());
+                    scopes.erase(picked);
+                    if (defs.empty()) {
+                        t.erase("defines");
+                        t.erase("defineScopes");
+                    } else {
+                        t["defines"] = defs;
+                        t["defineScopes"] = scopes;
+                    }
+                } else if (act == "scope") {
+                    std::vector<std::string> items;
+                    for (const auto& d : defs) items.push_back(d.get<std::string>());
+                    const auto picked = pick(items, "Select macro to change visibility");
+                    const auto cur = scopes.value(picked, "PRIVATE");
+                    const auto next_scope = input_value("Visibility for " + picked, cur, {"PRIVATE", "PUBLIC"});
+                    scopes[picked] = next_scope;
+                    t["defineScopes"] = scopes;
+                }
+            }
+        };
         auto apply_target_flags = [&](Json& t) {
             const bool header_only = t.at("kind") == "INTERFACE";
-            auto define_key = [](const std::string& def) {
-                const auto eq = def.find('=');
-                return eq == std::string::npos ? def : def.substr(0, eq);
-            };
             if (opts.contains("defines")) {
                 const auto raw = opts.at("defines").get<std::string>();
                 if (raw == "-") {
                     t.erase("defines");
                     t.erase("defineScopes");
                 } else {
-                    const auto list = split(raw, ',');
-                    t["defines"] = list;
+                    const auto entries = split_csv_quoted(raw);
+                    Json list = Json::array();
                     auto scopes = t.value("defineScopes", Json::object());
-                    const auto scope_val = header_only ? std::string("INTERFACE")
-                                                       : opts.value("scope", std::string("PRIVATE"));
+                    const auto fallback_scope = header_only ? std::string("INTERFACE")
+                                                            : opts.value("scope", std::string("PRIVATE"));
                     auto next_scopes = Json::object();
-                    for (const auto& def : list)
-                        next_scopes[def] = opts.contains("scope") ? scope_val : scopes.value(def, scope_val);
+                    for (const auto& entry : entries) {
+                        const auto parsed = parse_define(entry, true);
+                        const auto canonical = parsed.canonical();
+                        list.push_back(canonical);
+                        if (header_only) next_scopes[canonical] = "INTERFACE";
+                        else if (!parsed.scope.empty()) {
+                            require(parsed.scope == "PUBLIC" || parsed.scope == "PRIVATE",
+                                    "Non-INTERFACE target define scope must be PUBLIC or PRIVATE: " + entry);
+                            next_scopes[canonical] = parsed.scope;
+                        } else {
+                            next_scopes[canonical] = opts.contains("scope") ? fallback_scope
+                                                                            : scopes.value(canonical, fallback_scope);
+                        }
+                    }
+                    t["defines"] = list;
                     t["defineScopes"] = next_scopes;
                 }
             }
             if (opts.contains("removeDefine")) {
                 auto defs = t.value("defines", Json::array());
                 auto scopes = t.value("defineScopes", Json::object());
-                for (const auto& entry : split(opts.at("removeDefine").get<std::string>(), ',')) {
-                    const auto key = define_key(entry);
+                for (const auto& entry : split_csv_quoted(opts.at("removeDefine").get<std::string>())) {
+                    const auto parsed_entry = parse_define(entry, false);
+                    const bool has_cond = !parsed_entry.platform.empty() || !parsed_entry.config.empty();
                     bool removed_any = false;
                     for (auto it = defs.begin(); it != defs.end();) {
                         const auto val = it->get<std::string>();
-                        if (val == entry || define_key(val) == key) {
+                        const auto existing = parse_define(val, false);
+                        const bool matches = val == entry ||
+                            (has_cond ? existing.key() == parsed_entry.key()
+                                      : existing.name == parsed_entry.name);
+                        if (matches) {
                             scopes.erase(val);
                             it = defs.erase(it);
                             removed_any = true;
@@ -1348,32 +1741,72 @@ StructurePlan prepare_structure(const fs::path& root, const Json& old, const std
                 auto scopes = t.value("defineScopes", Json::object());
                 const auto default_scope = header_only ? std::string("INTERFACE")
                                                        : opts.value("scope", std::string("PRIVATE"));
-                for (const auto& entry : split(opts.at("addDefine").get<std::string>(), ',')) {
-                    const auto key = define_key(entry);
-                    std::string preserved_scope = default_scope;
+                for (const auto& entry : split_csv_quoted(opts.at("addDefine").get<std::string>())) {
+                    const auto parsed = parse_define(entry, true);
+                    const auto canonical = parsed.canonical();
+                    const auto key = parsed.key();
+                    std::string chosen_scope = header_only ? std::string("INTERFACE") : default_scope;
+                    bool has_explicit_scope = !parsed.scope.empty() || opts.contains("scope");
+                    if (!header_only && !parsed.scope.empty()) {
+                        require(parsed.scope == "PUBLIC" || parsed.scope == "PRIVATE",
+                                "Non-INTERFACE target define scope must be PUBLIC or PRIVATE: " + entry);
+                        chosen_scope = parsed.scope;
+                    }
                     bool replaced = false;
                     for (auto& existing : defs) {
                         const auto old_val = existing.get<std::string>();
-                        if (define_key(old_val) == key) {
-                            if (!opts.contains("scope") && scopes.contains(old_val))
-                                preserved_scope = scopes.at(old_val).get<std::string>();
+                        if (parse_define(old_val, false).key() == key) {
+                            if (!has_explicit_scope && scopes.contains(old_val))
+                                chosen_scope = scopes.at(old_val).get<std::string>();
                             scopes.erase(old_val);
-                            existing = entry;
-                            scopes[entry] = header_only ? "INTERFACE" : preserved_scope;
+                            existing = canonical;
+                            scopes[canonical] = header_only ? "INTERFACE" : chosen_scope;
                             replaced = true;
                             break;
                         }
                     }
                     if (!replaced) {
-                        defs.push_back(entry);
-                        scopes[entry] = default_scope;
+                        defs.push_back(canonical);
+                        scopes[canonical] = header_only ? "INTERFACE" : chosen_scope;
                     }
                 }
                 t["defines"] = defs;
                 t["defineScopes"] = scopes;
             }
+            if (opts.contains("defineScope")) {
+                auto defs = t.value("defines", Json::array());
+                auto scopes = t.value("defineScopes", Json::object());
+                for (const auto& spec : split_csv_quoted(opts.at("defineScope").get<std::string>())) {
+                    const auto eq = spec.rfind('=');
+                    require(eq != std::string::npos && eq > 0 && eq + 1 < spec.size(),
+                            "Expected KEY=PUBLIC|PRIVATE|INTERFACE for --define-scope: " + spec);
+                    const auto key_raw = trim(spec.substr(0, eq));
+                    const auto scope_val = upper(trim(spec.substr(eq + 1)));
+                    require(scope_val == "PUBLIC" || scope_val == "PRIVATE" || scope_val == "INTERFACE",
+                            "Define visibility must be PUBLIC, PRIVATE or INTERFACE: " + spec);
+                    if (header_only)
+                        require(scope_val == "INTERFACE", "INTERFACE target defines must have INTERFACE visibility");
+                    else
+                        require(scope_val == "PUBLIC" || scope_val == "PRIVATE",
+                                "Non-INTERFACE target define visibility must be PUBLIC or PRIVATE: " + spec);
+                    const auto parsed_key = parse_define(key_raw, false);
+                    const bool has_cond = !parsed_key.platform.empty() || !parsed_key.config.empty();
+                    bool updated = false;
+                    for (const auto& existing : defs) {
+                        const auto val = existing.get<std::string>();
+                        const auto p = parse_define(val, false);
+                        if (has_cond ? (p.key() == parsed_key.key()) : (p.name == parsed_key.name)) {
+                            scopes[val] = scope_val;
+                            updated = true;
+                        }
+                    }
+                    require(updated, "Define not found on target " + t.at("name").get<std::string>() + ": " + key_raw);
+                }
+                t["defineScopes"] = scopes;
+            }
             if (opts.contains("scope") && t.contains("defines") &&
-                !opts.contains("defines") && !opts.contains("addDefine") && !opts.contains("links")) {
+                !opts.contains("defines") && !opts.contains("addDefine") &&
+                !opts.contains("defineScope") && !opts.contains("links")) {
                 const auto scope_val = header_only ? std::string("INTERFACE") : opts.at("scope").get<std::string>();
                 for (const auto& def : t.at("defines"))
                     t["defineScopes"][def.get<std::string>()] = scope_val;
@@ -1422,6 +1855,8 @@ StructurePlan prepare_structure(const fs::path& root, const Json& old, const std
                 for (const auto& link : c["targets"].back().at("links"))
                     c["targets"].back()["linkScopes"][link.get<std::string>()] = opts.at("scope");
             apply_target_flags(c["targets"].back());
+            if (!yes && opts.empty() && confirm("Configure compile macros (defines)", false))
+                manage_defines_interactive(c["targets"].back());
         } else {
             auto& t = find(c["targets"], "name", name);
             require(!t.value("test", false), "Use edit/remove test to manage a test runner");
@@ -1454,10 +1889,13 @@ StructurePlan prepare_structure(const fs::path& root, const Json& old, const std
                 if (opts.contains("links") || !yes) {
                     select_links(c, name, opts, yes);
                 }
-                if (opts.contains("scope") && !opts.contains("defines") && !opts.contains("addDefine"))
+                if (opts.contains("scope") && !opts.contains("defines") && !opts.contains("addDefine") &&
+                    !opts.contains("defineScope"))
                     for (const auto& link : t.at("links"))
                         t["linkScopes"][link.get<std::string>()] = opts.at("scope");
                 apply_target_flags(t);
+                if (!yes && opts.empty() && confirm("Manage compile macros (defines)", false))
+                    manage_defines_interactive(t);
                 if (renamed != name) {
                     rename_target(name, renamed);
                 }
@@ -1489,16 +1927,17 @@ StructurePlan prepare_structure(const fs::path& root, const Json& old, const std
             const auto ns =
                 choose(opts, "namespace", "Kit C++ namespace",
                        target(c, owner).at("namespace").get<std::string>() + "::" + identifier(name), yes);
-            c["kits"].push_back({{"name", name},
-                                 {"target", owner},
-                                 {"visibility", visibility},
-                                 {"namespace", ns},
-                                 {"depends", Json::array()}});
             const auto& t = target(c, owner);
             const bool header_only_target = t.at("kind") == "INTERFACE";
             const bool templated = header_only_target ? true :
                 opts.contains("template") ? opts.at("template").get<bool>() :
                 (!yes && confirm("Template kit (header only; no implementation file)", false));
+            c["kits"].push_back({{"name", name},
+                                 {"target", owner},
+                                 {"visibility", visibility},
+                                 {"namespace", ns},
+                                 {"template", templated},
+                                 {"depends", Json::array()}});
             const auto path = file_base(t, visibility, name) + "kit" + header_extension(c);
             add_file(c, path, owner, visibility, name);
             reserve(path, guarded_header(c, path, "namespace " + ns + " {\n}\n"));
@@ -1536,6 +1975,14 @@ StructurePlan prepare_structure(const fs::path& root, const Json& old, const std
                 const auto after = file_base(t, visibility, renamed);
                 kit["name"] = renamed;
                 kit["visibility"] = visibility;
+                if (t.at("kind") == "INTERFACE") {
+                    kit["template"] = true;
+                } else if (opts.contains("template")) {
+                    kit["template"] = opts.at("template").get<bool>();
+                } else if (!yes && opts.empty()) {
+                    kit["template"] = confirm("Template kit (new classes default to templates)",
+                                              kit.value("template", false));
+                }
                 for (auto& f : c["files"]) {
                     if (f.at("kit") != name) continue;
                     const auto p = f.at("path").get<std::string>();
@@ -1600,10 +2047,12 @@ StructurePlan prepare_structure(const fs::path& root, const Json& old, const std
             const auto kit = kit_name == "-" ? "" : kit_name;
             auto owner = std::string();
             auto visibility = std::string();
+            bool kit_templated = false;
             if (!kit.empty()) {
                 const auto& k = find(c["kits"], "name", kit);
                 owner = k.at("target");
                 visibility = k.at("visibility");
+                kit_templated = k.value("template", false);
                 require(!opts.contains("target") || opts.at("target") == owner,
                         "Class target must match its kit");
                 require(!opts.contains("visibility") || opts.at("visibility") == visibility,
@@ -1613,21 +2062,41 @@ StructurePlan prepare_structure(const fs::path& root, const Json& old, const std
                 visibility = select_visibility(c, owner, opts, yes);
             }
             const auto& t = target(c, owner);
-            const bool templated = t.at("kind") == "INTERFACE" ? true : template_choice(opts, yes);
+            const bool templated = t.at("kind") == "INTERFACE"
+                ? true
+                : template_choice(opts, yes, kit_templated);
+            std::string tparams = "typename T";
+            bool split_tpp = false;
+            if (templated) {
+                tparams = normalize_template_params(
+                    choose(opts, "templateParams", "Template parameters (inside template <...>)",
+                           "typename T", yes, {}, [](const std::string& v) { (void)normalize_template_params(v); }));
+                split_tpp = opts.contains("splitTemplate")
+                    ? opts.at("splitTemplate").get<bool>()
+                    : (!yes && confirm("Split template implementation into a separate .tpp file", false));
+            } else {
+                require(!opts.contains("splitTemplate") || !opts.at("splitTemplate").get<bool>(),
+                        "--split-template requires a template class (--template)");
+                require(!opts.contains("templateParams"),
+                        "--template-params requires a template class (--template)");
+            }
             const auto base = snake(name);
             const auto header = file_base(t, visibility, kit) + base + header_extension(c);
-            const auto source =
-                templated ? "" : prefix(t) + "src/" + (kit.empty() ? "" : kit + "/") + base + source_extension(c);
+            const auto source = templated
+                ? (split_tpp ? file_base(t, visibility, kit) + base + ".tpp" : std::string())
+                : prefix(t) + "src/" + (kit.empty() ? "" : kit + "/") + base + source_extension(c);
             const auto ns = kit.empty() ? t.at("namespace").get<std::string>()
                                         : find(c["kits"], "name", kit).at("namespace").get<std::string>();
             std::string content;
             if (visibility == "public" && !templated)
                 content += "#include <" + include_prefix(t) + "/export" + header_extension(c) + ">\n\n";
             content += "namespace " + ns + " {\n";
-            if (templated) content += "template <typename T>\n";
+            if (templated) content += "template <" + tparams + ">\n";
             content += "class " + (visibility == "public" && !templated ? export_macro(t) + " " : "") + name +
                        " {\npublic:\n    ";
-            content += name + "()" + (templated ? " = default;" : ";") + "\n};\n}\n";
+            content += name + "()" + (templated && !split_tpp ? " = default;" : ";") + "\n};\n}\n";
+            if (templated && split_tpp)
+                content += "\n#include \"" + base + ".tpp\"\n";
             add_file(c, header, owner, visibility, kit);
             reserve(header, guarded_header(c, header, content));
             if (!templated) {
@@ -1641,14 +2110,27 @@ StructurePlan prepare_structure(const fs::path& root, const Json& old, const std
                 reserve(source, owned_source_banner() + "#include " + (visibility == "public" ? "<" : "\"") +
                                     include + (visibility == "public" ? ">\n\n" : "\"\n\n") + "namespace " +
                                     ns + " {\n" + name + "::" + name + "() = default;\n}\n");
+            } else if (split_tpp) {
+                add_file(c, source, owner, visibility, kit);
+                const auto targs = template_arg_list(tparams);
+                const std::string tpp_body =
+                    "namespace " + ns + " {\n"
+                    "template <" + tparams + ">\n" +
+                    name + "<" + targs + ">::" + name + "() = default;\n}\n";
+                reserve(source, guarded_header(c, source, tpp_body));
             }
-            c["classes"].push_back({{"name", name},
-                                    {"target", owner},
-                                    {"kit", kit},
-                                    {"visibility", visibility},
-                                    {"template", templated},
-                                    {"header", header},
-                                    {"source", source}});
+            Json cls_entry = {{"name", name},
+                              {"target", owner},
+                              {"kit", kit},
+                              {"visibility", visibility},
+                              {"template", templated},
+                              {"header", header},
+                              {"source", source}};
+            if (templated) {
+                cls_entry["templateParams"] = tparams;
+                if (split_tpp) cls_entry["splitTemplate"] = true;
+            }
+            c["classes"].push_back(std::move(cls_entry));
         } else {
             auto& cls = find(c["classes"], "name", name);
             if (action == "remove") {
@@ -1661,6 +2143,112 @@ StructurePlan prepare_structure(const fs::path& root, const Json& old, const std
                               classes.end());
             } else {
                 const auto renamed = choose(opts, "name", "New class name", name, yes);
+                const auto owner = cls.at("target").get<std::string>();
+                const auto kit = cls.at("kit").get<std::string>();
+                const auto visibility = cls.at("visibility").get<std::string>();
+                const auto& t = target(c, owner);
+                const bool was_template = cls.at("template").get<bool>();
+                bool want_template = was_template;
+                if (opts.contains("template")) {
+                    want_template = opts.at("template").get<bool>();
+                } else if (!yes && opts.empty() && t.at("kind") != "INTERFACE") {
+                    want_template = confirm("Template class (header only)", was_template);
+                }
+                if (t.at("kind") == "INTERFACE")
+                    require(want_template, "INTERFACE library classes must be templates");
+
+                const auto orig_header = cls.at("header").get<std::string>();
+                const auto orig_source = cls.at("source").get<std::string>();
+                const auto ns = kit.empty() ? t.at("namespace").get<std::string>()
+                                            : find(c["kits"], "name", kit).at("namespace").get<std::string>();
+
+                if (want_template != was_template) {
+                    require(fs::is_regular_file(project_path(root, orig_header)),
+                            "Registered file missing: " + orig_header);
+                    auto htext = read_text(project_path(root, orig_header));
+                    expected_sources[orig_header] = htext;
+                    const auto base = snake(name);
+                    if (want_template) {
+                        const auto tparams = normalize_template_params(
+                            choose(opts, "templateParams", "Template parameters (inside template <...>)",
+                                   cls.value("templateParams", std::string("typename T")), yes, {},
+                                   [](const std::string& v) { (void)normalize_template_params(v); }));
+                        const bool split_tpp = opts.contains("splitTemplate")
+                            ? opts.at("splitTemplate").get<bool>()
+                            : (!yes && confirm("Split template implementation into a separate .tpp file", false));
+                        if (!orig_source.empty()) {
+                            erase_files([&](const Json& f) { return f.at("path") == orig_source; });
+                        }
+                        if (visibility == "public") {
+                            htext = change_class_export(htext, cls, t, false, header_extension(c));
+                            const auto exp_inc = "#include <" + include_prefix(t) + "/export" + header_extension(c) + ">\n";
+                            const auto pos = htext.find(exp_inc);
+                            if (pos != std::string::npos) {
+                                htext.erase(pos, exp_inc.size());
+                                if (pos < htext.size() && htext[pos] == '\n') htext.erase(pos, 1);
+                            }
+                        }
+                        const auto mask = rename_identifier(htext, "", "", true);
+                        const std::regex cls_re("\\bclass\\s+" + name + "\\b");
+                        std::smatch m;
+                        if (std::regex_search(mask, m, cls_re)) {
+                            htext.insert(static_cast<std::size_t>(m.position()), "template <" + tparams + ">\n");
+                        }
+                        cls["template"] = true;
+                        cls["templateParams"] = tparams;
+                        if (split_tpp) {
+                            const auto tpp = file_base(t, visibility, kit) + base + ".tpp";
+                            add_file(c, tpp, owner, visibility, kit);
+                            const auto targs = template_arg_list(tparams);
+                            const std::string tpp_body =
+                                "namespace " + ns + " {\n"
+                                "template <" + tparams + ">\n" +
+                                name + "<" + targs + ">::" + name + "() = default;\n}\n";
+                            reserve(tpp, guarded_header(c, tpp, tpp_body));
+                            const auto inc_line = "#include \"" + base + ".tpp\"\n";
+                            const auto endif_pos = htext.rfind("#endif");
+                            if (endif_pos != std::string::npos)
+                                htext.insert(endif_pos, "\n" + inc_line + "\n");
+                            else
+                                htext += "\n" + inc_line;
+                            cls["source"] = tpp;
+                            cls["splitTemplate"] = true;
+                        } else {
+                            cls["source"] = "";
+                            cls.erase("splitTemplate");
+                        }
+                        changes[orig_header] = htext;
+                    } else {
+                        // Template -> non-template conversion.
+                        if (!orig_source.empty()) {
+                            const auto tpp_leaf = fs::path(orig_source).filename().generic_string();
+                            const std::regex tpp_inc_re(R"([ \t]*#[ \t]*include[ \t]*["<][^">]*)" + tpp_leaf + R"([">][ \t]*\r?\n?)");
+                            htext = std::regex_replace(htext, tpp_inc_re, "");
+                            erase_files([&](const Json& f) { return f.at("path") == orig_source; });
+                        }
+                        const std::regex tmpl_line_re(R"([ \t]*template[ \t]*<[^>\n]*>[ \t]*\r?\n)");
+                        htext = std::regex_replace(htext, tmpl_line_re, "", std::regex_constants::format_first_only);
+                        if (visibility == "public") {
+                            htext = change_class_export(htext, cls, t, true, header_extension(c));
+                        }
+                        const auto new_src = prefix(t) + "src/" + (kit.empty() ? "" : kit + "/") + base + source_extension(c);
+                        add_file(c, new_src, owner, visibility, kit);
+                        const auto include =
+                            visibility == "public"
+                                ? include_prefix(t) + "/" + (kit.empty() ? "" : kit + "/") + base + header_extension(c)
+                                : fs::path(orig_header)
+                                      .lexically_relative(fs::path(new_src).parent_path())
+                                      .generic_string();
+                        reserve(new_src, owned_source_banner() + "#include " + (visibility == "public" ? "<" : "\"") +
+                                             include + (visibility == "public" ? ">\n\n" : "\"\n\n") + "namespace " +
+                                             ns + " {\n" + name + "::" + name + "() = default;\n}\n");
+                        cls["template"] = false;
+                        cls["source"] = new_src;
+                        cls.erase("templateParams");
+                        cls.erase("splitTemplate");
+                        changes[orig_header] = htext;
+                    }
+                }
                 if (renamed != name) {
                     old_class = name;
                     new_class = renamed;
@@ -1759,11 +2347,15 @@ StructurePlan prepare_structure(const fs::path& root, const Json& old, const std
     if (!moves.empty() || !old_class.empty()) {
         for (const auto& f : old.at("files")) {
             const auto path = f.at("path").get<std::string>();
+            if (changes.contains(path) && !changes.at(path).has_value()) continue;
             require(fs::is_regular_file(root / path), "Registered file missing: " + path);
-            const auto original = read_text(project_path(root, path));
-            expected_sources[path] = original;
+            const auto disk_original = read_text(project_path(root, path));
+            expected_sources[path] = disk_original;
+            const auto base_text = (changes.contains(path) && changes.at(path).has_value())
+                                       ? *changes.at(path)
+                                       : disk_original;
             const auto next_path = moves.contains(path) ? moves.at(path) : path;
-            auto text = rewrite_includes(old, c, f, next_path, original, moves);
+            auto text = rewrite_includes(old, c, f, next_path, base_text, moves);
             for (const auto& cls : c.at("classes")) {
                 if (cls.at("header") != next_path || cls.at("template") == true) continue;
                 const auto previous =
@@ -1774,16 +2366,35 @@ StructurePlan prepare_structure(const fs::path& root, const Json& old, const std
                                                cls.at("visibility") == "public", header_extension(c));
             }
             if (next_path != path) {
-                // Replace only our own deterministic include guard.
-                const auto from = source_guard(path), to = source_guard(next_path);
-                text = rename_identifier(text, from, to);
-                const auto comment = "#endif // " + from;
-                const auto pos = text.find(comment);
-                if (pos != std::string::npos) text.replace(pos, comment.size(), "#endif // " + to);
+                // Replace only our own deterministic include guard (readable or legacy hex form).
+                const auto to = source_guard(next_path);
+                for (const auto& from : {source_guard(path), legacy_source_guard(path)}) {
+                    text = rename_identifier(text, from, to);
+                    const auto comment = "#endif // " + from;
+                    const auto pos = text.find(comment);
+                    if (pos != std::string::npos) text.replace(pos, comment.size(), "#endif // " + to);
+                }
                 changes[path] = std::nullopt;
             }
             if (!old_class.empty()) text = rename_identifier(text, old_class, new_class);
-            if (next_path != path || text != original) changes[next_path] = text;
+            if (next_path != path || text != disk_original) changes[next_path] = text;
+        }
+        // Handle newly created files in this transaction that were also moved or need class renaming.
+        for (const auto& [from, to] : moves) {
+            const bool in_old = std::any_of(old.at("files").begin(), old.at("files").end(),
+                                            [&](const Json& f) { return f.at("path") == from; });
+            if (in_old || !changes.contains(from) || !changes.at(from).has_value()) continue;
+            auto text = *changes.at(from);
+            const auto old_guard = source_guard(from), new_guard = source_guard(to);
+            text = rename_identifier(text, old_guard, new_guard);
+            const auto comment = "#endif // " + old_guard;
+            const auto pos = text.find(comment);
+            if (pos != std::string::npos) text.replace(pos, comment.size(), "#endif // " + new_guard);
+            if (!old_class.empty()) text = rename_identifier(text, old_class, new_class);
+            changes.erase(from);
+            expected_sources.erase(from);
+            changes[to] = text;
+            expected_sources[to] = std::nullopt;
         }
     }
     if (action == "remove" && !yes && !dry_run) {
@@ -1997,5 +2608,98 @@ void status_command(const fs::path& destination, bool sync, bool yes, bool dry_r
 
     validate_config(config);
     save_project(root, config, local_config(root), false, dry_run);
+}
+
+std::pair<FileChanges, FileChanges> plan_header_guard_migration(const fs::path& root, const Json& config) {
+    FileChanges changes, expected;
+    const bool to_pragma = header_guard(config) == "pragma";
+    for (const auto& f : config.at("files")) {
+        const auto rel = f.at("path").get<std::string>();
+        if (!header_like(rel)) continue;
+        const auto full = project_path(root, rel);
+        if (!fs::is_regular_file(full)) continue;
+        const auto original = read_text(full);
+        std::vector<std::string> lines;
+        {
+            std::istringstream in(original);
+            std::string line;
+            while (std::getline(in, line)) {
+                if (!line.empty() && line.back() == '\r') line.pop_back();
+                lines.push_back(std::move(line));
+            }
+        }
+        auto is_blank_or_comment_header = [](const std::vector<std::string>& ls, std::size_t& idx) {
+            bool in_block = false;
+            while (idx < ls.size()) {
+                const auto t = trim(ls[idx]);
+                if (in_block) {
+                    if (t.find("*/") != std::string::npos) in_block = false;
+                    ++idx;
+                    continue;
+                }
+                if (t.empty() || t.starts_with("//")) {
+                    ++idx;
+                    continue;
+                }
+                if (t.starts_with("/*")) {
+                    if (t.find("*/", 2) == std::string::npos) in_block = true;
+                    ++idx;
+                    continue;
+                }
+                break;
+            }
+        };
+        std::size_t first = 0;
+        is_blank_or_comment_header(lines, first);
+        if (first >= lines.size()) continue;
+        bool modified = false;
+        if (to_pragma) {
+            static const std::regex pragma_re(R"(^[ \t]*#[ \t]*pragma[ \t]+once\b)");
+            static const std::regex ifndef_re(R"(^[ \t]*#[ \t]*ifndef[ \t]+([A-Za-z_][A-Za-z0-9_]*)[ \t]*$)");
+            std::smatch m1;
+            if (!std::regex_search(lines[first], pragma_re) &&
+                std::regex_match(lines[first], m1, ifndef_re) &&
+                first + 1 < lines.size()) {
+                const auto guard_name = m1[1].str();
+                const std::regex define_re(R"(^[ \t]*#[ \t]*define[ \t]+)" + guard_name + R"(\b)");
+                if (std::regex_search(lines[first + 1], define_re)) {
+                    std::size_t last = lines.size();
+                    while (last > first + 2 && trim(lines[last - 1]).empty()) --last;
+                    static const std::regex endif_re(R"(^[ \t]*#[ \t]*endif\b)");
+                    if (last > first + 2 && std::regex_search(lines[last - 1], endif_re)) {
+                        lines.erase(lines.begin() + static_cast<std::ptrdiff_t>(last - 1));
+                        while (last - 1 > first + 2 && trim(lines[last - 2]).empty()) {
+                            lines.erase(lines.begin() + static_cast<std::ptrdiff_t>(last - 2));
+                            --last;
+                        }
+                        lines[first] = "#pragma once";
+                        lines.erase(lines.begin() + static_cast<std::ptrdiff_t>(first + 1));
+                        modified = true;
+                    }
+                }
+            }
+        } else {
+            static const std::regex pragma_re(R"(^[ \t]*#[ \t]*pragma[ \t]+once\b.*$)");
+            if (std::regex_match(lines[first], pragma_re)) {
+                const auto guard = source_guard(rel);
+                lines[first] = "#ifndef " + guard;
+                lines.insert(lines.begin() + static_cast<std::ptrdiff_t>(first + 1), "#define " + guard);
+                while (!lines.empty() && trim(lines.back()).empty()) lines.pop_back();
+                lines.push_back("");
+                lines.push_back("#endif // " + guard);
+                modified = true;
+            }
+        }
+        if (modified) {
+            std::ostringstream out;
+            for (const auto& l : lines) out << l << '\n';
+            const auto next_text = out.str();
+            if (next_text != original) {
+                expected[rel] = original;
+                changes[rel] = next_text;
+            }
+        }
+    }
+    return {std::move(changes), std::move(expected)};
 }
 }

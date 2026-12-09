@@ -193,7 +193,7 @@ cmint show
 cmint set standard 20
 cmint set version 1.2.0
 cmint set library-type SHARED        # STATIC 或 SHARED
-cmint set header-guard pragma        # guard（#ifndef/#define，默认）或 pragma（#pragma once）
+cmint set header-guard pragma        # guard（#ifndef/#define，默认）或 pragma（#pragma once）；加 --migrate 可批量迁移已有头文件
 cmint set apps client,server,admin   # 增删可执行目标
 cmint set tests true                 # 开启/关闭托管测试
 cmint set vcpkg true                 # 开启/关闭 vcpkg 集成
@@ -337,29 +337,33 @@ cmint deps remove fmt --yes
 所有增删改查都遵循同一套直观动词：`add` / `edit` / `remove` / `list`，省略名称时自动进入可搜索、分页的交互选择器（`/关键词` 搜索、`n`/`p` 翻页、`q` 取消）。
 
 ```sh
-# 1. 管理 target（静态库、动态库、纯头文件 INTERFACE 库、可执行程序）
+# 1. 管理 target（静态库、动态库、纯头文件 INTERFACE 库、可执行程序；所有库均自动生成 <prefix>/version.<ext> 配置头）
 cmint add target network --type SHARED --namespace demo::net --yes
 cmint add target protocol --type INTERFACE --defines PROTO_V2=1 --yes          # 纯头文件库，无需 .cxx
 cmint add target cli --type EXECUTABLE --links network,protocol,demo_core --yes
 cmint edit target network --type STATIC --warnings-as-errors true --yes        # 切换动静态库并开启 -Werror / /WX
-cmint edit target network --add-define ENABLE_TRACY=1 --scope PRIVATE --yes    # 增量新增/更新单个宏（不影响其他宏）
-cmint edit target network --remove-define ENABLE_TRACY --yes                   # 按宏名精准移除单个宏
+cmint edit target network --add-define 'win:NOMINMAX,debug:ENABLE_TRACY=1,PUBLIC:APP_CHANNEL="dev"' --yes  # 条件宏/字符串宏/单宏可见性
+cmint edit target network --define-scope 'debug:ENABLE_TRACY=PUBLIC' --yes     # 仅修改单个宏的可见性（不丢原值）
+cmint edit target network --remove-define debug:ENABLE_TRACY --yes             # 按条件+宏名或纯宏名精准移除
+cmint edit target network                                                      # 交互模式内置宏管理菜单（增/删/改可见性）
 cmint edit target network --system-libs win:ws2_32,linux:pthread,framework:Foundation --yes
 cmint edit target network --name transport --yes                               # 改名并自动更新所有引用它的 target
 
-# 2. 管理 kit（target 内的模块，支持普通模块与 --template 纯头文件模块）
+# 2. 管理 kit（target 内的模块，支持普通模块与持久化 --template 纯头文件模块）
 cmint add kit http --target network --visibility public --yes
-cmint add kit cache --target network --template --yes  # 纯头文件模板 kit
+cmint add kit cache --target network --template --yes  # 持久化模板 kit，后续加类默认继承为模板类
 cmint edit kit http --depends cache --yes              # 声明模块依赖（自动校验环与可见性）
 cmint edit kit cache --visibility public --yes         # 内部模块升为公开模块，自动迁移头文件与导出宏
 
-# 3. 管理 class（普通类生成 header + source，模板类仅生成 header）
+# 3. 管理 class（支持自定义模板参数、.tpp 实现分离，以及普通类 ↔ 模板类转换）
 cmint add class Request --kit http --yes
-cmint add class RingBuffer --kit cache --template --yes
+cmint add class RingBuffer --kit cache --template-params "typename T, std::size_t N" --split-template --yes
 cmint edit class Request --name HttpRequest --yes      # 同步改文件名、include guard、类名与源码引用
+cmint edit class HttpRequest --template --yes          # 普通类 ↔ 模板类互转（自动维护 .cxx/.tpp 与 EXPORT 宏）
 
-# 4. 管理 file（新建或将已有手写文件纳入托管；改名时自动重写直接 #include）
+# 4. 管理 file（支持 .hxx/.cxx/.tpp/.inl/.ipp；改名时自动重写直接 #include）
 cmint add file parser.cxx --target cli --yes
+cmint add file detail.inl --target protocol --yes
 cmint edit file parser --name token_parser.cxx --yes   # 支持大小写不敏感部分匹配
 cmint remove file token_parser.cxx --yes               # 若仍被其他登记文件 #include 会安全阻止
 
