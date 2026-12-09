@@ -38,7 +38,10 @@ fs::path find_program(const std::string& name);
 std::string find_compiler_launcher();
 std::vector<Toolchain> discover_toolchains();
 Json select_local(const std::vector<Toolchain>& tools, const std::string& id = "");
-void doctor();
+void doctor(bool check_update = false);
+void upgrade_command(const std::string& requested_version, const std::string& install_dir,
+                     bool check_only, bool yes, bool dry_run);
+void ci_init_command(const fs::path& root, const Json& options, bool yes, bool dry_run);
 
 std::string read_text(const fs::path& path);
 fs::path resolve_project_root(const fs::path& start);

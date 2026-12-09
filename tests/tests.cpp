@@ -707,6 +707,54 @@ void ergonomics_and_toolchain(const fs::path& root) {
     check(!fs::exists(root / "third_party/foo") && !fs::exists(root / "third_party/sub"),
           "vendor remove --delete-files must clean up copied third_party/<name>/ directories");
 
+    // 5d. Target assets, PCH, Unity Build, GUI subsystem, exceptions/rtti, compile/link options,
+    // PREFIX vendor, Catch2/GTest test templates, and ci init.
+    structure_command(root, "edit", "target", "ergo_core", {
+        {"pch", "<vector>,<string>"},
+        {"unityBuild", "true"},
+        {"exceptions", "false"},
+        {"rtti", "false"},
+        {"compileOptions", "clang:-Wno-unused-parameter,msvc:/wd4100"},
+        {"linkOptions", "unix:-Wl,--as-needed"},
+        {"assets", "assets,configs/app.json:configs/app.json"}
+    }, true, false);
+    structure_command(root, "edit", "target", "ergo", {{"gui", "true"}}, true, false);
+    const auto adv_core_cmake = read_text(root / ".cmint/cmake/targets/ergo_core.cmake");
+    const auto adv_exe_cmake = read_text(root / ".cmint/cmake/targets/ergo.cmake");
+    const auto assets_cmake = read_text(root / ".cmint/cmake/Assets.cmake");
+    check(adv_core_cmake.find("target_precompile_headers(ergo_core PRIVATE") != std::string::npos &&
+              adv_core_cmake.find("UNITY_BUILD ON") != std::string::npos &&
+              adv_core_cmake.find("-fno-exceptions") != std::string::npos &&
+              adv_core_cmake.find("-fno-rtti") != std::string::npos &&
+              adv_core_cmake.find("-Wno-unused-parameter") != std::string::npos &&
+              adv_exe_cmake.find("WIN32_EXECUTABLE ON") != std::string::npos &&
+              assets_cmake.find("copy_directory") != std::string::npos &&
+              assets_cmake.find("configs/app.json") != std::string::npos,
+          "Advanced target options or Assets.cmake mismatch:\n" + adv_core_cmake + "\n---\n" + assets_cmake);
+    rejects([&] { structure_command(root, "edit", "target", "ergo_core", {{"gui", "true"}}, true, false); },
+            "Only EXECUTABLE targets can enable gui");
+    rejects([&] { structure_command(root, "edit", "target", "hdrkit", {{"pch", "<vector>"}}, true, false); },
+            "INTERFACE target cannot specify precompiled headers");
+    rejects([&] { structure_command(root, "edit", "target", "ergo_core", {{"assets", "../escape"}}, true, false); },
+            "project-relative");
+
+    // Catch2 / GTest test framework templates.
+    structure_command(root, "add", "test", "catch-demo", {{"target", "ergo_core"}, {"type", "unit"}, {"framework", "catch2"}}, true, false);
+    structure_command(root, "add", "test", "gtest-demo", {{"target", "ergo_core"}, {"type", "unit"}, {"framework", "gtest"}}, true, false);
+    check(read_text(root / "tests/catch-demo/src/main.cxx").find("catch2/catch_test_macros.hpp") != std::string::npos &&
+              read_text(root / "tests/gtest-demo/src/main.cxx").find("gtest/gtest.h") != std::string::npos,
+          "Catch2/GTest test templates not generated");
+
+    // ci init workflow generation.
+    ci_init_command(root, {{"platforms", "ubuntu,macos"}, {"formatCheck", true}, {"installCheck", true}}, true, false);
+    const auto ci_yml = read_text(root / ".github/workflows/ci.yml");
+    check(ci_yml.find("linux-gcc-release") != std::string::npos &&
+              ci_yml.find("macos-clang-release") != std::string::npos &&
+              ci_yml.find("clang-format --dry-run --Werror") != std::string::npos &&
+              ci_yml.find("cmake --install") != std::string::npos,
+          "ci init workflow content mismatch:\n" + ci_yml);
+    rejects([&] { ci_init_command(root, {}, true, false); }, "Workflow already exists");
+
     // 6. status --sync detects untracked IDE-created files and missing deleted files.
     const auto ide_file = root / "apps/ergo/src/ide_helper.cxx";
     write(ide_file, "int ide_helper() { return 1; }\n");

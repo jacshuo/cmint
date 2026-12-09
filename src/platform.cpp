@@ -364,8 +364,64 @@ Json select_local(const std::vector<Toolchain>& tools, const std::string& id) {
         {"buildType", "Debug"}, {"sanitizer", "none"}, {"lto", false}, {"launcher", ""}};
 }
 
-void doctor() {
+namespace {
+std::optional<std::string> query_latest_cmint_version() {
+    const std::string url = "https://github.com/jacshuo/cmint/releases/latest";
+    const auto curl = find_program("curl");
+    if (!curl.empty()) {
+        const auto res = run({curl.string(), "-fsSIL", "-o",
+#ifdef _WIN32
+                              "NUL",
+#else
+                              "/dev/null",
+#endif
+                              "-w", "%{url_effective}", url});
+        if (res.code == 0) {
+            auto eff = trim(res.output);
+            const auto slash = eff.rfind('/');
+            if (slash != std::string::npos) {
+                auto tag = eff.substr(slash + 1);
+                if (tag.starts_with('v')) tag.erase(0, 1);
+                if (!tag.empty() && std::isdigit(static_cast<unsigned char>(tag.front())))
+                    return tag;
+            }
+        }
+    }
+    return std::nullopt;
+}
+
+int compare_semver(const std::string& a, const std::string& b) {
+    auto parse = [](const std::string& v) {
+        std::vector<long long> parts;
+        for (const auto& p : split(v, '.')) {
+            try { parts.push_back(std::stoll(p)); } catch (...) { parts.push_back(0); }
+        }
+        while (parts.size() < 3) parts.push_back(0);
+        return parts;
+    };
+    const auto pa = parse(a), pb = parse(b);
+    for (std::size_t i = 0; i < 3; ++i) {
+        if (pa[i] != pb[i]) return pa[i] < pb[i] ? -1 : 1;
+    }
+    return 0;
+}
+} // namespace
+
+void doctor(bool check_update) {
     std::cout << "Host: " << host_os() << " / " << host_arch() << '\n';
+    std::cout << "cmint: " << CMINT_VERSION << '\n';
+    if (check_update) {
+        if (const auto latest = query_latest_cmint_version()) {
+            const int cmp = compare_semver(CMINT_VERSION, *latest);
+            if (cmp < 0)
+                std::cout << "Update available: " << CMINT_VERSION << " -> " << *latest
+                          << " (run 'cmint upgrade')\n";
+            else
+                std::cout << "Up to date (latest: " << *latest << ")\n";
+        } else {
+            std::cout << "Update check: unavailable (network/curl unreachable)\n";
+        }
+    }
     for (const auto& name : {"cmake", "ninja", "git", "gdb", "lldb"}) {
         const auto program = find_program(name);
         std::cout << name << ": " << (program.empty() ? "not on PATH" : program.string()) << '\n';
@@ -383,5 +439,74 @@ void doctor() {
                   << "\n  " << tool.compiler << "\n  " << tool.version
                   << "\n  Ninja: " << (tool.ninja.empty() ? "missing; install Ninja" : tool.ninja) << '\n';
     std::cout << "Compiler discovery is not a compatibility guarantee; configure/build verifies SDKs and C++ support.\n";
+}
+
+void upgrade_command(const std::string& requested_version, const std::string& install_dir,
+                     bool check_only, bool yes, bool dry_run) {
+    std::string target_version = requested_version;
+    if (target_version.starts_with('v')) target_version.erase(0, 1);
+    if (!target_version.empty() &&
+        !std::regex_match(target_version, std::regex("^(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)$"))) {
+        throw std::runtime_error("Invalid version format (expected major.minor.patch): " + requested_version);
+    }
+
+    if (target_version.empty()) {
+        const auto latest = query_latest_cmint_version();
+        if (!latest)
+            throw std::runtime_error("Could not query latest cmint release from GitHub. Pass --version <X.Y.Z> or check network.");
+        target_version = *latest;
+    }
+
+    const int cmp = compare_semver(CMINT_VERSION, target_version);
+    std::cout << "Current version: " << CMINT_VERSION << "\nTarget version:  " << target_version << '\n';
+    if (check_only) {
+        if (cmp < 0) std::cout << "Status: update available (run 'cmint upgrade' to install)\n";
+        else if (cmp == 0) std::cout << "Status: already on latest version\n";
+        else std::cout << "Status: local build is newer than target release\n";
+        return;
+    }
+
+    std::string effective_dir = install_dir;
+    if (effective_dir.empty() && !yes) {
+#ifdef _WIN32
+        const auto default_dir = environment("LOCALAPPDATA") + "\\cmint\\bin";
+#else
+        const auto default_dir = environment("HOME") + "/.local/bin";
+#endif
+        effective_dir = prompt("Install directory", default_dir);
+    }
+
+    if (!yes && !dry_run) {
+        if (!confirm("Download and install cmint v" + target_version + " (with SHA-256 verification)", true))
+            throw InputCancelled("Upgrade cancelled.");
+    }
+
+#ifdef _WIN32
+    const std::string script_url = "https://raw.githubusercontent.com/jacshuo/cmint/main/scripts/install.ps1";
+    std::string ps_cmd = "$env:CMINT_VERSION='" + target_version + "'; ";
+    if (!effective_dir.empty()) ps_cmd += "$env:CMINT_INSTALL_DIR='" + effective_dir + "'; ";
+    ps_cmd += "irm " + script_url + " | iex";
+    if (dry_run) {
+        std::cout << "[dry-run] pwsh -NoProfile -Command \"" << ps_cmd << "\"\n";
+        return;
+    }
+    const auto shell = find_program("pwsh").empty() ? find_program("powershell") : find_program("pwsh");
+    if (shell.empty()) throw std::runtime_error("PowerShell not found on PATH");
+    const auto res = run({shell.string(), "-NoProfile", "-Command", ps_cmd});
+    std::cout << res.output;
+    if (res.code != 0) throw std::runtime_error("Upgrade failed with exit code " + std::to_string(res.code));
+#else
+    const std::string script_url = "https://raw.githubusercontent.com/jacshuo/cmint/main/scripts/install.sh";
+    std::string sh_cmd = "CMINT_VERSION='" + target_version + "' ";
+    if (!effective_dir.empty()) sh_cmd += "CMINT_INSTALL_DIR='" + effective_dir + "' ";
+    sh_cmd += "sh -c \"$(curl -fsSL " + script_url + ")\"";
+    if (dry_run) {
+        std::cout << "[dry-run] " << sh_cmd << '\n';
+        return;
+    }
+    const auto res = run({"/bin/sh", "-c", sh_cmd});
+    std::cout << res.output;
+    if (res.code != 0) throw std::runtime_error("Upgrade failed with exit code " + std::to_string(res.code));
+#endif
 }
 }

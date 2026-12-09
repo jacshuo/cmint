@@ -46,13 +46,16 @@ cmake --preset local && cmake --build --preset local
 
 ### 核心特性
 
-- **零锁死一键脱离（`cmint eject`）**：底层生成标准 `CMakeLists.txt`、`CMakePresets.json`、`vcpkg.json` 与 `Vendors.cmake` 并保留 `cmake/User.cmake` 扩展点；随时执行 `cmint eject --yes` 可将全部托管模块迁回 `cmake/` 并删除 `.cmint/`，脱离后依然可直接 `cmake --preset` 编译、运行 `ctest` 并 `cmake --install` 导出 `Config.cmake`。
+- **零锁死一键脱离（`cmint eject`）**：底层生成标准 `CMakeLists.txt`、`CMakePresets.json`、`vcpkg.json`、`Vendors.cmake` 与 `Assets.cmake` 并保留 `cmake/User.cmake` 扩展点；随时执行 `cmint eject --yes` 可将全部托管模块迁回 `cmake/` 并删除 `.cmint/`，脱离后依然可直接 `cmake --preset` 编译、运行 `ctest` 并 `cmake --install` 导出 `Config.cmake`。
 - **双轨外部依赖清晰分层（`deps` vs `vendor`）**：
   - **`cmint deps`**：专管 **vcpkg 包管理器依赖**（声明式 `vcpkg.json` + `find_package`，自动探测 `usage` 映射，测试专属依赖严格隔离不污染导出包）。
-  - **`cmint vendor`**：专管 **本地/预编译外部库**（完全不依赖 vcpkg；支持同事交付的 `.dll`/`.lib`/`.so`/`.dylib`/`.a` + 头文件、本地纯头文件 SDK、以及自带 `CMakeLists.txt` 的本地源码子目录，自动配置 `POST_BUILD` 动态库拷贝与 `install` 规则）。
-- **Human-first, Agent-ready**：人用时，所有多选项操作均提供带默认值的可搜索分页交互向导与 ASCII UML 依赖图（`cmint tree`）；给 Copilot / Cursor / Claude Code 等 AI Agent 用时，提供与向导结果完全一致的 `--yes`、`--dry-run`、统一 `--json` 成功/错误契约、原子回滚，并在 `cmint new` 时默认生成精简 `AGENTS.md`（可用 `--no-agents` 跳过）。
-- **直击 C++ 中后期治理痛点**：支持 `.tpp`/`.inl`/`.ipp` 模板实现分离、持久化模板 kit、条件/字符串编译宏、库级自动生成 `<prefix>/version.<ext>` 配置头、本机配置（ASan/TSan/LTO/ccache）与团队配置分离、`cmint status --sync` 一键对齐 IDE 文件漂移。
-- **零路径心智与事务化安全**：像 `git`/`cargo` 一样在任意子目录直接执行，所有写入均支持原子替换、失败自动回滚、并发锁与 symlink/junction 防护。
+  - **`cmint vendor`**：专管 **本地/预编译外部库**（完全不依赖 vcpkg；支持同事交付的 `.dll`/`.lib`/`.so`/`.dylib`/`.a` + 头文件、本地纯头文件 SDK、自带 `CMakeLists.txt` 的本地源码子目录，以及**已安装带 `Config.cmake` 的本地 SDK 目录 `--type PREFIX`**，自动配置 `POST_BUILD` 动态库拷贝、Unix `BUILD_RPATH` 与 `install` 规则）。
+- **覆盖日常 99% 的 C++ 工程治理痛点**：
+  - **运行期资源文件托管（`--assets` / `--add-asset`）**：自动把 `assets/`、`shaders/`、`configs/` 拷贝到可执行文件/测试输出目录并随 `install` 打包。
+  - **中大型编译加速与目标级属性**：预编译头（`--pch`）、Unity Build（`--unity-build`）、Windows GUI 子系统（`--gui` 隐藏黑框）、`--exceptions`/`--rtti`、按平台/编译器的 `--compile-options`/`--link-options`，以及条件/字符串编译宏（`win:`、`debug:`、`PUBLIC:`）。
+  - **模板与头文件全生命周期**：`.tpp`/`.inl`/`.ipp` 模板实现分离、持久化模板 kit、普通类 ↔ 模板类互转、库级自动生成 `<prefix>/version.<ext>` 配置头、`set header-guard --migrate` 一键迁移。
+  - **一键团队 CI 与自升级**：`cmint ci init` 一键生成跨平台 GitHub Actions 工作流、`add test --framework catch2|gtest` 快捷测试模板、`doctor --check-update` 与 `cmint upgrade` 自升级。
+- **Human-first, Agent-ready**：所有多选项操作均提供带默认值的交互向导，且**与纯命令行 `--yes --dry-run --json` 结果严格一致**；配合 ASCII UML 依赖图（`cmint tree`）、`cmint status --sync`、原子回滚与自动生成的 `AGENTS.md`，人类和 AI 助手都能零门槛掌控工程。
 
 ---
 
@@ -369,10 +372,11 @@ cmint vendor add foo \
   --scope PRIVATE \
   --yes
 
-# 3. 接入预编译静态库（STATIC）、本地纯头文件 SDK（INTERFACE）或本地 CMake 子目录（CMAKE）
+# 3. 接入预编译静态库（STATIC）、本地纯头文件 SDK（INTERFACE）、本地 CMake 子目录（CMAKE）或已安装带 Config.cmake 的 SDK（PREFIX）
 cmint vendor add math --type STATIC --include third_party/math/include --lib linux:third_party/math/libmath.a --yes
 cmint vendor add hdrsdk --type INTERFACE --include third_party/hdrsdk/include --yes
 cmint vendor add sublib --type CMAKE --source-dir third_party/sublib --cmake-target sublib::sublib --yes
+cmint vendor add math_sdk --type PREFIX --prefix ../dist/math-sdk --package math_sdk --cmake-target math_sdk::core --copy --yes
 ```
 
 ### 6.3 查看、交互编辑多平台/多配置变体与移除（`vendor list` / `edit` / `remove`）
@@ -413,6 +417,10 @@ cmint edit target network --define-scope 'debug:ENABLE_TRACY=PUBLIC' --yes     #
 cmint edit target network --remove-define debug:ENABLE_TRACY --yes             # 按条件+宏名或纯宏名精准移除
 cmint edit target network                                                      # 交互模式内置宏管理菜单（增/删/改可见性）
 cmint edit target network --system-libs win:ws2_32,linux:pthread,framework:Foundation --yes
+cmint edit target network --pch "<vector>,<string>" --unity-build true --exceptions false --rtti false --yes  # 预编译头 / Unity 加速 / 异常与 RTTI 开关
+cmint edit target network --compile-options "clang:-Wno-unused-parameter,msvc:/wd4100" --link-options "unix:-Wl,--as-needed" --yes
+cmint edit target cli --gui true --assets "assets,configs/app.json:configs/app.json" --yes                     # Windows GUI 无黑框 + 运行期资源拷贝与打包
+cmint edit target cli --add-asset "shaders:shaders" --remove-asset "configs/app.json" --yes
 cmint edit target network --name transport --yes                               # 改名并自动更新所有引用它的 target
 
 # 2. 管理 kit（target 内的模块，支持普通模块与持久化 --template 纯头文件模块）
@@ -507,8 +515,16 @@ cmint test
 cmint test --name parser
 cmint test --select
 
-# 添加独立 C++ 单元测试（自动创建隔离的测试 runner target，不会随库安装分发）
-cmint add test parser-unit --target my_core --type unit --yes
+# 添加独立 C++ 单元测试（--framework 支持 plain / catch2 / gtest，交互模式自动探测已装框架）
+cmint add test parser-unit --target my_core --type unit --framework catch2 --yes
+
+# 一键生成跨平台 GitHub Actions CI 工作流（交互向导或纯命令行）
+cmint ci init --platforms ubuntu,macos,windows --format-check --install-check --yes
+
+# 工具版本自检与一键自升级（自动 SHA-256 校验）
+cmint doctor --check-update
+cmint upgrade --check
+cmint upgrade
 
 # 添加命令测试（直接运行已有可执行程序，按退出码判定）
 cmint add test cli-smoke --target my_cli --type command --yes
@@ -699,12 +715,14 @@ cmint test
 
 | 类别 | 命令 | 说明 |
 |---|---|---|
-| **环境与工具链** | `cmint doctor` | 检查本机编译器编号、CMake/Ninja/Git/调试器、launcher 与 vcpkg |
+| **环境与工具链** | `cmint doctor [--check-update]` | 检查本机编译器、CMake/Ninja/Git、launcher、vcpkg 及 cmint 最新版本 |
+| | `cmint upgrade [--check] [--version]` | 检查或一键升级 cmint 到最新版本（带 SHA-256 校验） |
 | | `cmint local [目录]` | 配置本机工具链、构建类型、Sanitizer、LTO、vcpkg 与 `--launcher` |
 | **工程创建与设置** | `cmint new [目录]` | 向导/非交互创建工程（`--layout app\|layered\|library`） |
 | | `cmint show [目录]` | 输出共享配置 JSON |
 | | `cmint edit [目录]` | 向导式修改共享配置 |
-| | `cmint set <字段> <值>` | 精确修改单个共享设置（支持 `-C` 或 `<目录> <字段> <值>`） |
+| | `cmint set <字段> <值>` | 精确修改单个共享设置（`header-guard` 支持 `--migrate` 批量迁移） |
+| | `cmint ci init` | 一键生成 GitHub Actions 跨平台 CI 工作流（向导或纯 CLI） |
 | | `cmint status [--sync]` | 扫描磁盘未登记源码、缺失文件、未链接依赖与 baseline，支持一键同步 |
 | | `cmint eject [--dry-run] [--yes]` | 一键脱离为 100% 独立标准 CMake 工程并删除 `.cmint/` |
 | **vcpkg 包依赖（`deps`）** | `cmint deps list` | ASCII vcpkg 依赖链展示（支持 `--filter`/`--target`/`--kit`/`--json`） |

@@ -115,7 +115,7 @@ struct DependencyOptions {
 };
 
 struct VendorOptions {
-    std::string directory{"."}, name, type, cmake_target, include, lib, dll, source_dir, defines;
+    std::string directory{"."}, name, type, cmake_target, include, lib, dll, source_dir, prefix_dir, package, mode, defines;
     std::string target, kit, scope, add_target, add_kit, remove_target, remove_kit;
     std::string filter;
     int page{1}, page_size{20};
@@ -125,6 +125,8 @@ struct VendorOptions {
 struct StructureOptions {
     std::string directory{"."}, name, renamed, target, kit, visibility, type, links, name_space, depends, scope;
     std::string defines, add_define, remove_define, define_scope, system_libs, warnings_as_errors;
+    std::string pch, unity_build, gui, exceptions, rtti, compile_options, link_options;
+    std::string assets, add_asset, remove_asset, framework;
     std::string template_params;
     std::string filter, enabled, timeout, arguments;
     int page{1}, page_size{20};
@@ -809,13 +811,39 @@ int dispatch(int argc, char** argv) {
                                     "Comma-separated system libs (supports win:, macos:, linux:, unix:, framework:); '-' clears");
                     cmd->add_option("--warnings-as-errors", options->warnings_as_errors, "Treat warnings as errors (true/false)")
                         ->check(CLI::IsMember({"true", "false"}));
+                    cmd->add_option("--pch", options->pch,
+                                    "Comma-separated precompiled headers (e.g. <vector>,<string>,src/pch.hxx); '-' clears");
+                    cmd->add_option("--unity-build", options->unity_build, "Enable CMake Unity Build (true/false)")
+                        ->check(CLI::IsMember({"true", "false"}));
+                    cmd->add_option("--gui", options->gui, "Windows GUI subsystem / hide console window (true/false; EXECUTABLE only)")
+                        ->check(CLI::IsMember({"true", "false"}));
+                    cmd->add_option("--exceptions", options->exceptions, "Enable or disable C++ exceptions (true/false)")
+                        ->check(CLI::IsMember({"true", "false"}));
+                    cmd->add_option("--rtti", options->rtti, "Enable or disable C++ RTTI (true/false)")
+                        ->check(CLI::IsMember({"true", "false"}));
+                    cmd->add_option("--compile-options", options->compile_options,
+                                    "Comma-separated compiler flags (supports win:/macos:/linux:/unix:/msvc:/gcc:/clang:); '-' clears");
+                    cmd->add_option("--link-options", options->link_options,
+                                    "Comma-separated linker flags (supports win:/macos:/linux:/unix:/msvc:/gcc:/clang:); '-' clears");
+                    cmd->add_option("--assets", options->assets,
+                                    "Replace runtime assets to copy/install (e.g. assets,configs/app.json:configs/app.json); '-' clears");
+                    if (action == "edit") {
+                        cmd->add_option("--add-asset", options->add_asset,
+                                        "Add or update runtime asset(s) without replacing others");
+                        cmd->add_option("--remove-asset", options->remove_asset,
+                                        "Remove runtime asset(s) by source path");
+                    }
                     cmd->add_option("--scope", options->scope, "Visibility for selected links/defines")
                         ->check(CLI::IsMember({"PUBLIC", "PRIVATE"}));
                 }
                 if (kind == "test") {
-                    if (action == "add")
+                    if (action == "add") {
                         cmd->add_option("--type", options->type, "unit (independent C++) or command (run executable)")
                             ->check(CLI::IsMember({"unit", "command"}));
+                        cmd->add_option("--framework", options->framework,
+                                        "Unit test template: plain (default), catch2, or gtest")
+                            ->check(CLI::IsMember({"plain", "catch2", "gtest"}));
+                    }
                     cmd->add_option("--target", options->target, "Target under test");
                     cmd->add_option("--links", options->links, "Unit runner library links (include the tested library)");
                     cmd->add_option("--enabled", options->enabled, "Enable or disable this test")
@@ -857,6 +885,11 @@ int dispatch(int argc, char** argv) {
                     {"defines", options->defines}, {"addDefine", options->add_define},
                     {"removeDefine", options->remove_define}, {"defineScope", options->define_scope},
                     {"systemLibs", options->system_libs}, {"warningsAsErrors", options->warnings_as_errors},
+                    {"pch", options->pch}, {"unityBuild", options->unity_build}, {"gui", options->gui},
+                    {"exceptions", options->exceptions}, {"rtti", options->rtti},
+                    {"compileOptions", options->compile_options}, {"linkOptions", options->link_options},
+                    {"assets", options->assets}, {"addAsset", options->add_asset}, {"removeAsset", options->remove_asset},
+                    {"framework", options->framework},
                     {"templateParams", options->template_params},
                     {"namespace", options->name_space}, {"depends", options->depends}, {"scope", options->scope},
                     {"enabled", options->enabled}, {"timeout", options->timeout}, {"args", options->arguments}})
@@ -1125,13 +1158,13 @@ int dispatch(int argc, char** argv) {
         vendor_command(vendor_list.directory, "list", "", opts, false, false);
     });
 
-    auto& vadd = *vendor.add_subcommand("add", "Add a local/prebuilt library (SHARED, STATIC, INTERFACE, or CMAKE)")
+    auto& vadd = *vendor.add_subcommand("add", "Add a local/prebuilt library (SHARED, STATIC, INTERFACE, CMAKE, or PREFIX)")
         ->group("Dependency commands");
     vadd.add_option("name", vendor_add.name, "Vendor name (lowercase, digits, '-' or '_'); omit to prompt");
     vadd.add_option("-C,--directory", vendor_add.directory, "Project directory (default: current)")->type_name("PATH");
-    vadd.add_option("--type", vendor_add.type, "SHARED, STATIC, INTERFACE (header-only), or CMAKE (add_subdirectory)")
-        ->check(CLI::IsMember({"SHARED", "STATIC", "INTERFACE", "CMAKE"}));
-    vadd.add_option("--cmake-target", vendor_add.cmake_target, "CMake target name (default: vendor::<name>, or <name>::<name> for CMAKE)")
+    vadd.add_option("--type", vendor_add.type, "SHARED, STATIC, INTERFACE (header-only), CMAKE (add_subdirectory), or PREFIX (installed Config.cmake SDK)")
+        ->check(CLI::IsMember({"SHARED", "STATIC", "INTERFACE", "CMAKE", "PREFIX"}));
+    vadd.add_option("--cmake-target", vendor_add.cmake_target, "CMake target name (default: vendor::<name>, <name>::<name> for CMAKE, or <pkg>::core for PREFIX)")
         ->type_name("TARGET")->check(option_value);
     vadd.add_option("--include", vendor_add.include, "Comma-separated include directory path(s)")
         ->type_name("PATHS")->check(option_value);
@@ -1141,6 +1174,12 @@ int dispatch(int argc, char** argv) {
         ->type_name("PATHS")->check(option_value);
     vadd.add_option("--source-dir", vendor_add.source_dir, "Local directory containing CMakeLists.txt (for --type CMAKE)")
         ->type_name("PATH")->check(option_value);
+    vadd.add_option("--prefix", vendor_add.prefix_dir, "Installed SDK prefix directory containing lib/cmake/<pkg> (for --type PREFIX)")
+        ->type_name("PATH")->check(option_value);
+    vadd.add_option("--package", vendor_add.package, "CMake package name for find_package (for --type PREFIX)")
+        ->type_name("NAME")->check(option_value);
+    vadd.add_option("--mode", vendor_add.mode, "CMake find_package mode: CONFIG or MODULE (for --type PREFIX)")
+        ->check(CLI::IsMember({"CONFIG", "MODULE"}))->type_name("MODE");
     vadd.add_option("--defines", vendor_add.defines, "Extra INTERFACE compile macros (comma-separated)")
         ->type_name("MACROS")->check(option_value);
     vadd.add_flag("--copy,!--no-copy", vendor_add.copy, "Copy external vendor files into third_party/<name>/");
@@ -1157,7 +1196,8 @@ int dispatch(int argc, char** argv) {
                 "  cmint vendor add\n"
                 "  cmint vendor add foo --type SHARED --include ../foo/include --lib win:../foo/lib/foo.lib --dll win:../foo/bin/foo.dll --copy --yes\n"
                 "  cmint vendor add bar --type INTERFACE --include third_party/bar/include --yes\n"
-                "  cmint vendor add sub --type CMAKE --source-dir third_party/sub --cmake-target sub::sub --yes");
+                "  cmint vendor add sub --type CMAKE --source-dir third_party/sub --cmake-target sub::sub --yes\n"
+                "  cmint vendor add sdk --type PREFIX --prefix ../dist/math-sdk --package math_kit --cmake-target math_kit::core --yes");
     vadd.callback([&] {
         Json opts = Json::object();
         if (!vendor_add.type.empty()) opts["type"] = vendor_add.type;
@@ -1166,6 +1206,9 @@ int dispatch(int argc, char** argv) {
         if (!vendor_add.lib.empty()) opts["lib"] = vendor_add.lib;
         if (!vendor_add.dll.empty()) opts["dll"] = vendor_add.dll;
         if (!vendor_add.source_dir.empty()) opts["sourceDir"] = vendor_add.source_dir;
+        if (!vendor_add.prefix_dir.empty()) opts["prefixDir"] = vendor_add.prefix_dir;
+        if (!vendor_add.package.empty()) opts["package"] = vendor_add.package;
+        if (!vendor_add.mode.empty()) opts["mode"] = vendor_add.mode;
         if (!vendor_add.defines.empty()) opts["defines"] = vendor_add.defines;
         if (vadd.count("--copy")) opts["copy"] = vendor_add.copy;
         if (!vendor_add.target.empty()) opts["target"] = vendor_add.target;
@@ -1190,6 +1233,12 @@ int dispatch(int argc, char** argv) {
         ->type_name("PATHS")->check(option_value);
     vedit.add_option("--source-dir", vendor_edit.source_dir, "Update local CMake source directory")
         ->type_name("PATH")->check(option_value);
+    vedit.add_option("--prefix", vendor_edit.prefix_dir, "Update installed SDK prefix directory")
+        ->type_name("PATH")->check(option_value);
+    vedit.add_option("--package", vendor_edit.package, "Update CMake package name (for PREFIX)")
+        ->type_name("NAME")->check(option_value);
+    vedit.add_option("--mode", vendor_edit.mode, "Update CMake find_package mode (CONFIG or MODULE)")
+        ->check(CLI::IsMember({"CONFIG", "MODULE"}))->type_name("MODE");
     vedit.add_option("--defines", vendor_edit.defines, "Replace INTERFACE compile macros ('-' clears)")
         ->type_name("MACROS")->check(option_value);
     vedit.add_option("--add-target", vendor_edit.add_target, "Comma-separated project target(s) to link")
@@ -1212,6 +1261,9 @@ int dispatch(int argc, char** argv) {
         if (!vendor_edit.lib.empty()) opts["lib"] = vendor_edit.lib;
         if (!vendor_edit.dll.empty()) opts["dll"] = vendor_edit.dll;
         if (!vendor_edit.source_dir.empty()) opts["sourceDir"] = vendor_edit.source_dir;
+        if (!vendor_edit.prefix_dir.empty()) opts["prefixDir"] = vendor_edit.prefix_dir;
+        if (!vendor_edit.package.empty()) opts["package"] = vendor_edit.package;
+        if (!vendor_edit.mode.empty()) opts["mode"] = vendor_edit.mode;
         if (!vendor_edit.defines.empty()) opts["defines"] = vendor_edit.defines;
         if (!vendor_edit.add_target.empty()) opts["addTarget"] = vendor_edit.add_target;
         if (!vendor_edit.add_kit.empty()) opts["addKit"] = vendor_edit.add_kit;
@@ -1240,7 +1292,55 @@ int dispatch(int argc, char** argv) {
         });
     });
 
-    command("doctor", "Inspect installed tools and compilers", "Toolchain and build")->callback(doctor);
+    bool doctor_check_update{};
+    auto& doctor_cmd = *command("doctor", "Inspect installed tools and compilers", "Toolchain and build");
+    doctor_cmd.add_flag("--check-update", doctor_check_update, "Check GitHub Releases for a newer version of cmint");
+    doctor_cmd.callback([&] { doctor(doctor_check_update); });
+
+    std::string upgrade_version, upgrade_dir;
+    bool upgrade_check{}, upgrade_yes{}, upgrade_dry_run{}, upgrade_json{};
+    auto& upgrade_cmd = *command("upgrade", "Check for or install a newer cmint release", "Toolchain and build");
+    upgrade_cmd.add_option("--version", upgrade_version, "Specific release version (e.g. 1.1.0; default: latest)")
+        ->type_name("VER")->check(option_value);
+    upgrade_cmd.add_option("--install-dir", upgrade_dir, "Target installation directory")
+        ->type_name("PATH")->check(option_value);
+    upgrade_cmd.add_flag("--check", upgrade_check, "Only check whether an update is available");
+    upgrade_cmd.add_flag("--yes", upgrade_yes, "Skip confirmation prompts");
+    dry_run(upgrade_cmd, upgrade_dry_run);
+    upgrade_cmd.add_flag("--json", upgrade_json, "Print structured JSON summary");
+    upgrade_cmd.callback([&] {
+        run_json_write("upgrade", upgrade_dry_run, upgrade_json, [&] {
+            upgrade_command(upgrade_version, upgrade_dir, upgrade_check, upgrade_yes, upgrade_dry_run);
+        });
+    });
+
+    std::string ci_dir{"."}, ci_platforms, ci_output;
+    bool ci_format_check{}, ci_install_check{}, ci_force{}, ci_yes{}, ci_dry_run{}, ci_json{};
+    auto& ci_cmd = *command("ci", "Generate CI workflow configurations", "Project commands");
+    auto& ci_init = *ci_cmd.add_subcommand("init", "Generate a GitHub Actions CI workflow for this project")
+        ->group("Project commands");
+    ci_init.add_option("-C,--directory", ci_dir, "Project directory (default: current)")->type_name("PATH");
+    ci_init.add_option("--platforms", ci_platforms, "Comma-separated CI runners: ubuntu, macos, windows (default: all)")
+        ->type_name("LIST")->check(option_value);
+    ci_init.add_flag("--format-check,!--no-format-check", ci_format_check, "Include clang-format check job");
+    ci_init.add_flag("--install-check,!--no-install-check", ci_install_check, "Include cmake --install verification");
+    ci_init.add_option("--output", ci_output, "Workflow file path (default: .github/workflows/ci.yml)")
+        ->type_name("PATH")->check(option_value);
+    ci_init.add_flag("--force", ci_force, "Overwrite existing workflow file");
+    ci_init.add_flag("--yes", ci_yes, "Skip interactive prompts and use defaults");
+    dry_run(ci_init, ci_dry_run);
+    ci_init.add_flag("--json", ci_json, "Print structured JSON summary");
+    ci_init.callback([&] {
+        Json opts = Json::object();
+        if (!ci_platforms.empty()) opts["platforms"] = ci_platforms;
+        if (ci_init.count("--format-check")) opts["formatCheck"] = ci_format_check;
+        if (ci_init.count("--install-check")) opts["installCheck"] = ci_install_check;
+        if (!ci_output.empty()) opts["output"] = ci_output;
+        if (ci_force) opts["force"] = true;
+        run_json_write("ci init", ci_dry_run, ci_json, [&] {
+            ci_init_command(ci_dir, opts, ci_yes, ci_dry_run);
+        });
+    });
     auto& local_cmd = *command("local", "Set up this machine's toolchain and presets", "Toolchain and build");
     directory(local_cmd, local.directory);
     local_cmd.add_flag("--yes", local.yes, "Skip prompts and keep existing settings where possible");
@@ -1435,6 +1535,8 @@ int dispatch(int argc, char** argv) {
             show_help(app, {"deps"});
         } else if (vendor.parsed() && vendor.get_subcommands().empty()) {
             show_help(app, {"vendor"});
+        } else if (ci_cmd.parsed() && ci_cmd.get_subcommands().empty()) {
+            show_help(app, {"ci"});
         }
     } catch (const CLI::ParseError& error) {
         if (json_requested && error.get_exit_code() != 0) {

@@ -701,6 +701,75 @@ int main() {
     Assert (-not (Test-Path -LiteralPath (Join-Path $project 'third_party\shared_math'))) 'vendor remove --delete-files left files'
     $null = Invoke-Check @('build', $project)
 
+    # Real installed SDK roundtrip via 'vendor --type PREFIX', runtime assets, PCH, Unity Build,
+    # GUI subsystem, exceptions/rtti, test templates, ci init, doctor --check-update, upgrade --dry-run.
+    $sdkSrcProject = Join-Path $work 'math-sdk-producer'
+    $sdkInstallDir = Join-Path $work 'installed-math-sdk'
+    $null = Invoke-Check @('new', $sdkSrcProject, '--name', 'math_sdk', '--layout', 'library', '--yes', '--no-local')
+    $null = Invoke-Check @('local', $sdkSrcProject, '--yes')
+    $null = Invoke-Check @('install', '-C', $sdkSrcProject, '--prefix', $sdkInstallDir)
+
+    New-Item -ItemType Directory -Force -Path (Join-Path $project 'assets'), (Join-Path $project 'configs') | Out-Null
+    Write-Fixture (Join-Path $project 'assets\hello.txt') 'ASSET_OK_42'
+    Write-Fixture (Join-Path $project 'configs\app.cfg') 'MODE=PROD'
+    $null = Invoke-Check @('vendor', 'add', 'math_sdk', '-C', $project, '--type', 'PREFIX', '--prefix', $sdkInstallDir,
+        '--package', 'math_sdk', '--mode', 'CONFIG', '--cmake-target', 'math_sdk::core', '--copy', '--target', 'sample', '--scope', 'PRIVATE', '--yes')
+    Check-Unchanged @('vendor', 'add', 'badpfx', '-C', $project, '--type', 'PREFIX', '--prefix', $sdkInstallDir, '--lib', $staticLib, '--yes') 'PREFIX vendor cannot specify'
+
+    $null = Invoke-Check @('edit', 'target', 'sample', '-C', $project, '--pch', '<vector>,<string>', '--unity-build', 'true',
+        '--compile-options', 'msvc:/wd4100', '--assets', 'assets,configs/app.cfg:configs/app.cfg', '--yes')
+    Check-Unchanged @('edit', 'target', 'sample', '-C', $project, '--remove-asset', 'no-such-asset', '--yes') 'Asset not found'
+    Check-Unchanged @('edit', 'target', 'sample', '-C', $project, '--assets', '../escape', '--yes') 'project-relative'
+    Check-Unchanged @('edit', 'target', 'engine', '-C', $project, '--gui', 'true', '--yes') 'Only EXECUTABLE targets can enable gui'
+    $null = Invoke-Check @('edit', 'target', 'engine', '-C', $project, '--exceptions', 'false', '--rtti', 'false', '--yes')
+
+    Write-Fixture $sampleMain @"
+#include <fstream>
+#include <iostream>
+#include <string>
+#include <math_sdk/library.hxx>
+int main(int, char** argv) {
+    const std::string exe(argv[0]);
+    const auto slash = exe.find_last_of("/\\");
+    const std::string dir = slash == std::string::npos ? "." : exe.substr(0, slash);
+    std::ifstream a(dir + "/assets/hello.txt"), c(dir + "/configs/app.cfg");
+    std::string av, cv;
+    std::getline(a, av); std::getline(c, cv);
+    std::cout << math_sdk::greeting() << "|" << av << "|" << cv << "\n";
+    return (av == "ASSET_OK_42" && cv == "MODE=PROD") ? 0 : 3;
+}
+"@
+    $null = Invoke-Check @('build', $project)
+    $arun = Invoke-Check @('run', '-C', $project, 'sample')
+    Assert ($arun.Out -match 'ASSET_OK_42\|MODE=PROD') "PREFIX SDK + runtime assets run failed: $($arun.Out)"
+    $assetsSdkOut = Join-Path $work 'assets-sdk-out'
+    $null = Invoke-Check @('install', '-C', $project, '--prefix', $assetsSdkOut)
+    Assert ((Test-Path -LiteralPath (Join-Path $assetsSdkOut 'bin\assets\hello.txt')) -and
+            (Test-Path -LiteralPath (Join-Path $assetsSdkOut 'bin\configs\app.cfg'))) 'install missed runtime assets'
+
+    $null = Invoke-Check @('add', 'test', 'catch-tpl', '-C', $project, '--target', 'engine', '--type', 'unit', '--framework', 'catch2', '--yes')
+    $null = Invoke-Check @('add', 'test', 'gtest-tpl', '-C', $project, '--target', 'engine', '--type', 'unit', '--framework', 'gtest', '--yes')
+    $null = Invoke-Check @('remove', 'test', 'catch-tpl', '-C', $project, '--yes')
+    $null = Invoke-Check @('remove', 'test', 'gtest-tpl', '-C', $project, '--yes')
+
+    $null = Invoke-Check @('ci')
+    $null = Invoke-Check @('ci', 'init', '-C', $project, '--platforms', 'ubuntu,windows', '--format-check', '--install-check', '--dry-run', '--yes')
+    Assert (-not (Test-Path -LiteralPath (Join-Path $project '.github\workflows\ci.yml'))) 'ci init --dry-run wrote file'
+    $null = Invoke-Check @('ci', 'init', '-C', $project) -InputText "ubuntu,windows`nn`ny`n`n"
+    Assert (Test-Path -LiteralPath (Join-Path $project '.github\workflows\ci.yml')) 'interactive ci init failed'
+    Check-Unchanged @('ci', 'init', '-C', $project, '--yes') 'Workflow already exists'
+    $null = Invoke-Check @('ci', 'init', '-C', $project, '--platforms', 'ubuntu,macos,windows', '--format-check', '--install-check', '--force', '--yes', '--json')
+    $null = Invoke-Check @('doctor', '--check-update')
+    $null = Invoke-Check @('upgrade', '--version', '1.1.0', '--dry-run', '--yes', '--json')
+    Check-Unchanged @('upgrade', '--version', 'invalid-ver', '--dry-run', '--yes') 'Invalid version format'
+
+    Write-Fixture $sampleMain $savedSampleMain
+    $null = Invoke-Check @('edit', 'target', 'sample', '-C', $project, '--pch', '-', '--unity-build', 'false', '--compile-options', '-', '--assets', '-', '--yes')
+    $null = Invoke-Check @('edit', 'target', 'engine', '-C', $project, '--exceptions', 'true', '--rtti', 'true', '--yes')
+    $null = Invoke-Check @('vendor', 'remove', 'math_sdk', '-C', $project, '--delete-files', '--yes')
+    Remove-Item -Recurse -Force -ErrorAction SilentlyContinue (Join-Path $project 'assets'), (Join-Path $project 'configs'), (Join-Path $project '.github')
+    $null = Invoke-Check @('build', $project)
+
     foreach ($leaf in $leafCommands) {
         $covered = @($records | Where-Object {
             $invocation = $_.arguments -join ' '

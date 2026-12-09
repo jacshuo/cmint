@@ -916,6 +916,72 @@ void validate_structure(const Json& c) {
         }
         if (t.contains("warningsAsErrors"))
             require(t.at("warningsAsErrors").is_boolean(), "Target warningsAsErrors must be a boolean");
+        if (t.contains("unityBuild")) {
+            require(t.at("unityBuild").is_boolean(), "Target unityBuild must be a boolean");
+            require(!t.at("unityBuild").get<bool>() || t.at("kind") != "INTERFACE",
+                    "INTERFACE target cannot enable unityBuild");
+        }
+        if (t.contains("gui")) {
+            require(t.at("gui").is_boolean(), "Target gui must be a boolean");
+            require(!t.at("gui").get<bool>() || t.at("kind") == "EXECUTABLE",
+                    "Only EXECUTABLE targets can enable gui subsystem");
+        }
+        if (t.contains("exceptions")) {
+            require(t.at("exceptions").is_boolean(), "Target exceptions must be a boolean");
+            require(t.at("exceptions").get<bool>() || t.at("kind") != "INTERFACE",
+                    "INTERFACE target cannot disable exceptions");
+        }
+        if (t.contains("rtti")) {
+            require(t.at("rtti").is_boolean(), "Target rtti must be a boolean");
+            require(t.at("rtti").get<bool>() || t.at("kind") != "INTERFACE",
+                    "INTERFACE target cannot disable rtti");
+        }
+        if (t.contains("pch")) {
+            require(t.at("pch").is_array(), "Target pch must be an array");
+            require(t.at("pch").empty() || t.at("kind") != "INTERFACE",
+                    "INTERFACE target cannot specify precompiled headers (pch)");
+            std::set<std::string> pchs;
+            for (const auto& hdr : t.at("pch")) {
+                require(hdr.is_string(), "Target pch entry must be a string");
+                const auto val = trim(hdr.get<std::string>());
+                require(!val.empty() && val.find(';') == std::string::npos &&
+                        val.find('\n') == std::string::npos && val.find('\r') == std::string::npos &&
+                        val.find("$<") == std::string::npos && pchs.insert(val).second,
+                        "Invalid or duplicate target pch header: " + val);
+            }
+        }
+        for (const auto* flag_key : {"compileOptions", "linkOptions"}) {
+            if (!t.contains(flag_key)) continue;
+            require(t.at(flag_key).is_array(), std::string("Target ") + flag_key + " must be an array");
+            const std::regex opt_re(R"(((win|windows|macos|darwin|linux|unix|msvc|gcc|clang):)?[-/A-Za-z0-9_.,=+:]+)");
+            for (const auto& opt : t.at(flag_key)) {
+                require(opt.is_string(), std::string("Target ") + flag_key + " entry must be a string");
+                const auto val = opt.get<std::string>();
+                require(std::regex_match(val, opt_re) && val.find("$<") == std::string::npos,
+                        std::string("Invalid target ") + flag_key + " entry: " + val);
+            }
+        }
+        if (t.contains("assets")) {
+            require(t.at("assets").is_array(), "Target assets must be an array");
+            std::set<std::string> seen_assets;
+            for (const auto& entry : t.at("assets")) {
+                require(entry.is_string(), "Target asset entry must be a string");
+                const auto raw = trim(entry.get<std::string>());
+                require(!raw.empty() && raw.find(';') == std::string::npos &&
+                        raw.find('\n') == std::string::npos && raw.find('\r') == std::string::npos &&
+                        raw.find('"') == std::string::npos && raw.find("$<") == std::string::npos,
+                        "Invalid target asset entry: " + raw);
+                const auto colon = raw.find(':');
+                const auto src_part = colon == std::string::npos ? raw : raw.substr(0, colon);
+                const auto dst_part = colon == std::string::npos ? std::string() : raw.substr(colon + 1);
+                require(!src_part.empty() && !fs::path(src_part).is_absolute() && !src_part.starts_with(".."),
+                        "Asset source path must be project-relative: " + raw);
+                if (!dst_part.empty())
+                    require(!fs::path(dst_part).is_absolute() && !dst_part.starts_with(".."),
+                            "Asset destination path must be relative: " + raw);
+                require(seen_assets.insert(raw).second, "Duplicate target asset entry: " + raw);
+            }
+        }
         const auto ns = t.at("namespace").get<std::string>();
         require(std::regex_match(ns, std::regex("[a-z][a-z0-9_]*(::[a-z][a-z0-9_]*)*")),
                 "Invalid target namespace");
@@ -1305,6 +1371,75 @@ Files render_structure(const Json& c) {
                 << "elseif(CMAKE_CXX_COMPILER_ID MATCHES \"GNU|Clang\")\n    target_compile_options("
                 << n << " PRIVATE -Werror)\nendif()\n";
         }
+        if (!header_only && t.value("unityBuild", false)) {
+            out << "set_target_properties(" << n << " PROPERTIES UNITY_BUILD ON)\n";
+        }
+        if (kind == "EXECUTABLE" && t.value("gui", false)) {
+            out << "set_target_properties(" << n << " PROPERTIES WIN32_EXECUTABLE ON)\n";
+        }
+        if (!header_only && t.contains("exceptions") && !t.at("exceptions").get<bool>()) {
+            out << "if(MSVC)\n"
+                << "    target_compile_options(" << n << " PRIVATE /EHs-c-)\n"
+                << "    target_compile_definitions(" << n << " PRIVATE _HAS_EXCEPTIONS=0)\n"
+                << "elseif(CMAKE_CXX_COMPILER_ID MATCHES \"GNU|Clang\")\n"
+                << "    target_compile_options(" << n << " PRIVATE -fno-exceptions)\n"
+                << "endif()\n";
+        }
+        if (!header_only && t.contains("rtti") && !t.at("rtti").get<bool>()) {
+            out << "if(MSVC)\n"
+                << "    target_compile_options(" << n << " PRIVATE /GR-)\n"
+                << "elseif(CMAKE_CXX_COMPILER_ID MATCHES \"GNU|Clang\")\n"
+                << "    target_compile_options(" << n << " PRIVATE -fno-rtti)\n"
+                << "endif()\n";
+        }
+        if (!header_only && !t.value("pch", Json::array()).empty()) {
+            out << "target_precompile_headers(" << n << " PRIVATE";
+            for (const auto& hdr : t.at("pch")) {
+                const auto hval = trim(hdr.get<std::string>());
+                if (hval.starts_with('<') && hval.ends_with('>')) {
+                    out << "\n    \"" << hval << "\"";
+                } else if (hval.starts_with('"') && hval.ends_with('"')) {
+                    out << "\n    " << hval;
+                } else {
+                    out << "\n    \"${PROJECT_SOURCE_DIR}/" << hval << "\"";
+                }
+            }
+            out << ")\n";
+        }
+        auto emit_conditioned_flag = [&](const std::string& cmake_cmd, const std::string& raw) {
+            const auto scope = header_only ? std::string("INTERFACE") : std::string("PRIVATE");
+            const auto colon = raw.find(':');
+            auto emit_line = [&](const std::string& flag, const std::string& indent = "") {
+                out << indent << cmake_cmd << "(" << n << " " << scope << " \"" << flag << "\")\n";
+            };
+            if (colon == std::string::npos) {
+                emit_line(raw);
+                return;
+            }
+            const auto cond = raw.substr(0, colon);
+            const auto flag = raw.substr(colon + 1);
+            if (cond == "win" || cond == "windows") {
+                out << "if(WIN32)\n"; emit_line(flag, "    "); out << "endif()\n";
+            } else if (cond == "macos" || cond == "darwin") {
+                out << "if(APPLE)\n"; emit_line(flag, "    "); out << "endif()\n";
+            } else if (cond == "linux") {
+                out << "if(UNIX AND NOT APPLE)\n"; emit_line(flag, "    "); out << "endif()\n";
+            } else if (cond == "unix") {
+                out << "if(UNIX)\n"; emit_line(flag, "    "); out << "endif()\n";
+            } else if (cond == "msvc") {
+                out << "if(MSVC)\n"; emit_line(flag, "    "); out << "endif()\n";
+            } else if (cond == "gcc") {
+                out << "if(CMAKE_CXX_COMPILER_ID STREQUAL \"GNU\")\n"; emit_line(flag, "    "); out << "endif()\n";
+            } else if (cond == "clang") {
+                out << "if(CMAKE_CXX_COMPILER_ID MATCHES \"Clang\")\n"; emit_line(flag, "    "); out << "endif()\n";
+            } else {
+                emit_line(raw);
+            }
+        };
+        for (const auto& opt : t.value("compileOptions", Json::array()))
+            emit_conditioned_flag("target_compile_options", opt.get<std::string>());
+        for (const auto& opt : t.value("linkOptions", Json::array()))
+            emit_conditioned_flag("target_link_options", opt.get<std::string>());
         if (!header_only) {
             out << "target_include_directories(" << n << " PRIVATE \"${PROJECT_SOURCE_DIR}/" << prefix(t)
                 << "src\" \"${PROJECT_SOURCE_DIR}/" << prefix(t) << "src/internal\")\n";
@@ -1429,6 +1564,85 @@ Files render_structure(const Json& c) {
         files["cmake/Tests.cmake"] = tests;
     }
     root << "endif()\n";
+    // Generate runtime asset staging & install rules when any target declares assets.
+    bool has_any_assets = false;
+    for (const auto& t : c.at("targets"))
+        if (!t.value("assets", Json::array()).empty()) has_any_assets = true;
+    if (has_any_assets) {
+        auto exe_depends_on = [&](const std::string& exe_name, const std::string& owner_name) {
+            if (exe_name == owner_name) return true;
+            std::set<std::string> visited;
+            std::vector<std::string> stack{exe_name};
+            while (!stack.empty()) {
+                const auto cur = stack.back();
+                stack.pop_back();
+                if (!visited.insert(cur).second) continue;
+                for (const auto& cand : c.at("targets")) {
+                    if (cand.at("name") != cur) continue;
+                    for (const auto& link : cand.at("links")) {
+                        const auto lname = link.get<std::string>();
+                        if (lname == owner_name) return true;
+                        stack.push_back(lname);
+                    }
+                }
+            }
+            return false;
+        };
+        std::ostringstream assets_cmake;
+        assets_cmake << managed;
+        std::set<std::string> installed_assets;
+        for (const auto& owner_t : c.at("targets")) {
+            const auto owner_name = owner_t.at("name").get<std::string>();
+            const auto assets = owner_t.value("assets", Json::array());
+            if (assets.empty()) continue;
+            for (const auto& entry : assets) {
+                const auto raw = entry.get<std::string>();
+                const auto colon = raw.find(':');
+                const auto src_rel = colon == std::string::npos ? raw : raw.substr(0, colon);
+                const auto dst_rel = colon == std::string::npos
+                    ? fs::path(src_rel).filename().generic_string()
+                    : raw.substr(colon + 1);
+                const auto src_expr = "${PROJECT_SOURCE_DIR}/" + src_rel;
+                for (const auto& exe_t : c.at("targets")) {
+                    if (exe_t.at("kind") != "EXECUTABLE") continue;
+                    const auto exe_name = exe_t.at("name").get<std::string>();
+                    if (!exe_depends_on(exe_name, owner_name)) continue;
+                    assets_cmake
+                        << "if(TARGET " << exe_name << " AND EXISTS \"" << src_expr << "\")\n"
+                        << "    if(IS_DIRECTORY \"" << src_expr << "\")\n"
+                        << "        add_custom_command(TARGET " << exe_name << " POST_BUILD\n"
+                        << "            COMMAND ${CMAKE_COMMAND} -E copy_directory\n"
+                        << "                \"" << src_expr << "\"\n"
+                        << "                \"$<TARGET_FILE_DIR:" << exe_name << ">/" << dst_rel << "\"\n"
+                        << "            VERBATIM)\n"
+                        << "    else()\n"
+                        << "        add_custom_command(TARGET " << exe_name << " POST_BUILD\n"
+                        << "            COMMAND ${CMAKE_COMMAND} -E make_directory \"$<TARGET_FILE_DIR:" << exe_name << ">/"
+                        << (fs::path(dst_rel).has_parent_path() ? fs::path(dst_rel).parent_path().generic_string() : "") << "\"\n"
+                        << "            COMMAND ${CMAKE_COMMAND} -E copy_if_different\n"
+                        << "                \"" << src_expr << "\"\n"
+                        << "                \"$<TARGET_FILE_DIR:" << exe_name << ">/" << dst_rel << "\"\n"
+                        << "            VERBATIM)\n"
+                        << "    endif()\n"
+                        << "endif()\n";
+                }
+                const auto install_key = src_rel + "->" + dst_rel;
+                if (installed_assets.insert(install_key).second) {
+                    assets_cmake
+                        << "if(EXISTS \"" << src_expr << "\")\n"
+                        << "    if(IS_DIRECTORY \"" << src_expr << "\")\n"
+                        << "        install(DIRECTORY \"" << src_expr << "/\" DESTINATION \"${CMAKE_INSTALL_BINDIR}/" << dst_rel << "\")\n"
+                        << "    else()\n"
+                        << "        install(FILES \"" << src_expr << "\" DESTINATION \"${CMAKE_INSTALL_BINDIR}/"
+                        << (fs::path(dst_rel).has_parent_path() ? fs::path(dst_rel).parent_path().generic_string() : "") << "\")\n"
+                        << "    endif()\n"
+                        << "endif()\n";
+                }
+            }
+        }
+        files["cmake/Assets.cmake"] = assets_cmake.str();
+        root << "include(.cmint/cmake/Assets.cmake)\n";
+    }
     if (!c.value("vendors", Json::array()).empty()) {
         root << "cmint_vendor_runtime_setup()\n";
     }
@@ -1516,8 +1730,41 @@ StructurePlan prepare_structure(const fs::path& root, const Json& old, const std
             require(kind == "unit" || kind == "command", "Test type must be unit or command");
             c["testCases"].push_back(test_case(name, owner, kind == "unit" ? name : ""));
             if (kind == "unit") {
+                std::string detected_fw = "plain";
+                std::string detected_target;
+                for (const auto& dep : c.at("dependencies")) {
+                    const auto port = to_lower_copy(dep.at("port").get<std::string>());
+                    for (const auto& imp : dep.at("targets")) {
+                        const auto tname = imp.get<std::string>();
+                        if (tname.find("Catch2::Catch2WithMain") != std::string::npos || port == "catch2") {
+                            detected_fw = "catch2";
+                            detected_target = tname;
+                        } else if (tname.find("GTest::gtest_main") != std::string::npos || port == "gtest") {
+                            detected_fw = "gtest";
+                            detected_target = tname;
+                        }
+                    }
+                }
+                std::string framework = "plain";
+                if (opts.contains("framework")) {
+                    framework = to_lower_copy(opts.at("framework").get<std::string>());
+                } else if (!yes && opts.empty()) {
+                    framework = input_value("Test framework template", detected_fw,
+                        {"plain", "catch2", "gtest"}, {}, false, std::nullopt, false,
+                        {{"plain", "Zero-dependency standard C++ int main()"},
+                         {"catch2", "Catch2 TEST_CASE template (auto-links Catch2 if installed)"},
+                         {"gtest", "GoogleTest TEST template (auto-links GTest if installed)"}});
+                }
+                require(framework == "plain" || framework == "catch2" || framework == "gtest",
+                        "Test framework must be plain, catch2 or gtest");
+
                 auto links = Json::array();
                 if (subject.at("kind") != "EXECUTABLE") links.push_back(owner);
+                if (framework == "catch2" && detected_fw == "catch2" && !detected_target.empty())
+                    links.push_back(detected_target);
+                else if (framework == "gtest" && detected_fw == "gtest" && !detected_target.empty())
+                    links.push_back(detected_target);
+
                 auto runner = make_target(name, "EXECUTABLE",
                     c.at("namespace").get<std::string>() + "::tests::" + identifier(name),
                     "tests/" + name, links);
@@ -1525,7 +1772,21 @@ StructurePlan prepare_structure(const fs::path& root, const Json& old, const std
                 c["targets"].push_back(runner);
                 const auto path = "tests/" + name + "/src/main" + source_extension(c);
                 add_file(c, path, name);
-                reserve(path, owned_source_banner() + "int main() {\n    return 0;\n}\n");
+                if (framework == "catch2") {
+                    reserve(path, owned_source_banner() +
+                                      "#include <catch2/catch_test_macros.hpp>\n\n"
+                                      "TEST_CASE(\"" + name + " basic check\", \"[" + name + "]\") {\n"
+                                      "    REQUIRE(1 + 1 == 2);\n"
+                                      "}\n");
+                } else if (framework == "gtest") {
+                    reserve(path, owned_source_banner() +
+                                      "#include <gtest/gtest.h>\n\n"
+                                      "TEST(" + identifier(name) + ", BasicCheck) {\n"
+                                      "    EXPECT_EQ(1 + 1, 2);\n"
+                                      "}\n");
+                } else {
+                    reserve(path, owned_source_banner() + "int main() {\n    return 0;\n}\n");
+                }
             }
             c["tests"] = true;
         }
@@ -1848,6 +2109,130 @@ StructurePlan prepare_structure(const fs::path& root, const Json& old, const std
             if (opts.contains("warningsAsErrors")) {
                 t["warningsAsErrors"] = opts.at("warningsAsErrors") == "true";
             }
+            if (opts.contains("pch")) {
+                const auto raw = opts.at("pch").get<std::string>();
+                if (raw == "-") t.erase("pch");
+                else t["pch"] = split_csv_quoted(raw);
+            }
+            if (opts.contains("unityBuild")) {
+                const bool enabled = opts.at("unityBuild") == "true";
+                if (enabled) t["unityBuild"] = true;
+                else t.erase("unityBuild");
+            }
+            if (opts.contains("gui")) {
+                const bool enabled = opts.at("gui") == "true";
+                if (enabled) t["gui"] = true;
+                else t.erase("gui");
+            }
+            if (opts.contains("exceptions")) {
+                const bool enabled = opts.at("exceptions") == "true";
+                if (!enabled) t["exceptions"] = false;
+                else t.erase("exceptions");
+            }
+            if (opts.contains("rtti")) {
+                const bool enabled = opts.at("rtti") == "true";
+                if (!enabled) t["rtti"] = false;
+                else t.erase("rtti");
+            }
+            if (opts.contains("compileOptions")) {
+                const auto raw = opts.at("compileOptions").get<std::string>();
+                if (raw == "-") t.erase("compileOptions");
+                else t["compileOptions"] = split(raw, ',');
+            }
+            if (opts.contains("linkOptions")) {
+                const auto raw = opts.at("linkOptions").get<std::string>();
+                if (raw == "-") t.erase("linkOptions");
+                else t["linkOptions"] = split(raw, ',');
+            }
+            if (opts.contains("assets")) {
+                const auto raw = opts.at("assets").get<std::string>();
+                if (raw == "-") t.erase("assets");
+                else t["assets"] = split(raw, ',');
+            }
+            if (opts.contains("removeAsset")) {
+                auto assets = t.value("assets", Json::array());
+                for (const auto& entry : split(opts.at("removeAsset").get<std::string>(), ',')) {
+                    bool removed_any = false;
+                    for (auto it = assets.begin(); it != assets.end();) {
+                        const auto val = it->get<std::string>();
+                        const auto colon = val.find(':');
+                        const auto src = colon == std::string::npos ? val : val.substr(0, colon);
+                        if (val == entry || src == entry) {
+                            it = assets.erase(it);
+                            removed_any = true;
+                        } else {
+                            ++it;
+                        }
+                    }
+                    require(removed_any, "Asset not found on target " + t.at("name").get<std::string>() + ": " + entry);
+                }
+                if (assets.empty()) t.erase("assets");
+                else t["assets"] = assets;
+            }
+            if (opts.contains("addAsset")) {
+                auto assets = t.value("assets", Json::array());
+                for (const auto& entry : split(opts.at("addAsset").get<std::string>(), ',')) {
+                    const auto colon = entry.find(':');
+                    const auto key = colon == std::string::npos ? entry : entry.substr(0, colon);
+                    bool replaced = false;
+                    for (auto& existing : assets) {
+                        const auto val = existing.get<std::string>();
+                        const auto cpos = val.find(':');
+                        const auto esrc = cpos == std::string::npos ? val : val.substr(0, cpos);
+                        if (esrc == key) {
+                            existing = entry;
+                            replaced = true;
+                            break;
+                        }
+                    }
+                    if (!replaced) assets.push_back(entry);
+                }
+                t["assets"] = assets;
+            }
+        };
+        auto manage_advanced_target_options_interactive = [](Json& t) {
+            const bool header_only = t.at("kind") == "INTERFACE";
+            const bool is_exe = t.at("kind") == "EXECUTABLE";
+            if (!header_only) {
+                const auto cur_pch = joined(t.value("pch", Json::array()));
+                const auto next_pch = prompt("Precompiled headers (comma-separated, e.g. <vector>,<string>; '-' clears)",
+                                             cur_pch);
+                if (next_pch == "-" || next_pch.empty()) t.erase("pch");
+                else t["pch"] = split_csv_quoted(next_pch);
+                if (confirm("Enable Unity Build (faster compilation)", t.value("unityBuild", false)))
+                    t["unityBuild"] = true;
+                else
+                    t.erase("unityBuild");
+                if (is_exe) {
+                    if (confirm("Windows GUI subsystem (hide console window)", t.value("gui", false)))
+                        t["gui"] = true;
+                    else
+                        t.erase("gui");
+                }
+                if (!confirm("Enable C++ exceptions", t.value("exceptions", true)))
+                    t["exceptions"] = false;
+                else
+                    t.erase("exceptions");
+                if (!confirm("Enable C++ RTTI", t.value("rtti", true)))
+                    t["rtti"] = false;
+                else
+                    t.erase("rtti");
+            }
+            const auto cur_copts = joined(t.value("compileOptions", Json::array()));
+            const auto next_copts = prompt("Extra compile options (supports win:/macos:/linux:/msvc:/gcc:/clang:; '-' clears)",
+                                           cur_copts);
+            if (next_copts == "-" || next_copts.empty()) t.erase("compileOptions");
+            else t["compileOptions"] = split(next_copts, ',');
+            const auto cur_lopts = joined(t.value("linkOptions", Json::array()));
+            const auto next_lopts = prompt("Extra link options (supports win:/macos:/linux:/msvc:/gcc:/clang:; '-' clears)",
+                                           cur_lopts);
+            if (next_lopts == "-" || next_lopts.empty()) t.erase("linkOptions");
+            else t["linkOptions"] = split(next_lopts, ',');
+            const auto cur_assets = joined(t.value("assets", Json::array()));
+            const auto next_assets = prompt("Runtime assets to copy/install (e.g. assets,configs/app.json:configs/app.json; '-' clears)",
+                                            cur_assets);
+            if (next_assets == "-" || next_assets.empty()) t.erase("assets");
+            else t["assets"] = split(next_assets, ',');
         };
         if (action == "add") {
             const auto kind = choose(opts, "type", "Target type", "STATIC", yes,
@@ -1886,6 +2271,9 @@ StructurePlan prepare_structure(const fs::path& root, const Json& old, const std
             apply_target_flags(c["targets"].back());
             if (!yes && opts.empty() && confirm("Configure compile macros (defines)", false))
                 manage_defines_interactive(c["targets"].back());
+            if (!yes && opts.empty() &&
+                confirm("Configure advanced build options (assets, PCH, Unity Build, GUI, compile/link flags)", false))
+                manage_advanced_target_options_interactive(c["targets"].back());
         } else {
             auto& t = find(c["targets"], "name", name);
             require(!t.value("test", false), "Use edit/remove test to manage a test runner");
@@ -1925,6 +2313,9 @@ StructurePlan prepare_structure(const fs::path& root, const Json& old, const std
                 apply_target_flags(t);
                 if (!yes && opts.empty() && confirm("Manage compile macros (defines)", false))
                     manage_defines_interactive(t);
+                if (!yes && opts.empty() &&
+                    confirm("Configure advanced build options (assets, PCH, Unity Build, GUI, compile/link flags)", false))
+                    manage_advanced_target_options_interactive(t);
                 if (renamed != name) {
                     rename_target(name, renamed);
                 }

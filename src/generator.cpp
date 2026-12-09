@@ -2,7 +2,10 @@
 
 #include <algorithm>
 #include <cctype>
+#include <fstream>
+#include <iostream>
 #include <regex>
+#include <set>
 #include <sstream>
 #include <stdexcept>
 
@@ -409,10 +412,10 @@ Files render_seeds(const Json& c) {
             "2. **Inspect structure first**: run `cmint tree` (or `cmint tree --json`) before reading files.\n"
             "3. **Use CLI mutations**: add/edit/remove dependencies, vendors, targets, kits, classes, and tests with `--yes --json`:\n"
             "   - `cmint deps add <port> --target <target> --yes --json` (vcpkg packages)\n"
-            "   - `cmint vendor add <name> --type SHARED|STATIC|INTERFACE|CMAKE ... --yes --json` (local/prebuilt libs)\n"
-            "   - `cmint add target|kit|class|test <name> --yes --json` (supports `--template`, `--split-template`, `--template-params`, `.tpp`/`.inl`/`.ipp`)\n"
-            "   - `cmint edit target <name> --add-define 'win:NOMINMAX,debug:LOG=1,PUBLIC:APP=\"dev\"' --define-scope 'LOG=PUBLIC' --yes --json`\n"
-            "   - `cmint build` / `cmint test` / `cmint run`\n"
+            "   - `cmint vendor add <name> --type SHARED|STATIC|INTERFACE|CMAKE|PREFIX ... --yes --json` (local/prebuilt/SDK libs)\n"
+            "   - `cmint add target|kit|class|test <name> --yes --json` (`--template`, `--split-template`, `--framework catch2|gtest`)\n"
+            "   - `cmint edit target <name> --add-define 'win:NOMINMAX' --assets assets --pch '<vector>' --unity-build true --yes --json`\n"
+            "   - `cmint build` / `cmint test` / `cmint run` / `cmint ci init --yes --json`\n"
             "4. **Sync manual source edits**: after adding or deleting C++ files (including `.tpp`/`.inl`/`.ipp`) directly, run "
             "`cmint status --sync --yes --json`.\n"},
         {"README.md", "# " + c.at("name").get<std::string>() + "\n\n"
@@ -481,9 +484,12 @@ For scripted or AI agent use, pass `--yes`, `--dry-run`, and `--json` (structure
 JSON) along with `--type STATIC|SHARED|INTERFACE|EXECUTABLE`, `--target`, `--kit`,
 `--visibility public|internal`, `--template`, `--split-template`, `--template-params`,
 `--links`, `--scope`, `--defines`, `--add-define`, `--remove-define`, `--define-scope`,
-`--system-libs`, or `--warnings-as-errors`. Macros support platform/config prefixes
-(`win:`, `macos:`, `linux:`, `unix:`, `debug:`, `release:`), per-macro visibility prefixes
-(`PUBLIC:`/`PRIVATE:`), and quoted string values (e.g. `APP_CHANNEL="dev"`).
+`--assets`, `--add-asset`, `--remove-asset`, `--pch`, `--unity-build`, `--gui`,
+`--exceptions`, `--rtti`, `--compile-options`, `--link-options`, `--system-libs`,
+`--warnings-as-errors`, or `add test --framework plain|catch2|gtest`. Macros support
+platform/config prefixes (`win:`, `macos:`, `linux:`, `unix:`, `debug:`, `release:`),
+per-macro visibility prefixes (`PUBLIC:`/`PRIVATE:`), and quoted string values (e.g.
+`APP_CHANNEL="dev"`). Use `cmint ci init` to generate a GitHub Actions workflow.
 Run `cmint <command> --help` for full option lists.
 
 - **Browse & filter**: `cmint list target|kit|class|file|test` supports `--filter TEXT`,
@@ -555,9 +561,10 @@ cmint vendor add
 # Prebuilt Windows DLL + import lib (--copy organizes files into third_party/<name>/ and wires POST_BUILD DLL copy + install).
 cmint vendor add foo --type SHARED --include ../foo/include \
   --lib win:../foo/lib/foo.lib --dll win:../foo/bin/foo.dll --copy --target <target> --yes
-# Header-only SDK or local CMake subdirectory.
+# Header-only SDK, local CMake subdir, or installed Config.cmake SDK prefix.
 cmint vendor add hdrsdk --type INTERFACE --include third_party/hdrsdk/include --yes
 cmint vendor add sublib --type CMAKE --source-dir third_party/sublib --cmake-target sublib::sublib --yes
+cmint vendor add mysdk --type PREFIX --prefix ../dist/mysdk --package mysdk --cmake-target mysdk::core --copy --yes
 # Inspect, interactively edit paths/links/visibility, or remove (--delete-files cleans third_party/<name>/).
 cmint vendor list
 cmint vendor edit foo
@@ -639,5 +646,158 @@ directly, run `cmint sync` after configuring.
         }
     }
     return seeds;
+}
+
+void ci_init_command(const fs::path& destination, const Json& options, bool yes, bool dry_run) {
+    const auto root = resolve_project_root(destination);
+    const auto config = project_config(root);
+    validate_config(config);
+
+    const bool is_obj = options.is_object();
+    const auto opt_has = [&](const char* k) { return is_obj && options.contains(k); };
+    const std::vector<std::string> valid_platforms{"ubuntu", "macos", "windows"};
+    const auto platforms_raw = input_value(
+        "CI platforms (comma-separated)", "ubuntu,macos,windows", valid_platforms,
+        [&](const std::string& val) {
+            const auto items = split(val, ',');
+            if (items.empty()) throw std::runtime_error("Select at least one CI platform");
+            for (const auto& item : items) {
+                if (std::find(valid_platforms.begin(), valid_platforms.end(), item) == valid_platforms.end())
+                    throw std::runtime_error("Unsupported CI platform: " + item + " (expected ubuntu, macos, windows)");
+            }
+        }, true,
+        opt_has("platforms") ? std::optional(options.at("platforms").get<std::string>()) : std::nullopt, yes);
+    std::vector<std::string> platforms;
+    std::set<std::string> seen_p;
+    for (const auto& p : split(platforms_raw, ','))
+        if (seen_p.insert(p).second) platforms.push_back(p);
+
+    bool has_library = false;
+    for (const auto& t : config.at("targets"))
+        if (t.at("kind") != "EXECUTABLE") has_library = true;
+
+    const bool format_check = opt_has("formatCheck")
+        ? options.at("formatCheck").get<bool>()
+        : (!yes && confirm("Include clang-format verification job on Linux", false));
+    const bool install_check = opt_has("installCheck")
+        ? options.at("installCheck").get<bool>()
+        : (yes ? has_library : confirm("Include cmake --install verification step", has_library));
+    const auto out_rel = opt_has("output")
+        ? options.at("output").get<std::string>()
+        : (yes ? std::string(".github/workflows/ci.yml")
+               : prompt("Workflow output path (project-relative)", ".github/workflows/ci.yml"));
+
+    if (out_rel.empty() || fs::path(out_rel).is_absolute() || out_rel.starts_with(".."))
+        throw std::runtime_error("Workflow output path must be project-relative: " + out_rel);
+    const auto out_path = project_path(root, out_rel);
+    const bool force = is_obj && options.value("force", false);
+    if (fs::exists(out_path) && !force) {
+        if (yes)
+            throw std::runtime_error("Workflow already exists: " + out_rel + " (pass --force to overwrite)");
+        if (!confirm("Overwrite existing workflow " + out_rel, false))
+            throw InputCancelled("Cancelled; workflow unchanged");
+    }
+
+    const bool use_vcpkg = config.at("vcpkg").get<bool>();
+    const bool run_tests = config.at("tests").get<bool>();
+    const auto proj_name = config.at("name").get<std::string>();
+
+    std::ostringstream yml;
+    yml << "# Generated by cmint ci init (user-owned; customize freely)\n"
+        << "name: " << proj_name << " CI\n\n"
+        << "on:\n"
+        << "  push:\n"
+        << "    branches: [main, master]\n"
+        << "  pull_request:\n"
+        << "  workflow_dispatch:\n\n"
+        << "permissions:\n"
+        << "  contents: read\n\n"
+        << "jobs:\n"
+        << "  build:\n"
+        << "    name: Build & Test (${{ matrix.preset }})\n"
+        << "    runs-on: ${{ matrix.os }}\n"
+        << "    strategy:\n"
+        << "      fail-fast: false\n"
+        << "      matrix:\n"
+        << "        include:\n";
+    for (const auto& p : platforms) {
+        if (p == "ubuntu") {
+            yml << "          - os: ubuntu-24.04\n"
+                << "            preset: linux-gcc-release\n"
+                << "            triplet: x64-linux\n";
+        } else if (p == "macos") {
+            yml << "          - os: macos-15\n"
+                << "            preset: macos-clang-release\n"
+                << "            triplet: arm64-osx\n";
+        } else if (p == "windows") {
+            yml << "          - os: windows-2022\n"
+                << "            preset: windows-msvc-release\n"
+                << "            triplet: x64-windows\n";
+        }
+    }
+    yml << "    steps:\n"
+        << "      - uses: actions/checkout@v4\n"
+        << "      - name: Install Ninja (Linux/macOS)\n"
+        << "        if: runner.os != 'Windows'\n"
+        << "        run: |\n"
+        << "          if ! command -v ninja >/dev/null 2>&1; then\n"
+        << "            if [ \"$RUNNER_OS\" = \"Linux\" ]; then sudo apt-get update && sudo apt-get install -y ninja-build; else brew install ninja; fi\n"
+        << "          fi\n";
+    if (std::find(platforms.begin(), platforms.end(), "windows") != platforms.end()) {
+        yml << "      - uses: ilammy/msvc-dev-cmd@v1\n"
+            << "        if: runner.os == 'Windows'\n"
+            << "        with:\n"
+            << "          arch: x64\n";
+    }
+    if (use_vcpkg) {
+        yml << "      - name: Setup vcpkg\n"
+            << "        shell: bash\n"
+            << "        run: |\n"
+            << "          if [ -z \"${VCPKG_ROOT:-}\" ] || [ ! -f \"$VCPKG_ROOT/scripts/buildsystems/vcpkg.cmake\" ]; then\n"
+            << "            git clone --depth 1 https://github.com/microsoft/vcpkg \"$RUNNER_TEMP/vcpkg\"\n"
+            << "            echo \"VCPKG_ROOT=$RUNNER_TEMP/vcpkg\" >> \"$GITHUB_ENV\"\n"
+            << "          fi\n"
+            << "      - name: Cache vcpkg binaries\n"
+            << "        uses: actions/cache@v4\n"
+            << "        with:\n"
+            << "          path: ${{ runner.temp }}/vcpkg-cache\n"
+            << "          key: vcpkg-${{ matrix.triplet }}-${{ hashFiles('vcpkg.json') }}\n";
+    }
+    yml << "      - name: Configure\n"
+        << "        shell: bash\n"
+        << "        run: cmake --preset ${{ matrix.preset }}\n"
+        << "      - name: Build\n"
+        << "        shell: bash\n"
+        << "        run: cmake --build --preset ${{ matrix.preset }} --parallel\n";
+    if (run_tests) {
+        yml << "      - name: Test\n"
+            << "        shell: bash\n"
+            << "        run: ctest --preset ${{ matrix.preset }} --output-on-failure\n";
+    }
+    if (install_check) {
+        yml << "      - name: Install check\n"
+            << "        shell: bash\n"
+            << "        run: cmake --install build/${{ matrix.preset }} --prefix dist/${{ matrix.preset }}\n";
+    }
+    if (format_check) {
+        yml << "\n  format:\n"
+            << "    name: clang-format check\n"
+            << "    runs-on: ubuntu-24.04\n"
+            << "    steps:\n"
+            << "      - uses: actions/checkout@v4\n"
+            << "      - name: Install clang-format\n"
+            << "        run: sudo apt-get update && sudo apt-get install -y clang-format\n"
+            << "      - name: Verify C++ formatting\n"
+            << "        run: |\n"
+            << "          find src include apps libraries tests -type f \\( -name '*.h' -o -name '*.hh' -o -name '*.hpp' -o -name '*.hxx' -o -name '*.tpp' -o -name '*.inl' -o -name '*.ipp' -o -name '*.c' -o -name '*.cc' -o -name '*.cpp' -o -name '*.cxx' \\) 2>/dev/null | xargs -r clang-format --dry-run --Werror\n";
+    }
+
+    record_changed_file(out_rel);
+    std::cout << (dry_run ? "[dry-run] " : "") << "write  " << out_rel << '\n';
+    if (dry_run) return;
+    if (out_path.has_parent_path()) fs::create_directories(out_path.parent_path());
+    std::ofstream out(out_path, std::ios::binary);
+    if (!out) throw std::runtime_error("Cannot write workflow file: " + out_path.string());
+    out << yml.str();
 }
 }

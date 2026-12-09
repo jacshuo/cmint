@@ -364,7 +364,7 @@ if(NOT EXISTS "${project}/pragma-demo/include/pragma_demo/containers/fast_map.hx
    NOT EXISTS "${project}/pragma-demo/include/pragma_demo/containers/fast_map.tpp")
     message(FATAL_ERROR "Interactive split template class did not create .hxx and .tpp")
 endif()
-interact(success "\n\n\n\ny\nadd\nTRACE_MODE\n1\nwin\ndebug\nPUBLIC\ndone\n"
+interact(success "\n\n\n\ny\nadd\nTRACE_MODE\n1\nwin\ndebug\nPUBLIC\ndone\n\n"
     edit target pragma_demo_core -C "${project}/pragma-demo")
 file(READ "${project}/pragma-demo/.cmint/cmake/targets/pragma_demo_core.cmake" interactive_macro_cmake)
 if(NOT interactive_macro_cmake MATCHES "if\\(WIN32\\)" OR
@@ -394,14 +394,26 @@ if(NOT cli_output MATCHES "<<vendor>>")
     message(FATAL_ERROR "tree output did not label vendor dependency:\n${cli_output}")
 endif()
 # Ejecting a project with vendors relocates .cmint/cmake/Vendors.cmake -> cmake/Vendors.cmake.
+run_cli(success add test c2-unit -C "${vendor_project}" --target vdemo_core --type unit --framework catch2 --yes)
+run_cli(success ci init -C "${vendor_project}" --platforms ubuntu,macos --format-check --install-check --yes --json)
+if(NOT EXISTS "${vendor_project}/.github/workflows/ci.yml")
+    message(FATAL_ERROR "ci init did not generate .github/workflows/ci.yml")
+endif()
+run_cli("Workflow already exists" ci init -C "${vendor_project}" --yes)
+run_cli(success ci init -C "${vendor_project}" --platforms ubuntu --force --yes)
+run_cli(success upgrade --version 1.1.0 --dry-run --yes)
+run_cli("Invalid version format" upgrade --version badver --dry-run --yes)
+run_cli(success edit target vdemo_core -C "${vendor_project}" --assets assets --pch "<vector>" --unity-build true --yes)
 run_cli(success eject -C "${vendor_project}" --yes)
-if(EXISTS "${vendor_project}/.cmint" OR NOT EXISTS "${vendor_project}/cmake/Vendors.cmake")
-    message(FATAL_ERROR "eject did not relocate Vendors.cmake or remove .cmint")
+if(EXISTS "${vendor_project}/.cmint" OR NOT EXISTS "${vendor_project}/cmake/Vendors.cmake" OR
+   NOT EXISTS "${vendor_project}/cmake/Assets.cmake")
+    message(FATAL_ERROR "eject did not relocate Vendors.cmake/Assets.cmake or remove .cmint")
 endif()
 file(READ "${vendor_project}/CMakeLists.txt" ejected_vendor_cmake)
 if(NOT ejected_vendor_cmake MATCHES "include\\(cmake/Vendors\\.cmake\\)" OR
+   NOT ejected_vendor_cmake MATCHES "include\\(cmake/Assets\\.cmake\\)" OR
    ejected_vendor_cmake MATCHES "\\.cmint/cmake/")
-    message(FATAL_ERROR "ejected CMakeLists.txt still references .cmint or misses Vendors.cmake:\n${ejected_vendor_cmake}")
+    message(FATAL_ERROR "ejected CMakeLists.txt still references .cmint or misses Vendors/Assets.cmake:\n${ejected_vendor_cmake}")
 endif()
 file(REMOVE_RECURSE "${vendor_project}")
 

@@ -1029,6 +1029,71 @@ invoke_check -- vendor remove cmake_sub -C "$PROJECT" --delete-files --yes
     && assert_true 1 "vendor remove --delete-files cleaned third_party" || assert_true 0 "vendor remove --delete-files left files"
 invoke_check -- build "$PROJECT"
 
+# 11e. Real installed SDK roundtrip via 'vendor --type PREFIX', runtime assets staging/install,
+# PCH + Unity Build + compile/link options + exceptions/rtti + GUI flag + test framework templates + ci init + upgrade/doctor.
+SDK_SRC_PROJECT="$WORK/math-sdk-producer"
+SDK_INSTALL_DIR="$WORK/installed-math-sdk"
+invoke_check -- new "$SDK_SRC_PROJECT" --name math_sdk --layout library --yes --no-local
+if [[ -n "$TOOLCHAIN_ID" ]]; then
+    invoke_check -- local "$SDK_SRC_PROJECT" --yes --toolchain "$TOOLCHAIN_ID"
+else
+    invoke_check -- local "$SDK_SRC_PROJECT" --yes
+fi
+invoke_check -- install -C "$SDK_SRC_PROJECT" --prefix "$SDK_INSTALL_DIR"
+
+# Consume the installed SDK via 'vendor add --type PREFIX' + real assets + PCH + Unity Build + compile options.
+mkdir -p "$PROJECT/assets" "$PROJECT/configs"
+write_fixture "$PROJECT/assets/hello.txt" "ASSET_OK_42"
+write_fixture "$PROJECT/configs/app.cfg" "MODE=PROD"
+invoke_check -- vendor add math_sdk -C "$PROJECT" --type PREFIX --prefix "$SDK_INSTALL_DIR" \
+    --package math_sdk --mode CONFIG --cmake-target math_sdk::core --copy --target sample --scope PRIVATE --yes
+check_unchanged --error "PREFIX vendor cannot specify" -- vendor add badpfx -C "$PROJECT" --type PREFIX --prefix "$SDK_INSTALL_DIR" --lib "$STATIC_BIN" --yes
+
+invoke_check -- edit target sample -C "$PROJECT" --pch "<vector>,<string>" --unity-build true \
+    --compile-options "clang:-Wno-unused-parameter,gcc:-Wno-unused-parameter" \
+    --assets "assets,configs/app.cfg:configs/app.cfg" --yes
+invoke_check -- edit target sample -C "$PROJECT" --add-asset "assets:assets" --remove-asset "configs/app.cfg" --yes
+invoke_check -- edit target sample -C "$PROJECT" --add-asset "configs/app.cfg:configs/app.cfg" --yes
+check_unchanged --error "Asset not found" -- edit target sample -C "$PROJECT" --remove-asset "no-such-asset" --yes
+check_unchanged --error "project-relative" -- edit target sample -C "$PROJECT" --assets "../escape" --yes
+check_unchanged --error "Only EXECUTABLE targets can enable gui" -- edit target engine -C "$PROJECT" --gui true --yes
+invoke_check -- edit target engine -C "$PROJECT" --exceptions false --rtti false --yes
+
+write_fixture "$PROJECT/apps/sample/src/main.cpp" $'#include <fstream>\n#include <iostream>\n#include <string>\n#include <math_sdk/library.hxx>\nint main(int, char** argv) {\n    const std::string exe(argv[0]);\n    const auto slash = exe.find_last_of("/\\\\");\n    const std::string dir = slash == std::string::npos ? "." : exe.substr(0, slash);\n    std::ifstream a(dir + "/assets/hello.txt"), c(dir + "/configs/app.cfg");\n    std::string av, cv;\n    std::getline(a, av); std::getline(c, cv);\n    std::cout << math_sdk::greeting() << "|" << av << "|" << cv << "\\n";\n    return (av == "ASSET_OK_42" && cv == "MODE=PROD") ? 0 : 3;\n}\n'
+invoke_check -- build "$PROJECT"
+invoke_check -- run -C "$PROJECT" sample
+assert_true "$(regex_match "$LAST_OUT" 'ASSET_OK_42\|MODE=PROD')" "PREFIX SDK + runtime assets run failed: $LAST_OUT"
+invoke_check -- install -C "$PROJECT" --prefix "$WORK/assets-sdk-out"
+[[ -f "$WORK/assets-sdk-out/bin/assets/hello.txt" && -f "$WORK/assets-sdk-out/bin/configs/app.cfg" ]] \
+    && assert_true 1 "install staged runtime assets" || assert_true 0 "install missed runtime assets"
+
+# Test framework templates (catch2 / gtest), ci init (CLI + interactive + overwrite guard), doctor --check-update, upgrade --dry-run.
+invoke_check -- add test catch-tpl -C "$PROJECT" --target engine --type unit --framework catch2 --yes
+invoke_check -- add test gtest-tpl -C "$PROJECT" --target engine --type unit --framework gtest --yes
+grep -q "catch2/catch_test_macros.hpp" "$PROJECT/tests/catch-tpl/src/main.cpp" && assert_true 1 "catch2 template generated" || assert_true 0 "catch2 template missing"
+grep -q "gtest/gtest.h" "$PROJECT/tests/gtest-tpl/src/main.cpp" && assert_true 1 "gtest template generated" || assert_true 0 "gtest template missing"
+invoke_check -- remove test catch-tpl -C "$PROJECT" --yes
+invoke_check -- remove test gtest-tpl -C "$PROJECT" --yes
+
+invoke_check -- ci
+invoke_check -- ci init -C "$PROJECT" --platforms ubuntu,macos --format-check --install-check --dry-run --yes
+[[ ! -f "$PROJECT/.github/workflows/ci.yml" ]] && assert_true 1 "ci init --dry-run did not write" || assert_true 0 "ci init --dry-run wrote file"
+invoke_check --input $'ubuntu,macos\nn\ny\n\n' -- ci init -C "$PROJECT"
+[[ -f "$PROJECT/.github/workflows/ci.yml" ]] && assert_true 1 "interactive ci init generated workflow" || assert_true 0 "interactive ci init failed"
+check_unchanged --error "Workflow already exists" -- ci init -C "$PROJECT" --yes
+invoke_check -- ci init -C "$PROJECT" --platforms ubuntu,macos,windows --format-check --install-check --force --yes --json
+invoke_check -- doctor --check-update
+invoke_check -- upgrade --version 1.1.0 --dry-run --yes --json
+check_unchanged --error "Invalid version format" -- upgrade --version invalid-ver --dry-run --yes
+
+# Clean up temporary assets/vendor/options on main project and verify clean build.
+write_fixture "$PROJECT/apps/sample/src/main.cpp" "$SAVED_SAMPLE_MAIN"
+invoke_check -- edit target sample -C "$PROJECT" --pch - --unity-build false --compile-options - --assets - --yes
+invoke_check -- edit target engine -C "$PROJECT" --exceptions true --rtti true --yes
+invoke_check -- vendor remove math_sdk -C "$PROJECT" --delete-files --yes
+rm -rf "$PROJECT/assets" "$PROJECT/configs" "$PROJECT/.github"
+invoke_check -- build "$PROJECT"
+
 # 12. Verify every discovered leaf command succeeded at least once.
 python3 - "$LEAF_COMMANDS_FILE" "$RECORDS_FILE" "$CLI" "$HAS_CLANG_TIDY" <<'PY'
 import json, sys

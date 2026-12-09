@@ -46,13 +46,16 @@ cmake --preset local && cmake --build --preset local
 
 ### Why cmint?
 
-- **Zero lock-in (`cmint eject`)**: Generates standard `CMakeLists.txt`, `CMakePresets.json`, `vcpkg.json`, and `Vendors.cmake`, keeps `cmake/User.cmake` as a clean escape hatch, and supports `cmint eject --yes` to relocate all managed CMake modules into `cmake/`, remove `.cmint/`, and leave a 100% standalone CMake project (verified with `ctest` and `cmake --install`).
+- **Zero lock-in (`cmint eject`)**: Generates standard `CMakeLists.txt`, `CMakePresets.json`, `vcpkg.json`, `Vendors.cmake`, and `Assets.cmake`, keeps `cmake/User.cmake` as a clean escape hatch, and supports `cmint eject --yes` to relocate all managed CMake modules into `cmake/`, remove `.cmint/`, and leave a 100% standalone CMake project (verified with `ctest` and `cmake --install`).
 - **Clear dual dependency model (`deps` vs `vendor`)**:
   - **`cmint deps`** manages **vcpkg registry packages** declaratively (`vcpkg.json` + `find_package`, with `usage` auto-probing and test-only dependency isolation).
-  - **`cmint vendor`** manages **local / prebuilt external libraries** without requiring vcpkg (colleague-delivered `.dll`/`.lib`/`.so`/`.dylib`/`.a` + headers, local header-only SDKs, or local CMake subdirectories via `add_subdirectory`, with automatic `POST_BUILD` runtime DLL copy and `install` rules).
-- **Human-first, Agent-ready**: Humans get searchable, paginated interactive wizards (every multi-option workflow offers interactive prompts with defaults) and ASCII UML diagrams (`cmint tree`); AI coding agents (Copilot, Cursor, Claude Code) get a deterministic CLI with `--yes`, `--dry-run`, structured `--json` success/error output, atomic rollback, and an auto-generated concise `AGENTS.md` (`--no-agents` to opt out).
-- **Real C++ lifecycle governance**: Supports `.tpp`/`.inl`/`.ipp` split templates, persistent template kits, conditional/string compile macros, auto-generated `<prefix>/version.<ext>` headers, machine-local presets (ASan/TSan/LTO/ccache), and `cmint status --sync` for IDE file drift.
-- **Zero path friction & transactional safety**: Works from any subdirectory like `git`/`cargo`, with atomic file replacement, rollback on failure, lockfile protection, and symlink/junction guards.
+  - **`cmint vendor`** manages **local / prebuilt external libraries** without requiring vcpkg — prebuilt binaries (`.dll`/`.lib`/`.so`/`.dylib`/`.a` + headers), header-only SDKs (`INTERFACE`), local CMake subdirs (`CMAKE`), and **installed `Config.cmake` SDK prefixes (`PREFIX`)**, with automatic `POST_BUILD` runtime DLL copy, Unix `BUILD_RPATH`, and `install` rules.
+- **99% C++ engineering governance out of the box**:
+  - **Runtime assets staging** (`--assets` / `--add-asset`): auto-copy `assets/`, `shaders/`, `configs/` to executable/test output directories and `install` output.
+  - **Build acceleration & target flags**: precompiled headers (`--pch`), Unity Build (`--unity-build`), Windows GUI subsystem (`--gui`), `--exceptions`/`--rtti`, platform/compiler `--compile-options`/`--link-options`, and conditional/string compile macros (`win:`, `debug:`, `PUBLIC:`).
+  - **Template & header lifecycle**: `.tpp`/`.inl`/`.ipp` split templates, persistent template kits, class template conversion, auto-generated `<prefix>/version.<ext>` headers, and `set header-guard --migrate`.
+  - **Team CI & self-maintenance**: one-command GitHub Actions generator (`cmint ci init`), Catch2/GTest unit test templates (`add test --framework`), `doctor --check-update`, and `cmint upgrade`.
+- **Human-first, Agent-ready**: Every multi-option workflow offers a guided interactive wizard with defaults, producing the **exact same result** as pure CLI `--yes --dry-run --json` calls; plus ASCII UML diagrams (`cmint tree`), atomic rollback, `cmint status --sync`, and auto-generated `AGENTS.md`.
 
 ---
 
@@ -255,10 +258,11 @@ cmint vendor edit foo \
   --dll win:debug:third_party/foo/bin/food.dll,win:release:third_party/foo/bin/foo.dll \
   --yes
 
-# 4. STATIC prebuilt library, INTERFACE header-only SDK, or CMAKE local subdirectory (add_subdirectory)
+# 4. STATIC prebuilt library, INTERFACE header-only SDK, CMAKE local subdir, or PREFIX installed Config.cmake SDK
 cmint vendor add math --type STATIC --include third_party/math/include --lib linux:third_party/math/libmath.a --yes
 cmint vendor add hdrsdk --type INTERFACE --include third_party/hdrsdk/include --yes
 cmint vendor add sublib --type CMAKE --source-dir third_party/sublib --cmake-target sublib::sublib --yes
+cmint vendor add math_sdk --type PREFIX --prefix ../dist/math-sdk --package math_sdk --cmake-target math_sdk::core --copy --yes
 
 # 5. Inspect dependency graph, interactively edit links/paths/target-name, or remove (--delete-files removes third_party/<name>/)
 cmint vendor list
@@ -277,6 +281,11 @@ cmint edit target network --define-scope 'debug:ENABLE_TRACY=PUBLIC' --yes
 cmint edit target network --remove-define debug:ENABLE_TRACY --yes
 cmint edit target network                                    # Interactive mode includes optional macro manager
 cmint edit target network --system-libs win:ws2_32,linux:pthread,framework:Foundation --warnings-as-errors true --yes
+# Build acceleration (PCH + Unity Build), runtime assets staging/install, GUI subsystem & compiler/linker flags
+cmint edit target network --pch "<vector>,<string>" --unity-build true --exceptions false --rtti false --yes
+cmint edit target network --compile-options "clang:-Wno-unused-parameter,msvc:/wd4100" --link-options "unix:-Wl,--as-needed" --yes
+cmint edit target app --gui true --assets "assets,configs/app.json:configs/app.json" --yes
+cmint edit target app --add-asset "shaders:shaders" --remove-asset "configs/app.json" --yes
 
 # Kits (public/internal modules inside a target) & Classes (including split .tpp templates & conversions)
 cmint add kit http --target network --visibility public --yes
@@ -331,9 +340,17 @@ cmint test                              # Build & run all enabled tests
 cmint test --name rpc                   # Run a single test (fuzzy match)
 cmint test --select                     # Interactive searchable picker
 
-cmint add test rpc-unit --target network --type unit --yes
+cmint add test rpc-unit --target network --type unit --framework catch2 --yes   # --framework plain|catch2|gtest
 cmint add test cli-smoke --target demo --type command --yes
 cmint edit test cli-smoke --args '["--version"]' --timeout 15 --yes
+
+# One-command GitHub Actions CI workflow (interactive wizard or pure CLI)
+cmint ci init --platforms ubuntu,macos,windows --format-check --install-check --yes
+
+# Self-check & self-upgrade
+cmint doctor --check-update
+cmint upgrade --check
+cmint upgrade
 
 # Test-only dependencies never leak into installed library PackageConfig.cmake
 cmint deps add catch2 --package Catch2 --targets Catch2::Catch2WithMain --target rpc-unit --yes
@@ -425,11 +442,13 @@ cmint format --check && cmint lint && cmint test
 
 | Category | Command | Purpose |
 |---|---|---|
-| **Environment** | `cmint doctor` | Inspect compilers, CMake/Ninja/Git, launcher, and vcpkg |
+| **Environment** | `cmint doctor [--check-update]` | Inspect compilers, CMake/Ninja/Git, launcher, vcpkg & latest cmint release |
+| | `cmint upgrade [--check] [--version]` | Check for or install a newer cmint release (SHA-256 verified) |
 | | `cmint local [dir]` | Configure local toolchain, build type, sanitizer, LTO, `--launcher` |
 | **Project** | `cmint new [dir]` | Create a project (`--layout app\|layered\|library`) |
 | | `cmint show [dir]` / `edit [dir]` | Inspect JSON settings / edit via wizard |
-| | `cmint set <key> <value>` | Update one shared setting (`-C <dir>` optional) |
+| | `cmint set <key> <value>` | Update one shared setting (`header-guard --migrate` supported) |
+| | `cmint ci init` | Generate GitHub Actions cross-platform CI workflow (wizard or CLI) |
 | | `cmint status [--sync]` | Detect & sync disk source drift, missing files, unlinked deps |
 | | `cmint eject [--dry-run] [--yes]` | Detach into a 100% standalone CMake project and remove `.cmint/` |
 | **vcpkg Dependencies (`deps`)** | `cmint deps list` | UML ASCII vcpkg dependency graph (`--filter`/`--target`/`--kit`/`--json`) |

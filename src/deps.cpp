@@ -1252,6 +1252,22 @@ void tree_command(const fs::path& input_root, const Json& options) {
         }
         if (t.value("warningsAsErrors", false))
             opts_section.push_back("  options: warnings-as-errors");
+        if (t.value("unityBuild", false))
+            opts_section.push_back("  options: unity-build");
+        if (t.value("gui", false))
+            opts_section.push_back("  options: win32-gui");
+        if (t.contains("exceptions") && !t.at("exceptions").get<bool>())
+            opts_section.push_back("  options: no-exceptions");
+        if (t.contains("rtti") && !t.at("rtti").get<bool>())
+            opts_section.push_back("  options: no-rtti");
+        if (!t.value("pch", Json::array()).empty())
+            opts_section.push_back("  pch: " + join_json_csv(t.at("pch")));
+        if (!t.value("compileOptions", Json::array()).empty())
+            opts_section.push_back("  compile: " + join_json_csv(t.at("compileOptions")));
+        if (!t.value("linkOptions", Json::array()).empty())
+            opts_section.push_back("  link: " + join_json_csv(t.at("linkOptions")));
+        if (!t.value("assets", Json::array()).empty())
+            opts_section.push_back("  assets: " + join_json_csv(t.at("assets")));
         if (!opts_section.empty()) {
             box_lines.push_back("---");
             box_lines.push_back("Build Options:");

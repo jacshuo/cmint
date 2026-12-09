@@ -430,8 +430,8 @@ void validate_vendors(const Json& c) {
         require(std::regex_match(name, name_re) && names.insert(name).second,
                 "Invalid or duplicate vendor name: " + name);
         const auto type = v.at("type").get<std::string>();
-        require(type == "SHARED" || type == "STATIC" || type == "INTERFACE" || type == "CMAKE",
-                "Vendor type must be SHARED, STATIC, INTERFACE or CMAKE: " + type);
+        require(type == "SHARED" || type == "STATIC" || type == "INTERFACE" || type == "CMAKE" || type == "PREFIX",
+                "Vendor type must be SHARED, STATIC, INTERFACE, CMAKE or PREFIX: " + type);
         const auto ctarget = v.at("cmakeTarget").get<std::string>();
         require(std::regex_match(ctarget, target_re) && ctargets.insert(ctarget).second,
                 "Invalid or duplicate vendor CMake target: " + ctarget);
@@ -488,6 +488,15 @@ void validate_vendors(const Json& c) {
             const auto src = v.value("sourceDir", std::string());
             require(!src.empty(), "CMAKE vendor requires a sourceDir containing CMakeLists.txt: " + name);
             (void)parse_conditioned_path(src);
+        } else if (type == "PREFIX") {
+            const auto pdir = v.value("prefixDir", std::string());
+            const auto pkg = v.value("package", std::string());
+            const auto mode = v.value("mode", std::string("CONFIG"));
+            require(!pdir.empty(), "PREFIX vendor requires a prefixDir (--prefix): " + name);
+            (void)parse_conditioned_path(pdir);
+            require(!pkg.empty() && std::regex_match(pkg, std::regex("[A-Za-z0-9_.+-]+")),
+                    "PREFIX vendor requires a valid CMake package name (--package): " + name);
+            require(mode == "CONFIG" || mode == "MODULE", "PREFIX vendor mode must be CONFIG or MODULE");
         }
     }
 }
@@ -519,6 +528,14 @@ std::string render_vendors(const Json& c) {
                 }
                 out << "endif()\n";
             }
+            continue;
+        }
+        if (type == "PREFIX") {
+            const auto pdir = parse_conditioned_path(v.at("prefixDir").get<std::string>());
+            const auto pkg = v.at("package").get<std::string>();
+            const auto mode = v.value("mode", std::string("CONFIG"));
+            out << "list(PREPEND CMAKE_PREFIX_PATH \"" << escape_cmake_string(cmake_path_expr(pdir.path)) << "\")\n"
+                << "find_package(" << pkg << " " << mode << " REQUIRED)\n";
             continue;
         }
 
@@ -624,8 +641,35 @@ std::string render_vendors(const Json& c) {
     // Generate runtime library copy helper invoked after targets are defined.
     out << "\nfunction(cmint_vendor_runtime_setup)\n";
     for (const auto& v : vendors) {
-        if (v.at("type") != "SHARED") continue;
+        const auto vtype = v.at("type").get<std::string>();
         const auto ctarget = v.at("cmakeTarget").get<std::string>();
+        if (vtype == "PREFIX") {
+            const auto pdir = parse_conditioned_path(v.at("prefixDir").get<std::string>());
+            const auto pexpr = escape_cmake_string(cmake_path_expr(pdir.path));
+            for (const auto& t : c.at("targets")) {
+                if (t.at("kind") != "EXECUTABLE") continue;
+                const auto exe_name = t.at("name").get<std::string>();
+                if (!target_transitively_depends_on(c, exe_name, ctarget)) continue;
+                out << "    if(TARGET " << exe_name << " AND TARGET " << ctarget << ")\n"
+                    << "        get_target_property(_cmint_vtype " << ctarget << " TYPE)\n"
+                    << "        if(_cmint_vtype STREQUAL \"SHARED_LIBRARY\")\n"
+                    << "            if(APPLE)\n"
+                    << "                set_property(TARGET " << exe_name << " APPEND PROPERTY BUILD_RPATH \"@loader_path\")\n"
+                    << "            elseif(UNIX)\n"
+                    << "                set_property(TARGET " << exe_name << " APPEND PROPERTY BUILD_RPATH \"$ORIGIN\")\n"
+                    << "            endif()\n"
+                    << "            add_custom_command(TARGET " << exe_name << " POST_BUILD\n"
+                    << "                COMMAND ${CMAKE_COMMAND} -E copy_if_different\n"
+                    << "                    \"$<TARGET_FILE:" << ctarget << ">\"\n"
+                    << "                    \"$<TARGET_FILE_DIR:" << exe_name << ">\"\n"
+                    << "                VERBATIM)\n"
+                    << "        endif()\n"
+                    << "    endif()\n";
+            }
+            (void)pexpr;
+            continue;
+        }
+        if (vtype != "SHARED") continue;
         const auto runtimes = v.value("runtime", Json::array());
         const auto libs = v.value("libs", Json::array());
         bool has_runtime_files = !runtimes.empty();
@@ -714,6 +758,10 @@ std::string render_vendor_graph(const Json& config, const std::string& filter_na
         out << branch << name << " [" << type << "] -> " << ctarget << '\n';
         if (type == "CMAKE") {
             out << indent << "sourceDir: " << v.value("sourceDir", "") << '\n';
+        } else if (type == "PREFIX") {
+            out << indent << "prefixDir: " << v.value("prefixDir", "")
+                << "  package: " << v.value("package", "")
+                << " (" << v.value("mode", "CONFIG") << ")\n";
         }
         if (!v.value("include", Json::array()).empty())
             out << indent << "include: " << join_json_csv(v.at("include")) << '\n';
@@ -809,14 +857,51 @@ void add_vendor_command(const fs::path& root, const std::string& name_arg, const
         }, false, name_arg.empty() ? std::nullopt : std::optional(name_arg), yes);
 
     const auto type = input_value("Vendor library type", "SHARED",
-        {"SHARED", "STATIC", "INTERFACE", "CMAKE"}, {}, false,
+        {"SHARED", "STATIC", "INTERFACE", "CMAKE", "PREFIX"}, {}, false,
         opts.contains("type") ? std::optional(opts.at("type").get<std::string>()) : std::nullopt, yes,
         {{"SHARED", "Prebuilt shared library (.dll/.lib, .dylib, .so) + headers"},
          {"STATIC", "Prebuilt static library (.lib, .a) + headers"},
          {"INTERFACE", "Local header-only library (include directory only)"},
-         {"CMAKE", "Local CMake source subdirectory (add_subdirectory)"}});
+         {"CMAKE", "Local CMake source subdirectory (add_subdirectory)"},
+         {"PREFIX", "Installed CMake SDK prefix directory (Config.cmake + find_package)"}});
 
-    const std::string default_ctarget = (type == "CMAKE" ? name + "::" + name : "vendor::" + name);
+    std::string prefix_dir, pkg_name, pkg_mode{"CONFIG"};
+    std::string default_ctarget = (type == "CMAKE" ? name + "::" + name : "vendor::" + name);
+    if (type == "PREFIX") {
+        require(!opts.contains("lib") && !opts.contains("dll") && !opts.contains("sourceDir"),
+                "PREFIX vendor cannot specify --lib, --dll, or --source-dir (use --prefix and --package)");
+        const auto pdir_raw = input_value("Installed SDK prefix directory (containing lib/cmake/<pkg>)",
+            "third_party/" + name, {},
+            [](const std::string& v) { (void)parse_conditioned_path(v); }, false,
+            opts.contains("prefixDir") ? std::optional(opts.at("prefixDir").get<std::string>()) : std::nullopt, yes);
+        prefix_dir = parse_conditioned_path(pdir_raw).path;
+        // Auto-detect package name from <prefix>/lib/cmake/*Config.cmake when available.
+        std::string detected_pkg = name;
+        std::replace(detected_pkg.begin(), detected_pkg.end(), '-', '_');
+        {
+            const fs::path probe = fs::path(prefix_dir).is_absolute() ? fs::path(prefix_dir) : root / prefix_dir;
+            for (const auto* libdir : {"lib/cmake", "lib64/cmake", "share/cmake"}) {
+                const auto cdir = probe / libdir;
+                if (!fs::is_directory(cdir)) continue;
+                for (const auto& entry : fs::directory_iterator(cdir)) {
+                    if (entry.is_directory()) {
+                        detected_pkg = entry.path().filename().string();
+                        break;
+                    }
+                }
+            }
+        }
+        pkg_name = input_value("CMake package name (for find_package)", detected_pkg, {},
+            [](const std::string& v) {
+                require(!v.empty() && std::regex_match(v, std::regex("[A-Za-z0-9_.+-]+")),
+                        "Invalid CMake package name: " + v);
+            }, false,
+            opts.contains("package") ? std::optional(opts.at("package").get<std::string>()) : std::nullopt, yes);
+        pkg_mode = input_value("CMake find_package mode", "CONFIG", {"CONFIG", "MODULE"}, {}, false,
+            opts.contains("mode") ? std::optional(opts.at("mode").get<std::string>()) : std::nullopt, yes);
+        default_ctarget = pkg_name + "::core";
+    }
+
     const auto ctarget = input_value("CMake target name", default_ctarget, {},
         [](const std::string& v) {
             require(std::regex_match(v, std::regex("[A-Za-z0-9_.-]+(::[A-Za-z0-9_.-]+)?")),
@@ -843,7 +928,9 @@ void add_vendor_command(const fs::path& root, const std::string& name_arg, const
         return items;
     };
 
-    if (type == "CMAKE") {
+    if (type == "PREFIX") {
+        // prefix_dir / pkg_name / pkg_mode already collected above.
+    } else if (type == "CMAKE") {
         require(!opts.contains("lib") && !opts.contains("dll"),
                 "CMAKE vendor cannot specify --lib or --dll (use --source-dir)");
         const auto sdir_raw = input_value("Source directory containing CMakeLists.txt",
@@ -889,6 +976,7 @@ void add_vendor_command(const fs::path& root, const std::string& name_arg, const
         if (!path_is_inside_project(root, parse_conditioned_path(p).path)) any_external = true;
     };
     if (!source_dir.empty()) check_external(source_dir);
+    if (!prefix_dir.empty()) check_external(prefix_dir);
     for (const auto& p : includes) check_external(p);
     for (const auto& p : libs) check_external(p);
     for (const auto& p : runtimes) check_external(p);
@@ -913,6 +1001,11 @@ void add_vendor_command(const fs::path& root, const std::string& name_arg, const
             const fs::path src = fs::path(source_dir).is_absolute() ? fs::path(source_dir) : root / source_dir;
             copy_into_project(src, vendor_base, dry_run);
             source_dir = "third_party/" + name;
+        }
+        if (!prefix_dir.empty()) {
+            const fs::path src = fs::path(prefix_dir).is_absolute() ? fs::path(prefix_dir) : root / prefix_dir;
+            copy_into_project(src, vendor_base, dry_run);
+            prefix_dir = "third_party/" + name;
         }
         for (std::size_t i = 0; i < includes.size(); ++i) {
             auto cp = parse_conditioned_path(includes[i]);
@@ -946,6 +1039,7 @@ void add_vendor_command(const fs::path& root, const std::string& name_arg, const
         }
     } else {
         if (!source_dir.empty()) source_dir = normalize_stored_path(root, source_dir);
+        if (!prefix_dir.empty()) prefix_dir = normalize_stored_path(root, prefix_dir);
         for (auto& item : includes) {
             auto cp = parse_conditioned_path(item);
             cp.path = normalize_stored_path(root, cp.path);
@@ -974,6 +1068,11 @@ void add_vendor_command(const fs::path& root, const std::string& name_arg, const
         {"scope", opts.value("scope", std::string("PRIVATE"))}
     };
     if (!source_dir.empty()) vendor["sourceDir"] = source_dir;
+    if (!prefix_dir.empty()) {
+        vendor["prefixDir"] = prefix_dir;
+        vendor["package"] = pkg_name;
+        vendor["mode"] = pkg_mode;
+    }
 
     if (!config.contains("vendors") || !config.at("vendors").is_array())
         config["vendors"] = Json::array();
@@ -1042,7 +1141,9 @@ void edit_vendor_command(const fs::path& root, const std::string& name_arg, cons
     const auto original = config;
     const bool has_direct_edits = opts.contains("cmakeTarget") || opts.contains("include") ||
                                   opts.contains("lib") || opts.contains("dll") ||
-                                  opts.contains("sourceDir") || opts.contains("defines") ||
+                                  opts.contains("sourceDir") || opts.contains("prefixDir") ||
+                                  opts.contains("package") || opts.contains("mode") ||
+                                  opts.contains("defines") ||
                                   opts.contains("addTarget") || opts.contains("addKit") ||
                                   opts.contains("removeTarget") || opts.contains("removeKit") ||
                                   opts.contains("scope");
@@ -1082,6 +1183,12 @@ void edit_vendor_command(const fs::path& root, const std::string& name_arg, cons
             auto cp = parse_conditioned_path(opts.at("sourceDir").get<std::string>());
             v["sourceDir"] = normalize_stored_path(root, cp.path);
         }
+        if (opts.contains("prefixDir")) {
+            auto cp = parse_conditioned_path(opts.at("prefixDir").get<std::string>());
+            v["prefixDir"] = normalize_stored_path(root, cp.path);
+        }
+        if (opts.contains("package")) v["package"] = opts.at("package").get<std::string>();
+        if (opts.contains("mode")) v["mode"] = opts.at("mode").get<std::string>();
         if (opts.contains("defines")) {
             const auto raw = opts.at("defines").get<std::string>();
             v["defines"] = raw == "-" ? Json::array() : Json(split_csv_quoted(raw));
@@ -1226,10 +1333,17 @@ void edit_vendor_command(const fs::path& root, const std::string& name_arg, cons
             if (vtype == "CMAKE") {
                 const auto next_src = prompt("Source directory", vm.value("sourceDir", ""));
                 vm["sourceDir"] = normalize_stored_path(root, parse_conditioned_path(next_src).path);
+            } else if (vtype == "PREFIX") {
+                const auto next_pdir = prompt("Installed SDK prefix directory", vm.value("prefixDir", ""));
+                vm["prefixDir"] = normalize_stored_path(root, parse_conditioned_path(next_pdir).path);
+                vm["package"] = prompt("CMake package name", vm.value("package", ""));
+                vm["mode"] = input_value("CMake find_package mode", vm.value("mode", "CONFIG"), {"CONFIG", "MODULE"});
             }
-            const auto next_inc = prompt("Include directories (comma-separated; '-' clears)",
-                                         join_json_csv(vm.value("include", Json::array())));
-            vm["include"] = next_inc == "-" || next_inc.empty() ? Json::array() : Json(split_csv_quoted(next_inc));
+            if (vtype != "PREFIX") {
+                const auto next_inc = prompt("Include directories (comma-separated; '-' clears)",
+                                             join_json_csv(vm.value("include", Json::array())));
+                vm["include"] = next_inc == "-" || next_inc.empty() ? Json::array() : Json(split_csv_quoted(next_inc));
+            }
             if (vtype == "STATIC" || vtype == "SHARED") {
                 const auto next_libs = prompt("Link library paths (comma-separated; '-' clears)",
                                               join_json_csv(vm.value("libs", Json::array())));
