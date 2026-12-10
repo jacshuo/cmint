@@ -497,6 +497,31 @@ check_unchanged --error "Cancelled" --input $'q\n' -- edit file -C "$PROJECT"
 invoke_check --input $'/picked\n1\ny\n' -- remove file -C "$PROJECT"
 [[ ! -f "$PROJECT/apps/sample/src/picked.cpp" ]] && assert_true 1 "picker removed" || assert_true 0 "Picker removal missed selected file"
 
+# 3b. Batch add/remove and --force removal with reference diagnostics.
+invoke_check -- add file e2e_ref.hpp e2e_user.cpp -C "$PROJECT" --target sample --yes
+[[ -f "$PROJECT/apps/sample/src/e2e_ref.hpp" && -f "$PROJECT/apps/sample/src/e2e_user.cpp" ]] && assert_true 1 "batch add file" || assert_true 0 "Batch add file missed files"
+printf '#include "e2e_ref.hpp"\n' > "$PROJECT/apps/sample/src/e2e_user.cpp"
+check_unchanged --error "apps/sample/src/e2e_user.cpp:1" -- remove file e2e_ref.hpp -C "$PROJECT" --yes
+invoke_check -- remove file e2e_ref.hpp -C "$PROJECT" --yes --force
+[[ ! -f "$PROJECT/apps/sample/src/e2e_ref.hpp" && -f "$PROJECT/apps/sample/src/e2e_user.cpp" ]] && assert_true 1 "force remove file" || assert_true 0 "--force did not remove referenced file cleanly"
+invoke_check -- add file e2e_ref.hpp -C "$PROJECT" --target sample --yes
+invoke_check -- remove file e2e_ref.hpp e2e_user.cpp -C "$PROJECT" --yes
+[[ ! -f "$PROJECT/apps/sample/src/e2e_ref.hpp" && ! -f "$PROJECT/apps/sample/src/e2e_user.cpp" ]] && assert_true 1 "batch remove coupled files" || assert_true 0 "Batch remove coupled files failed"
+invoke_check --input $'e2e_ib1.hpp, e2e_ib2.cpp\n-\nsample\n' -- add file -C "$PROJECT"
+[[ -f "$PROJECT/apps/sample/src/e2e_ib1.hpp" && -f "$PROJECT/apps/sample/src/e2e_ib2.cpp" ]] && assert_true 1 "interactive batch add file" || assert_true 0 "Interactive batch add file failed"
+invoke_check --input $'/e2e_ib\n1,2\ny\n' -- remove file -C "$PROJECT"
+[[ ! -f "$PROJECT/apps/sample/src/e2e_ib1.hpp" && ! -f "$PROJECT/apps/sample/src/e2e_ib2.cpp" ]] && assert_true 1 "interactive batch remove file" || assert_true 0 "Interactive batch remove file failed"
+invoke_check -- add kit e2e_k1 e2e_k2 -C "$PROJECT" --target sample --no-template --depends - --yes
+invoke_check -- add class E2eC1 E2eC2 -C "$PROJECT" --kit e2e_k1 --yes
+invoke_check -- remove class E2eC1 E2eC2 -C "$PROJECT" --yes
+invoke_check -- remove kit e2e_k1 e2e_k2 -C "$PROJECT" --yes
+invoke_check -- add target e2e_t1 e2e_t2 -C "$PROJECT" --type STATIC --yes
+invoke_check -- edit target e2e_t2 -C "$PROJECT" --links e2e_t1 --yes
+invoke_check -- add test e2e_u1 e2e_u2 -C "$PROJECT" --target e2e_t1 --type unit --yes
+invoke_check -- remove test e2e_u1 e2e_u2 -C "$PROJECT" --yes
+invoke_check -- remove target e2e_t1 e2e_t2 -C "$PROJECT" --yes
+[[ ! -f "$PROJECT/libraries/e2e_t1/src/library.cpp" && ! -f "$PROJECT/libraries/e2e_t2/src/library.cpp" ]] && assert_true 1 "batch target/test lifecycle" || assert_true 0 "Batch target/test cleanup left files"
+
 # 4. Interactive paging & recovery across targets, kits, classes, files.
 PICKER_PROJECT="$WORK/interactive selections"
 invoke_check -- new "$PICKER_PROJECT" --name browse --yes --no-local

@@ -229,6 +229,37 @@ try {
     Check-Unchanged @('edit', 'file', '-C', $project) 'Cancelled' "q`n"
     $null = Invoke-Check @('remove', 'file', '-C', $project) -InputText "/picked`n1`ny`n"
     Assert (-not (Test-Path -LiteralPath (Join-Path $project 'apps\sample\src\picked.cpp'))) 'Picker removal missed selected file'
+
+    # Batch add/remove and --force removal with reference diagnostics.
+    $null = Invoke-Check @('add', 'file', 'e2e_ref.hpp', 'e2e_user.cpp', '-C', $project, '--target', 'sample', '--yes')
+    Assert ((Test-Path -LiteralPath (Join-Path $project 'apps\sample\src\e2e_ref.hpp')) -and
+            (Test-Path -LiteralPath (Join-Path $project 'apps\sample\src\e2e_user.cpp'))) 'Batch add file missed files'
+    [IO.File]::WriteAllText((Join-Path $project 'apps\sample\src\e2e_user.cpp'), "#include `"e2e_ref.hpp`"`n")
+    Check-Unchanged @('remove', 'file', 'e2e_ref.hpp', '-C', $project, '--yes') 'apps/sample/src/e2e_user.cpp:1'
+    $null = Invoke-Check @('remove', 'file', 'e2e_ref.hpp', '-C', $project, '--yes', '--force')
+    Assert ((-not (Test-Path -LiteralPath (Join-Path $project 'apps\sample\src\e2e_ref.hpp'))) -and
+            (Test-Path -LiteralPath (Join-Path $project 'apps\sample\src\e2e_user.cpp'))) '--force did not remove referenced file cleanly'
+    $null = Invoke-Check @('add', 'file', 'e2e_ref.hpp', '-C', $project, '--target', 'sample', '--yes')
+    $null = Invoke-Check @('remove', 'file', 'e2e_ref.hpp', 'e2e_user.cpp', '-C', $project, '--yes')
+    Assert ((-not (Test-Path -LiteralPath (Join-Path $project 'apps\sample\src\e2e_ref.hpp'))) -and
+            (-not (Test-Path -LiteralPath (Join-Path $project 'apps\sample\src\e2e_user.cpp')))) 'Batch remove coupled files failed'
+    $null = Invoke-Check @('add', 'file', '-C', $project) -InputText "e2e_ib1.hpp, e2e_ib2.cpp`n-`nsample`n"
+    Assert ((Test-Path -LiteralPath (Join-Path $project 'apps\sample\src\e2e_ib1.hpp')) -and
+            (Test-Path -LiteralPath (Join-Path $project 'apps\sample\src\e2e_ib2.cpp'))) 'Interactive batch add file failed'
+    $null = Invoke-Check @('remove', 'file', '-C', $project) -InputText "/e2e_ib`n1,2`ny`n"
+    Assert ((-not (Test-Path -LiteralPath (Join-Path $project 'apps\sample\src\e2e_ib1.hpp'))) -and
+            (-not (Test-Path -LiteralPath (Join-Path $project 'apps\sample\src\e2e_ib2.cpp')))) 'Interactive batch remove file failed'
+    $null = Invoke-Check @('add', 'kit', 'e2e_k1', 'e2e_k2', '-C', $project, '--target', 'sample', '--no-template', '--depends', '-', '--yes')
+    $null = Invoke-Check @('add', 'class', 'E2eC1', 'E2eC2', '-C', $project, '--kit', 'e2e_k1', '--yes')
+    $null = Invoke-Check @('remove', 'class', 'E2eC1', 'E2eC2', '-C', $project, '--yes')
+    $null = Invoke-Check @('remove', 'kit', 'e2e_k1', 'e2e_k2', '-C', $project, '--yes')
+    $null = Invoke-Check @('add', 'target', 'e2e_t1', 'e2e_t2', '-C', $project, '--type', 'STATIC', '--yes')
+    $null = Invoke-Check @('edit', 'target', 'e2e_t2', '-C', $project, '--links', 'e2e_t1', '--yes')
+    $null = Invoke-Check @('add', 'test', 'e2e_u1', 'e2e_u2', '-C', $project, '--target', 'e2e_t1', '--type', 'unit', '--yes')
+    $null = Invoke-Check @('remove', 'test', 'e2e_u1', 'e2e_u2', '-C', $project, '--yes')
+    $null = Invoke-Check @('remove', 'target', 'e2e_t1', 'e2e_t2', '-C', $project, '--yes')
+    Assert ((-not (Test-Path -LiteralPath (Join-Path $project 'libraries\e2e_t1\src\library.cpp'))) -and
+            (-not (Test-Path -LiteralPath (Join-Path $project 'libraries\e2e_t2\src\library.cpp')))) 'Batch target/test cleanup left files'
     $pickerProject = Join-Path $work 'interactive selections'
     $null = Invoke-Check @('new', $pickerProject, '--name', 'browse', '--yes', '--no-local')
     foreach ($index in 1..14) {
