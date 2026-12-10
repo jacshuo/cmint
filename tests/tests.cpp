@@ -355,9 +355,11 @@ void structure(const fs::path& root) {
     check(fs::exists(root / "include/demo/only_test.hpp") &&
           read_text(root / ".cmint/state.json") == before_removal,
           "Rejected test-header removal must preserve both source and registry");
-    // Multi-file references list all referencing files and suggest --force; --force removes anyway.
+    // Multi-file references (including Windows CRLF line endings) list all referencing files and suggest --force.
     const auto greeting_before = read_text(root / "src/greeting.cpp");
-    write(root / "src/greeting.cpp", "#include <demo/only_test.hpp>\n" + greeting_before);
+    write(root / "src/greeting.cpp", "#include <demo/only_test.hpp>\r\n" + greeting_before);
+    rejects([&] { command("remove", "file", "include/demo/only_test.hpp"); },
+            "src/greeting.cpp:1");
     rejects([&] { command("remove", "file", "include/demo/only_test.hpp"); },
             "--force");
     command("remove", "file", "include/demo/only_test.hpp", {{"force", true}});

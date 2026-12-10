@@ -724,6 +724,8 @@ std::vector<IncludeReference> find_removed_include_references(
         ++line_number;
         std::string visible;
         std::getline(mask, visible);
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (!visible.empty() && visible.back() == '\r') visible.pop_back();
         std::smatch match;
         if (std::regex_search(visible, visible_include) && std::regex_match(line, match, directive)) {
             std::vector<std::string> candidates;
@@ -776,6 +778,9 @@ std::string rewrite_includes(const Json& old, const Json& current, const Json& f
     while (std::getline(input, line)) {
         std::string visible;
         std::getline(mask, visible);
+        const bool had_cr = !line.empty() && line.back() == '\r';
+        if (had_cr) line.pop_back();
+        if (!visible.empty() && visible.back() == '\r') visible.pop_back();
         std::smatch match;
         if (std::regex_search(visible, std::regex("^[ \t]*#[ \t]*include\\b")) &&
             std::regex_match(line, match, directive)) {
@@ -812,6 +817,7 @@ std::string rewrite_includes(const Json& old, const Json& current, const Json& f
             }
         }
         result += line;
+        if (had_cr) result += '\r';
         if (!input.eof() || (!text.empty() && text.back() == '\n')) result += '\n';
     }
     return result;
