@@ -435,11 +435,12 @@ cmint add class RingBuffer --kit cache --template-params "typename T, std::size_
 cmint edit class Request --name HttpRequest --yes      # 同步改文件名、include guard、类名与源码引用
 cmint edit class HttpRequest --template --yes          # 普通类 ↔ 模板类互转（自动维护 .cxx/.tpp 与 EXPORT 宏）
 
-# 4. 管理 file（支持 .hxx/.cxx/.tpp/.inl/.ipp；改名时自动重写直接 #include）
-cmint add file parser.cxx --target cli --yes
+# 4. 管理 file（支持 .hxx/.cxx/.tpp/.inl/.ipp；支持空格/逗号批量增删；改名时自动重写直接 #include）
+cmint add file parser.cxx lexer.cxx token.hxx --target cli --yes  # 批量添加（共享选项仅配一次，单次事务写入）
 cmint add file detail.inl --target protocol --yes
 cmint edit file parser --name token_parser.cxx --yes   # 支持大小写不敏感部分匹配
-cmint remove file token_parser.cxx --yes               # 若仍被其他登记文件 #include 会安全阻止
+cmint remove file token_parser.cxx lexer.cxx --yes     # 批量删除；若仍有残留 #include 会列出具体文件与行号
+cmint remove file token.hxx --force --yes              # 传入 --force 强制删除（交互模式下也可直接确认强删）
 
 # 5. 分页浏览与检索（大项目不刷屏）
 cmint list target
@@ -728,13 +729,13 @@ cmint test
 | **vcpkg 包依赖（`deps`）** | `cmint deps list` | ASCII vcpkg 依赖链展示（支持 `--filter`/`--target`/`--kit`/`--json`） |
 | | `cmint deps add [端口]` | 交互式关联 target/kit 与 visibility，保存后自动安装编译 |
 | | `cmint deps edit [端口]` | ASCII 依赖链交互编辑（增删链接、改 visibility、改映射、卸载） |
-| | `cmint deps remove [端口]` | 移除 vcpkg 依赖并清理所有 target/kit 链接 |
+| | `cmint deps remove [端口...]` | 批量或单个移除 vcpkg 依赖并清理所有 target/kit 链接 |
 | | `cmint baseline [目录]` | 锁定当前 vcpkg HEAD 为团队 `builtin-baseline` |
 | **本地/预编译库（`vendor`）** | `cmint vendor list` | 展示已接入的本地/预编译外部库（`SHARED`/`STATIC`/`INTERFACE`/`CMAKE`）与绑定图 |
 | | `cmint vendor add [名称]` | 交互/命令行接入 `.dll`/`.lib`/`.so`/`.dylib`/`.a`、纯头文件 SDK 或本地 CMake 子目录 |
 | | `cmint vendor edit [名称]` | 交互/命令行编辑路径、多平台/配置变体、`--cmake-target`、宏或 target/kit 链接 |
-| | `cmint vendor remove [名称]` | 移除外部库并清理全部链接（`--delete-files` 同步清理 `third_party/<名称>/`） |
-| **结构与测试** | `cmint add\|edit\|remove\|list target\|kit\|class\|file\|test` | 统一管理工程结构、重构改名与托管测试（支持分页与 `--json`） |
+| | `cmint vendor remove [名称...]` | 批量或单个移除外部库并清理全部链接（`--delete-files` 同步清理 `third_party/<名称>/`） |
+| **结构与测试** | `cmint add\|edit\|remove\|list target\|kit\|class\|file\|test` | 统一管理工程结构、重构改名与托管测试（支持批量 `add`/`remove`、`--force` 强删、分页与 `--json`） |
 | | `cmint tree [目录]` | 输出工程架构关系图（`--files`、`--json`） |
 | **日常开发闭环** | `cmint run [目标] [-- 参数...]` | 增量构建并运行可执行目标（透传参数与退出码） |
 | | `cmint build [目录]` | 刷新配置并构建全部目标 |

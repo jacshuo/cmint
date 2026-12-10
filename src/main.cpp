@@ -47,6 +47,8 @@ JsonErrorInfo classify_error(const std::string& message) {
         return {"NOT_FOUND", "Run inside a cmint project directory or pass -C <path>."};
     if (has("Project is locked"))
         return {"CONFLICT", "Wait for any active cmint process to finish, or remove .cmint/lock if stale."};
+    if (has("Source still includes a file being removed"))
+        return {"CONFLICT", "Update the referencing #include directives, or re-run with --force to remove anyway."};
     if (has("already exists") || has("Refusing to overwrite") || has("must be new or empty") ||
         has("changed during this operation") || has("collision"))
         return {"CONFLICT", "Use a different name/path, or inspect current state with 'cmint status --json'."};
@@ -108,6 +110,7 @@ void run_json_write(const std::string& command_name, bool dry_run, bool as_json,
 
 struct DependencyOptions {
     std::string directory{"."}, port, package, targets, target, kit, scope, mode{"CONFIG"};
+    std::vector<std::string> ports;
     std::string add_target, add_kit, remove_target, remove_kit, features, default_features;
     std::string filter;
     int page{1}, page_size{20};
@@ -116,6 +119,7 @@ struct DependencyOptions {
 
 struct VendorOptions {
     std::string directory{"."}, name, type, cmake_target, include, lib, dll, source_dir, prefix_dir, package, mode, defines;
+    std::vector<std::string> names;
     std::string target, kit, scope, add_target, add_kit, remove_target, remove_kit;
     std::string filter;
     int page{1}, page_size{20};
@@ -124,13 +128,14 @@ struct VendorOptions {
 
 struct StructureOptions {
     std::string directory{"."}, name, renamed, target, kit, visibility, type, links, name_space, depends, scope;
+    std::vector<std::string> names;
     std::string defines, add_define, remove_define, define_scope, system_libs, warnings_as_errors;
     std::string pch, unity_build, gui, exceptions, rtti, compile_options, link_options;
     std::string assets, add_asset, remove_asset, framework;
     std::string template_params;
     std::string filter, enabled, timeout, arguments;
     int page{1}, page_size{20};
-    bool yes{}, dry_run{}, templated{}, split_template{}, json{}, all{};
+    bool yes{}, dry_run{}, force{}, templated{}, split_template{}, json{}, all{};
 };
 
 class HelpFormatter final : public CLI::Formatter {
@@ -768,10 +773,12 @@ int dispatch(int argc, char** argv) {
             auto options = std::make_shared<StructureOptions>();
             structure_options.push_back(options);
             auto* cmd = parent.add_subcommand(entity, "Manage project " + std::string(entity));
-            if (action != "list") {
-                auto* name = cmd->add_option("entity-name", options->name,
+            if (action == "add" || action == "remove") {
+                cmd->add_option("entity-name", options->names,
+                    "One or more names (space- or comma-separated); omit for interactive selection/input");
+            } else if (action != "list") {
+                cmd->add_option("entity-name", options->name,
                     "Name or partial name; omit for interactive selection/input");
-                if (action == "add" && std::string(entity) != "file" && std::string(entity) != "test") name->required();
             }
             cmd->add_option("-C,--directory", options->directory, "Project directory (default: current)");
             if (action == "list") {
@@ -788,6 +795,9 @@ int dispatch(int argc, char** argv) {
             if (action != "list") {
                 cmd->add_flag("--yes", options->yes, "Skip prompts; confirm deletion when removing");
                 cmd->add_flag("--dry-run", options->dry_run, "Preview the complete file transaction");
+                if (action == "remove")
+                    cmd->add_flag("--force", options->force,
+                                  "Remove even if other source files still #include the removed file(s)");
                 cmd->add_flag("--json", options->json, "Print structured JSON summary (for scripts/agents)");
             }
             if (action == "add" || action == "edit") {
@@ -898,6 +908,8 @@ int dispatch(int argc, char** argv) {
                     values["template"] = options->templated;
                 if (cmd->get_option_no_throw("--split-template") && cmd->count("--split-template"))
                     values["splitTemplate"] = options->split_template;
+                if (action == "remove" && options->force)
+                    values["force"] = true;
                 if (action == "list") {
                     values["filter"] = options->filter;
                     values["page"] = options->page;
@@ -908,6 +920,11 @@ int dispatch(int argc, char** argv) {
                 if (action == "list") {
                     structure_command(options->directory, action, entity, options->name,
                         values, options->yes, options->dry_run);
+                } else if (action == "add" || action == "remove") {
+                    run_json_write(action + " " + entity, options->dry_run, options->json, [&] {
+                        structure_command(options->directory, action, entity, options->names,
+                            values, options->yes, options->dry_run);
+                    });
                 } else {
                     run_json_write(action + " " + entity, options->dry_run, options->json, [&] {
                         structure_command(options->directory, action, entity, options->name,
@@ -1108,18 +1125,24 @@ int dispatch(int argc, char** argv) {
         });
     });
 
-    auto& remove_cmd = *deps.add_subcommand("remove", "Remove a port and unlink it from all targets/kits")
+    auto& remove_cmd = *deps.add_subcommand("remove", "Remove one or more ports and unlink from all targets/kits")
         ->group("Dependency commands");
-    remove_cmd.add_option("port", deps_remove.port, "vcpkg port name or partial match; omit to select interactively");
+    remove_cmd.add_option("port", deps_remove.ports,
+        "One or more vcpkg port names (space- or comma-separated); omit to select interactively");
     remove_cmd.add_option("-C,--directory", deps_remove.directory, "Project directory (default: current)")->type_name("PATH");
     remove_cmd.add_flag("--no-install", deps_remove.no_install, "Update configuration without re-running CMake configure");
     remove_cmd.add_flag("--yes", deps_remove.yes, "Skip confirmation prompt");
     dry_run(remove_cmd, deps_remove.dry_run);
     remove_cmd.add_flag("--json", deps_remove.json, "Print structured JSON summary (for scripts/agents)");
     remove_cmd.callback([&] {
+        std::string joined_ports;
+        for (const auto& p : deps_remove.ports) {
+            if (!joined_ports.empty()) joined_ports += ',';
+            joined_ports += p;
+        }
         Json opts = {{"noInstall", deps_remove.no_install}};
         run_json_write("deps remove", deps_remove.dry_run, deps_remove.json, [&] {
-            deps_command(deps_remove.directory, "remove", deps_remove.port, opts, deps_remove.yes, deps_remove.dry_run);
+            deps_command(deps_remove.directory, "remove", joined_ports, opts, deps_remove.yes, deps_remove.dry_run);
         });
     });
 
@@ -1275,9 +1298,10 @@ int dispatch(int argc, char** argv) {
         });
     });
 
-    auto& vremove = *vendor.add_subcommand("remove", "Remove a vendor and unlink it from all targets/kits")
+    auto& vremove = *vendor.add_subcommand("remove", "Remove one or more vendors and unlink from all targets/kits")
         ->group("Dependency commands");
-    vremove.add_option("name", vendor_remove.name, "Vendor name or partial match; omit to select interactively");
+    vremove.add_option("name", vendor_remove.names,
+        "One or more vendor names (space- or comma-separated); omit to select interactively");
     vremove.add_option("-C,--directory", vendor_remove.directory, "Project directory (default: current)")->type_name("PATH");
     vremove.add_flag("--delete-files,!--keep-files", vendor_remove.delete_files,
                      "Also delete local copied directory third_party/<name>/");
@@ -1285,10 +1309,15 @@ int dispatch(int argc, char** argv) {
     dry_run(vremove, vendor_remove.dry_run);
     vremove.add_flag("--json", vendor_remove.json, "Print structured JSON summary (for scripts/agents)");
     vremove.callback([&] {
+        std::string joined_names;
+        for (const auto& n : vendor_remove.names) {
+            if (!joined_names.empty()) joined_names += ',';
+            joined_names += n;
+        }
         Json opts = Json::object();
         if (vremove.count("--delete-files")) opts["deleteFiles"] = vendor_remove.delete_files;
         run_json_write("vendor remove", vendor_remove.dry_run, vendor_remove.json, [&] {
-            vendor_command(vendor_remove.directory, "remove", vendor_remove.name, opts, vendor_remove.yes, vendor_remove.dry_run);
+            vendor_command(vendor_remove.directory, "remove", joined_names, opts, vendor_remove.yes, vendor_remove.dry_run);
         });
     });
 

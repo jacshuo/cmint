@@ -1361,30 +1361,88 @@ void edit_vendor_command(const fs::path& root, const std::string& name_arg, cons
     }
 }
 
+std::vector<std::string> resolve_existing_vendors(const Json& config, const std::string& query_csv, bool yes,
+                                                  const std::string& title) {
+    const auto vendors = config.value("vendors", Json::array());
+    require(!vendors.empty(), "No vendored libraries configured in this project.");
+    std::vector<std::string> names;
+    std::map<std::string, std::string> details;
+    for (const auto& v : vendors) {
+        const auto n = v.at("name").get<std::string>();
+        names.push_back(n);
+        details[n] = "[" + v.at("type").get<std::string>() + "] " + v.at("cmakeTarget").get<std::string>();
+    }
+    const auto reject_clear = [](const std::string& v) {
+        require(v != "-", "Select at least one vendor, or press q to cancel");
+    };
+    if (query_csv.empty()) {
+        require(!yes, "Supply a vendor name with --yes, or omit --yes to select interactively.");
+        return split(pick(names, title, "", "", true, reject_clear, details), ',');
+    }
+    std::vector<std::string> resolved;
+    std::set<std::string> seen;
+    for (const auto& raw : split(query_csv, ',')) {
+        const auto q = trim(raw);
+        if (q.empty()) continue;
+        std::vector<std::string> picked;
+        if (find_vendor_index(config, q) >= 0) {
+            picked.push_back(q);
+        } else {
+            const auto matches = matching(names, q, true);
+            if (matches.size() == 1) picked.push_back(matches.front());
+            else if (yes) {
+                require(!matches.empty(), "Vendor not found: " + q);
+                throw std::runtime_error("Ambiguous vendor: " + q + ". Specify the exact name.");
+            } else {
+                picked = split(pick(names, title, q, "", true, reject_clear, details), ',');
+            }
+        }
+        for (const auto& item : picked)
+            if (seen.insert(item).second) resolved.push_back(item);
+    }
+    return resolved;
+}
+
 void remove_vendor_command(const fs::path& root, const std::string& name_arg, const Json& opts,
                            bool yes, bool dry_run) {
     auto config = project_config(root);
     if (name_arg.empty() && !yes) std::cout << render_vendor_graph(config);
-    const auto vname = resolve_existing_vendor(config, name_arg, yes, "Select vendor to remove");
+    const auto vnames = resolve_existing_vendors(config, name_arg, yes, "Select vendor(s) to remove");
+    std::string summary;
+    for (const auto& v : vnames) {
+        if (!summary.empty()) summary += ", ";
+        summary += v;
+    }
     if (!yes && !dry_run) {
-        if (!confirm("Remove vendor '" + vname + "' and unlink all targets/kits", false))
+        const auto label = vnames.size() == 1
+            ? "Remove vendor '" + vnames.front() + "' and unlink all targets/kits"
+            : "Remove " + std::to_string(vnames.size()) + " vendors (" + summary + ") and unlink all targets/kits";
+        if (!confirm(label, false))
             throw InputCancelled("Cancelled; project unchanged");
     }
-    const fs::path copied_dir = root / "third_party" / vname;
-    const bool has_copied_dir = fs::is_directory(copied_dir);
+    std::vector<std::string> copied_dirs;
+    for (const auto& vname : vnames)
+        if (fs::is_directory(root / "third_party" / vname)) copied_dirs.push_back(vname);
     const bool delete_files = opts.contains("deleteFiles")
         ? opts.at("deleteFiles").get<bool>()
-        : (!yes && has_copied_dir && confirm("Also delete local directory third_party/" + vname + "/", false));
+        : (!yes && !copied_dirs.empty() &&
+           confirm(copied_dirs.size() == 1
+                       ? "Also delete local directory third_party/" + copied_dirs.front() + "/"
+                       : "Also delete local directories under third_party/ for these vendors",
+                   false));
 
-    remove_vendor_completely(config, vname);
+    for (const auto& vname : vnames) remove_vendor_completely(config, vname);
     validate_config(config);
     save_project(root, config, local_config(root), false, dry_run);
-    if (delete_files && has_copied_dir) {
-        if (dry_run) {
-            std::cout << "[dry-run] remove third_party/" << vname << "/\n";
-        } else {
-            fs::remove_all(copied_dir);
-            std::cout << "remove third_party/" << vname << "/\n";
+    if (delete_files) {
+        for (const auto& vname : copied_dirs) {
+            const fs::path copied_dir = root / "third_party" / vname;
+            if (dry_run) {
+                std::cout << "[dry-run] remove third_party/" << vname << "/\n";
+            } else {
+                fs::remove_all(copied_dir);
+                std::cout << "remove third_party/" << vname << "/\n";
+            }
         }
     }
 }

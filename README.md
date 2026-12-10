@@ -295,10 +295,12 @@ cmint add class RingBuffer --kit cache --template-params "typename T, std::size_
 cmint edit class Request --name HttpRequest --yes            # Renames files, include guards, symbol & references
 cmint edit class HttpRequest --template --yes                # Convert class between template and non-template
 
-# Files (.hxx/.cxx/.tpp/.inl/.ipp) & IDE drift synchronization
-cmint add file parser.cxx --target network --yes
+# Files (.hxx/.cxx/.tpp/.inl/.ipp), batch add/remove, --force removal & IDE drift sync
+cmint add file parser.cxx lexer.cxx token.hxx --target network --yes  # Batch add (space- or comma-separated)
 cmint add file detail.inl --target protocol --yes
 cmint edit file parser --name token_parser.cxx --yes         # Rewrites direct #includes automatically
+cmint remove file token_parser.cxx lexer.cxx --yes           # Batch remove (atomic; lists referencing file:line if blocked)
+cmint remove file token.hxx --force --yes                    # Force remove even when other sources still #include it
 cmint status                                                 # Detect untracked/missing files & unlinked deps
 cmint status --sync                                          # Register IDE-created files & prune deleted ones
 ```
@@ -454,13 +456,13 @@ cmint format --check && cmint lint && cmint test
 | **vcpkg Dependencies (`deps`)** | `cmint deps list` | UML ASCII vcpkg dependency graph (`--filter`/`--target`/`--kit`/`--json`) |
 | | `cmint deps add [port]` | Interactive add with target/kit & visibility, auto-install & build |
 | | `cmint deps edit [port]` | Interactive UML dependency editor |
-| | `cmint deps remove [port]` | Remove vcpkg package and unlink all targets/kits |
+| | `cmint deps remove [port...]` | Remove one or more vcpkg packages and unlink all targets/kits |
 | | `cmint baseline [dir]` | Pin local vcpkg HEAD into `vcpkg.json` |
 | **Local / Prebuilt (`vendor`)** | `cmint vendor list` | Show vendored libraries (`SHARED`/`STATIC`/`INTERFACE`/`CMAKE`) & links |
 | | `cmint vendor add [name]` | Interactive/CLI add for DLL/lib/so/dylib, header-only SDK, or local CMake subdir |
 | | `cmint vendor edit [name]` | Interactive/CLI edit for paths, `--cmake-target`, defines, or target/kit links |
-| | `cmint vendor remove [name]` | Remove vendor and unlink all targets/kits (`--delete-files` cleans `third_party/`) |
-| **Structure** | `cmint add\|edit\|remove\|list target\|kit\|class\|file\|test` | Manage targets, kits, classes, files, and tests |
+| | `cmint vendor remove [name...]` | Remove one or more vendors and unlink all targets/kits (`--delete-files` cleans `third_party/`) |
+| **Structure** | `cmint add\|edit\|remove\|list target\|kit\|class\|file\|test` | Manage targets, kits, classes, files, and tests (batch `add`/`remove`, `--force` remove) |
 | | `cmint tree [--target\|--kit\|--file]` | UML architecture diagram with overflow dump prompt |
 | **Build & Run** | `cmint run [target] [-- args...]` | Incremental build & run executable with arg/exit-code passthrough |
 | | `cmint build` / `test` / `configure` / `sync` | Configure, build, test, and sync `compile_commands.json` |

@@ -476,12 +476,16 @@ cmint add class HttpClient
 cmint edit class HttpClient --name Client --yes
 # Rename a registered source file (.hxx/.cxx/.tpp/.inl/.ipp) and update CMake and direct #includes.
 cmint edit file library)" + s + " --name greeting" + s + R"( --yes
-# Preview structural removals before writing changes.
+# Preview structural removals before writing changes (supports batch names and --force).
 cmint remove class Client --dry-run
+cmint remove file old_a)" + h + " old_b" + s + R"( --yes --force
 ```
 
-For scripted or AI agent use, pass `--yes`, `--dry-run`, and `--json` (structured success/error
-JSON) along with `--type STATIC|SHARED|INTERFACE|EXECUTABLE`, `--target`, `--kit`,
+For scripted or AI agent use, pass `--yes`, `--dry-run`, `--force` (on `remove`, bypasses
+dangling `#include` checks after printing referencing `file:line` locations), and `--json`
+(structured success/error JSON). Both `add` and `remove` accept multiple space- or
+comma-separated names in one atomic transaction (`target`, `kit`, `class`, `file`, `test`,
+plus `deps remove` and `vendor remove`). Options include `--type STATIC|SHARED|INTERFACE|EXECUTABLE`, `--target`, `--kit`,
 `--visibility public|internal`, `--template`, `--split-template`, `--template-params`,
 `--links`, `--scope`, `--defines`, `--add-define`, `--remove-define`, `--define-scope`,
 `--assets`, `--add-asset`, `--remove-asset`, `--pch`, `--unity-build`, `--gui`,

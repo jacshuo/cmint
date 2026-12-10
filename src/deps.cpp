@@ -756,23 +756,81 @@ void add_dep_command(const fs::path& root, const std::string& port_arg, const Js
     maybe_auto_install(root, config, true, dry_run, opts.value("noInstall", false));
 }
 
+std::vector<std::string> resolve_existing_ports(const Json& config, const std::string& query_csv, bool yes,
+                                                const std::string& title) {
+    std::vector<std::string> ports;
+    std::map<std::string, std::string> details;
+    for (const auto& dep : config.at("dependencies")) {
+        const auto port = dep.at("port").get<std::string>();
+        ports.push_back(port);
+        const auto linked = linked_targets_for_dep(config, dep);
+        const auto pkg = dep.at("package").get<std::string>();
+        std::string info = pkg.empty() ? "[manifest-only]" : "[" + join_json_csv(dep.at("targets")) + "]";
+        if (!linked.empty()) info += " -> " + join_csv(linked);
+        details[port] = info;
+    }
+    if (ports.empty()) {
+        if (!query_csv.empty())
+            throw std::runtime_error("Dependency not found: " + query_csv + " (no dependencies installed in this project).");
+        throw std::runtime_error("No dependencies installed in this project. Run 'cmint deps add <port>' first.");
+    }
+    const auto reject_clear = [](const std::string& v) {
+        require(v != "-", "Select at least one dependency, or press q to cancel");
+    };
+    if (query_csv.empty()) {
+        require(!yes, "Supply a port name with --yes, or omit --yes to select interactively.");
+        return split(pick(ports, title, "", "", true, reject_clear, details), ',');
+    }
+    std::vector<std::string> resolved;
+    std::set<std::string> seen;
+    for (const auto& raw : split(query_csv, ',')) {
+        const auto q = trim(raw);
+        if (q.empty()) continue;
+        const auto exact = std::find(ports.begin(), ports.end(), q);
+        std::vector<std::string> picked;
+        if (exact != ports.end()) {
+            picked.push_back(*exact);
+        } else {
+            const auto matches = matching(ports, q, true);
+            if (matches.size() == 1) picked.push_back(matches.front());
+            else if (yes) {
+                require(!matches.empty(), "Dependency not found: " + q);
+                throw std::runtime_error("Ambiguous dependency: " + q + ". Omit --yes to select interactively.");
+            } else {
+                picked = split(pick(ports, title, q, "", true, reject_clear, details), ',');
+            }
+        }
+        for (const auto& p : picked)
+            if (seen.insert(p).second) resolved.push_back(p);
+    }
+    return resolved;
+}
+
 void remove_dep_command(const fs::path& root, const std::string& port_arg, const Json& opts,
                         bool yes, bool dry_run) {
     auto config = project_config(root);
     if (port_arg.empty() && !yes) {
         std::cout << render_dependency_graph(config);
     }
-    const auto port = resolve_existing_port(config, port_arg, yes, "Select dependency to remove");
-    const auto* dep = find_dep(config, port);
-    require(dep != nullptr, "Dependency not found: " + port);
+    const auto ports = resolve_existing_ports(config, port_arg, yes, "Select dependency(s) to remove");
+    for (const auto& port : ports) {
+        const auto* dep = find_dep(config, port);
+        require(dep != nullptr, "Dependency not found: " + port);
+    }
     if (!yes) {
         std::cout << '\n' << terminal::color(terminal::heading) << "Will remove dependency"
-                  << terminal::color(terminal::reset) << '\n'
-                  << render_single_dep_tree(config, *dep, "  ");
-        if (!confirm("Remove '" + port + "' and unlink it from all targets/kits", false))
+                  << (ports.size() > 1 ? "s" : "")
+                  << terminal::color(terminal::reset) << '\n';
+        for (const auto& port : ports)
+            std::cout << render_single_dep_tree(config, *find_dep(config, port), "  ");
+        const auto label = ports.size() == 1
+            ? "Remove '" + ports.front() + "' and unlink it from all targets/kits"
+            : "Remove " + std::to_string(ports.size()) + " dependencies (" + join_csv(ports) +
+                  ") and unlink them from all targets/kits";
+        if (!confirm(label, false))
             throw InputCancelled("Cancelled; project unchanged");
     }
-    remove_dep_completely(config, port);
+    for (const auto& port : ports) remove_dep_completely(config, port);
     validate_config(config);
     save_project(root, config, local_config(root), false, dry_run);
     maybe_auto_install(root, config, false, dry_run, opts.value("noInstall", false));

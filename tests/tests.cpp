@@ -351,12 +351,22 @@ void structure(const fs::path& root) {
     write(root / "tests/smoke.cpp", "#include <demo/only_test.hpp>\n" + smoke);
     const auto before_removal = read_text(root / ".cmint/state.json");
     rejects([&] { command("remove", "file", "include/demo/only_test.hpp"); },
-            "Source still includes a file being removed: tests/smoke.cpp");
+            "Source still includes a file being removed: tests/smoke.cpp:1 (#include <demo/only_test.hpp> -> include/demo/only_test.hpp)");
     check(fs::exists(root / "include/demo/only_test.hpp") &&
           read_text(root / ".cmint/state.json") == before_removal,
           "Rejected test-header removal must preserve both source and registry");
+    // Multi-file references list all referencing files and suggest --force; --force removes anyway.
+    const auto greeting_before = read_text(root / "src/greeting.cpp");
+    write(root / "src/greeting.cpp", "#include <demo/only_test.hpp>\n" + greeting_before);
+    rejects([&] { command("remove", "file", "include/demo/only_test.hpp"); },
+            "--force");
+    command("remove", "file", "include/demo/only_test.hpp", {{"force", true}});
+    check(!fs::exists(root / "include/demo/only_test.hpp"),
+          "Force removal must delete the file even when other sources still include it");
+    check(read_text(root / "tests/smoke.cpp").find("#include <demo/only_test.hpp>") != std::string::npos,
+          "Force removal must leave user-owned referencing sources untouched");
+    write(root / "src/greeting.cpp", greeting_before);
     write(root / "tests/smoke.cpp", smoke);
-    command("remove", "file", "include/demo/only_test.hpp");
 }
 
 void compile_database(const fs::path& root) {

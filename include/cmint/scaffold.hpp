@@ -89,6 +89,9 @@ void reconcile_structure(Json& config);
 void structure_command(const fs::path& root, const std::string& action,
                        const std::string& entity, const std::string& name,
                        const Json& options, bool yes, bool dry_run);
+void structure_command(const fs::path& root, const std::string& action,
+                       const std::string& entity, const std::vector<std::string>& names,
+                       const Json& options, bool yes, bool dry_run);
 void status_command(const fs::path& root, bool sync, bool yes, bool dry_run, bool json_output);
 void deps_command(const fs::path& root, const std::string& action,
                   const std::string& port, const Json& options,

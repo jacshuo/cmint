@@ -413,6 +413,22 @@ bool template_choice(const Json& opts, bool yes, bool fallback = false) {
 
 std::string default_target(const Json& c) { return c.at("targets").at(0).at("name"); }
 
+std::vector<std::string> expand_batch_names(const std::vector<std::string>& raw) {
+    std::vector<std::string> result;
+    std::set<std::string> seen;
+    for (const auto& entry : raw) {
+        for (const auto& token : split(entry, ',')) {
+            const auto item = trim(token);
+            if (!item.empty() && seen.insert(item).second) result.push_back(item);
+        }
+    }
+    return result;
+}
+
+void reject_clear_selection(const std::string& value) {
+    require(value != "-", "Select at least one item, or press q to cancel");
+}
+
 std::string resolve_file(const Json& c, const std::string& query, bool yes) {
     std::vector<std::string> paths;
     for (const auto& file : c.at("files")) paths.push_back(file.at("path"));
@@ -429,6 +445,35 @@ std::string resolve_file(const Json& c, const std::string& query, bool yes) {
         require(!yes, "Supply a filename with --yes, or omit --yes to browse");
     }
     return pick(paths, "Select a registered file", query);
+}
+
+std::vector<std::string> resolve_files(const Json& c, const std::vector<std::string>& queries, bool yes) {
+    std::vector<std::string> paths;
+    for (const auto& file : c.at("files")) paths.push_back(file.at("path"));
+    std::sort(paths.begin(), paths.end());
+    if (queries.empty()) {
+        require(!yes, "Supply a filename with --yes, or omit --yes to browse");
+        return expand_batch_names({pick(paths, "Select registered file(s)", "", "", true, reject_clear_selection)});
+    }
+    std::vector<std::string> resolved;
+    std::set<std::string> seen;
+    for (const auto& query : queries) {
+        const auto matches = matching(paths, query, true);
+        std::vector<std::string> picked;
+        if (matches.size() == 1) {
+            picked.push_back(matches.front());
+        } else if (yes) {
+            require(!matches.empty(), "No registered file matches: " + query);
+            throw std::runtime_error("Ambiguous filename: " + query +
+                                     ". Omit --yes to select a match, or narrow the filename.");
+        } else {
+            picked = expand_batch_names(
+                {pick(paths, "Select registered file(s)", query, "", true, reject_clear_selection)});
+        }
+        for (const auto& p : picked)
+            if (seen.insert(p).second) resolved.push_back(p);
+    }
+    return resolved;
 }
 
 std::vector<std::string> source_files(const fs::path& root, const Json& owner) {
@@ -633,11 +678,7 @@ std::string change_class_export(const std::string& text, const Json& cls, const 
     return result;
 }
 
-// Only direct, single-line includes are rewritten. Resolution uses each file's
-// directory and its target's include search paths, not a global basename match.
-std::string rewrite_includes(const Json& old, const Json& current, const Json& file,
-                             const std::string& new_path, const std::string& text,
-                             const std::map<std::string, std::string>& moves) {
+std::vector<std::string> include_search_roots(const Json& old, const Json& file) {
     const auto& t = target(old, file.at("target"));
     std::vector<std::string> roots{prefix(t) + "include", prefix(t) + "src", prefix(t) + "src/internal"};
     std::set<std::string> seen;
@@ -652,6 +693,82 @@ std::string rewrite_includes(const Json& old, const Json& current, const Json& f
         }
     };
     add_includes(t);
+    return roots;
+}
+
+struct IncludeReference {
+    std::string source_path;
+    std::size_t line_number{};
+    std::string directive;
+    std::string removed_path;
+};
+
+std::string trim_line_text(std::string text) {
+    while (!text.empty() && (text.back() == '\r' || text.back() == ' ' || text.back() == '\t')) text.pop_back();
+    const auto start = text.find_first_not_of(" \t");
+    return start == std::string::npos ? std::string{} : text.substr(start);
+}
+
+std::vector<IncludeReference> find_removed_include_references(
+    const Json& old, const Json& file, const std::string& path, const std::string& text,
+    const std::map<std::string, std::string>& deleted) {
+    const auto roots = include_search_roots(old, file);
+    const std::regex directive(R"(^([ \t]*#[ \t]*include[ \t]*)([<"])([^">]+)([">])(.*)$)");
+    const std::regex visible_include("^[ \t]*#[ \t]*include\\b");
+    std::istringstream input(text);
+    std::istringstream mask(rename_identifier(text, "", "", true));
+    std::string line;
+    std::size_t line_number = 0;
+    std::vector<IncludeReference> refs;
+    while (std::getline(input, line)) {
+        ++line_number;
+        std::string visible;
+        std::getline(mask, visible);
+        std::smatch match;
+        if (std::regex_search(visible, visible_include) && std::regex_match(line, match, directive)) {
+            std::vector<std::string> candidates;
+            if (match[2] == "\"")
+                candidates.push_back(
+                    (fs::path(file.at("path").get<std::string>()).parent_path() / match[3].str())
+                        .lexically_normal()
+                        .generic_string());
+            for (const auto& root : roots)
+                candidates.push_back((fs::path(root) / match[3].str()).lexically_normal().generic_string());
+            for (const auto& candidate : candidates) {
+                auto found = std::find_if(old.at("files").begin(), old.at("files").end(),
+                                          [&](const Json& entry) { return entry.at("path") == candidate; });
+                if (found == old.at("files").end()) continue;
+                if (deleted.contains(candidate))
+                    refs.push_back({path, line_number, trim_line_text(line), candidate});
+                break;
+            }
+        }
+    }
+    return refs;
+}
+
+std::string format_removed_include_references(const std::vector<IncludeReference>& refs) {
+    if (refs.size() == 1) {
+        const auto& r = refs.front();
+        return "Source still includes a file being removed: " + r.source_path + ":" +
+               std::to_string(r.line_number) + " (" + r.directive + " -> " + r.removed_path +
+               "). Update these references first, or pass --force to remove anyway.";
+    }
+    std::string message = "Source still includes a file being removed:\n";
+    for (const auto& r : refs) {
+        message += "  - " + r.source_path + ":" + std::to_string(r.line_number) + ": " +
+                   r.directive + " -> " + r.removed_path + "\n";
+    }
+    message += "Update these references first, or pass --force to remove anyway.";
+    return message;
+}
+
+// Only direct, single-line includes are rewritten. Resolution uses each file's
+// directory and its target's include search paths, not a global basename match.
+std::string rewrite_includes(const Json& old, const Json& current, const Json& file,
+                             const std::string& new_path, const std::string& text,
+                             const std::map<std::string, std::string>& moves) {
+    const auto roots = include_search_roots(old, file);
     const std::regex directive(R"(^([ \t]*#[ \t]*include[ \t]*)([<"])([^">]+)([">])(.*)$)");
     std::istringstream input(text);
     std::istringstream mask(rename_identifier(text, "", "", true));
@@ -1658,8 +1775,10 @@ struct StructurePlan {
 };
 
 StructurePlan prepare_structure(const fs::path& root, const Json& old, const std::string& action,
-                                const std::string& entity, const std::string& name,
+                                const std::string& entity, const std::vector<std::string>& names,
                                 const Json& opts, bool yes, bool dry_run) {
+    const std::string name = names.empty() ? std::string{} : names.front();
+    const bool batch = names.size() > 1;
     auto c = old;
     for (const auto& f : old.at("files")) project_path(root, f.at("path"));
     FileChanges changes;
@@ -1669,6 +1788,7 @@ StructurePlan prepare_structure(const fs::path& root, const Json& old, const std
     std::string edited_kit = name;
     auto reserve = [&](const std::string& p, const std::string& text) {
         require(!fs::exists(project_path(root, p)), "Destination already exists: " + p);
+        require(!changes.contains(p), "Duplicate file in batch: " + p);
         changes[p] = text;
         expected_sources[p] = std::nullopt;
     };
@@ -1728,10 +1848,10 @@ StructurePlan prepare_structure(const fs::path& root, const Json& old, const std
                 subject.at("kind") == "EXECUTABLE" ? std::vector<std::string>{"unit", "command"} :
                                                         std::vector<std::string>{"unit"});
             require(kind == "unit" || kind == "command", "Test type must be unit or command");
-            c["testCases"].push_back(test_case(name, owner, kind == "unit" ? name : ""));
+            std::string detected_fw = "plain";
+            std::string detected_target;
+            std::string framework = "plain";
             if (kind == "unit") {
-                std::string detected_fw = "plain";
-                std::string detected_target;
                 for (const auto& dep : c.at("dependencies")) {
                     const auto port = to_lower_copy(dep.at("port").get<std::string>());
                     for (const auto& imp : dep.at("targets")) {
@@ -1745,7 +1865,6 @@ StructurePlan prepare_structure(const fs::path& root, const Json& old, const std
                         }
                     }
                 }
-                std::string framework = "plain";
                 if (opts.contains("framework")) {
                     framework = to_lower_copy(opts.at("framework").get<std::string>());
                 } else if (!yes && opts.empty()) {
@@ -1757,93 +1876,137 @@ StructurePlan prepare_structure(const fs::path& root, const Json& old, const std
                 }
                 require(framework == "plain" || framework == "catch2" || framework == "gtest",
                         "Test framework must be plain, catch2 or gtest");
-
+            }
+            const auto base_links = [&] {
                 auto links = Json::array();
-                if (subject.at("kind") != "EXECUTABLE") links.push_back(owner);
-                if (framework == "catch2" && detected_fw == "catch2" && !detected_target.empty())
-                    links.push_back(detected_target);
-                else if (framework == "gtest" && detected_fw == "gtest" && !detected_target.empty())
-                    links.push_back(detected_target);
-
-                auto runner = make_target(name, "EXECUTABLE",
-                    c.at("namespace").get<std::string>() + "::tests::" + identifier(name),
-                    "tests/" + name, links);
-                runner["test"] = true;
-                c["targets"].push_back(runner);
-                const auto path = "tests/" + name + "/src/main" + source_extension(c);
-                add_file(c, path, name);
-                if (framework == "catch2") {
-                    reserve(path, owned_source_banner() +
-                                      "#include <catch2/catch_test_macros.hpp>\n\n"
-                                      "TEST_CASE(\"" + name + " basic check\", \"[" + name + "]\") {\n"
-                                      "    REQUIRE(1 + 1 == 2);\n"
-                                      "}\n");
-                } else if (framework == "gtest") {
-                    reserve(path, owned_source_banner() +
-                                      "#include <gtest/gtest.h>\n\n"
-                                      "TEST(" + identifier(name) + ", BasicCheck) {\n"
-                                      "    EXPECT_EQ(1 + 1, 2);\n"
-                                      "}\n");
-                } else {
-                    reserve(path, owned_source_banner() + "int main() {\n    return 0;\n}\n");
+                if (kind == "unit") {
+                    if (subject.at("kind") != "EXECUTABLE") links.push_back(owner);
+                    if (framework == "catch2" && detected_fw == "catch2" && !detected_target.empty())
+                        links.push_back(detected_target);
+                    else if (framework == "gtest" && detected_fw == "gtest" && !detected_target.empty())
+                        links.push_back(detected_target);
+                }
+                return links;
+            }();
+            for (const auto& test_name : names) {
+                c["testCases"].push_back(test_case(test_name, owner, kind == "unit" ? test_name : ""));
+                if (kind == "unit") {
+                    auto runner = make_target(test_name, "EXECUTABLE",
+                        c.at("namespace").get<std::string>() + "::tests::" + identifier(test_name),
+                        "tests/" + test_name, base_links);
+                    runner["test"] = true;
+                    c["targets"].push_back(runner);
+                    const auto path = "tests/" + test_name + "/src/main" + source_extension(c);
+                    add_file(c, path, test_name);
+                    if (framework == "catch2") {
+                        reserve(path, owned_source_banner() +
+                                          "#include <catch2/catch_test_macros.hpp>\n\n"
+                                          "TEST_CASE(\"" + test_name + " basic check\", \"[" + test_name + "]\") {\n"
+                                          "    REQUIRE(1 + 1 == 2);\n"
+                                          "}\n");
+                    } else if (framework == "gtest") {
+                        reserve(path, owned_source_banner() +
+                                          "#include <gtest/gtest.h>\n\n"
+                                          "TEST(" + identifier(test_name) + ", BasicCheck) {\n"
+                                          "    EXPECT_EQ(1 + 1, 2);\n"
+                                          "}\n");
+                    } else {
+                        reserve(path, owned_source_banner() + "int main() {\n    return 0;\n}\n");
+                    }
                 }
             }
             c["tests"] = true;
-        }
-        auto& test = find(c["testCases"], "name", name);
-        if (action == "remove") {
-            const auto runner = test.at("runner").get<std::string>();
-            if (!runner.empty()) {
-                erase_files([&](const Json& f) { return f.at("target") == runner; });
-                for (const auto* group : {"targets", "kits", "classes"}) {
-                    auto& entries = c[group];
-                    const auto key = std::string(group) == "targets" ? "name" : "target";
-                    entries.erase(std::remove_if(entries.begin(), entries.end(),
-                        [&](const Json& entry) { return entry.at(key) == runner; }), entries.end());
+            auto& first_test = find(c["testCases"], "name", names.front());
+            const auto enabled = choose(opts, "enabled", "Enable test",
+                first_test.at("enabled") == true ? "true" : "false", yes, {"true", "false"});
+            require(enabled == "true" || enabled == "false", "Enabled must be true or false");
+            const auto timeout = choose(opts, "timeout", "Timeout in seconds",
+                std::to_string(first_test.at("timeout").get<int>()), yes, {}, [](const std::string& value) {
+                    require(std::regex_match(value, std::regex("[0-9]{1,5}")) &&
+                                std::stoi(value) >= 1 && std::stoi(value) <= 86400,
+                            "Test timeout must be 1..86400 seconds");
+                });
+            const auto arguments = choose(opts, "args", "Arguments (JSON string array)",
+                first_test.at("arguments").dump(), yes, {}, [](const std::string& value) {
+                    const auto parsed = Json::parse(value, nullptr, false);
+                    require(parsed.is_array() && std::all_of(parsed.begin(), parsed.end(),
+                                [](const Json& item) { return item.is_string(); }),
+                            "Test arguments must be a JSON string array");
+                });
+            const auto parsed_args = Json::parse(arguments);
+            if (kind == "unit") {
+                select_links(c, names.front(), opts, yes);
+            } else {
+                require(!opts.contains("links"), "Command tests use their executable's dependencies; no --links");
+            }
+            const auto shared_links = kind == "unit" ? find(c["targets"], "name", names.front()).at("links") : Json::array();
+            const auto shared_link_scopes = kind == "unit" ? find(c["targets"], "name", names.front()).at("linkScopes") : Json::object();
+            for (const auto& test_name : names) {
+                auto& tc = find(c["testCases"], "name", test_name);
+                tc["enabled"] = enabled == "true";
+                tc["timeout"] = std::stoi(timeout);
+                tc["arguments"] = parsed_args;
+                if (kind == "unit" && test_name != names.front()) {
+                    auto& runner_target = find(c["targets"], "name", test_name);
+                    runner_target["links"] = shared_links;
+                    runner_target["linkScopes"] = shared_link_scopes;
                 }
             }
-            auto& cases = c["testCases"];
-            cases.erase(std::remove_if(cases.begin(), cases.end(),
-                [&](const Json& entry) { return entry.at("name") == name; }), cases.end());
+        } else if (action == "remove") {
+            for (const auto& test_name : names) {
+                auto& test = find(c["testCases"], "name", test_name);
+                const auto runner = test.at("runner").get<std::string>();
+                if (!runner.empty()) {
+                    erase_files([&](const Json& f) { return f.at("target") == runner; });
+                    for (const auto* group : {"targets", "kits", "classes"}) {
+                        auto& entries = c[group];
+                        const auto key = std::string(group) == "targets" ? "name" : "target";
+                        entries.erase(std::remove_if(entries.begin(), entries.end(),
+                            [&](const Json& entry) { return entry.at(key) == runner; }), entries.end());
+                    }
+                }
+                auto& cases = c["testCases"];
+                cases.erase(std::remove_if(cases.begin(), cases.end(),
+                    [&](const Json& entry) { return entry.at("name") == test_name; }), cases.end());
+            }
         } else {
+            auto& test = find(c["testCases"], "name", name);
             auto runner = test.at("runner").get<std::string>();
             require(!opts.contains("type") || test.at("type") == opts.at("type"),
                     "Changing test type requires a new test");
-            if (action == "edit") {
-                std::vector<std::string> subjects;
-                for (const auto& t : c.at("targets"))
-                    if (!t.value("test", false) &&
-                        (test.at("type") == "unit" || t.at("kind") == "EXECUTABLE"))
-                        subjects.push_back(t.at("name"));
-                const auto owner = choose(opts, "target", "Tested target", test.at("target"), yes, subjects);
-                const auto before = test.at("target").get<std::string>();
-                test["target"] = owner;
-                if (!runner.empty() && before != owner) {
+            std::vector<std::string> subjects;
+            for (const auto& t : c.at("targets"))
+                if (!t.value("test", false) &&
+                    (test.at("type") == "unit" || t.at("kind") == "EXECUTABLE"))
+                    subjects.push_back(t.at("name"));
+            const auto owner = choose(opts, "target", "Tested target", test.at("target"), yes, subjects);
+            const auto before = test.at("target").get<std::string>();
+            test["target"] = owner;
+            if (!runner.empty() && before != owner) {
+                auto& t = find(c["targets"], "name", runner);
+                auto& links = t["links"];
+                links.erase(std::remove(links.begin(), links.end(), before), links.end());
+                t["linkScopes"].erase(before);
+                if (target(c, owner).at("kind") != "EXECUTABLE" &&
+                    std::find(t["links"].begin(), t["links"].end(), owner) == t["links"].end())
+                    t["links"].push_back(owner);
+            }
+            const auto renamed = choose(opts, "name", "Test name", name, yes);
+            if (renamed != name) {
+                test["name"] = renamed;
+                if (!runner.empty()) {
                     auto& t = find(c["targets"], "name", runner);
-                    auto& links = t["links"];
-                    links.erase(std::remove(links.begin(), links.end(), before), links.end());
-                    t["linkScopes"].erase(before);
-                    if (target(c, owner).at("kind") != "EXECUTABLE" &&
-                        std::find(t["links"].begin(), t["links"].end(), owner) == t["links"].end())
-                        t["links"].push_back(owner);
-                }
-                const auto renamed = choose(opts, "name", "Test name", name, yes);
-                if (renamed != name) {
-                    test["name"] = renamed;
-                    if (!runner.empty()) {
-                        auto& t = find(c["targets"], "name", runner);
-                        const auto before_root = prefix(t);
-                        const auto after_root = "tests/" + renamed + "/";
-                        t["root"] = "tests/" + renamed;
-                        for (const auto& f : old.at("files")) {
-                            if (f.at("target") != runner) continue;
-                            const auto path = f.at("path").get<std::string>();
-                            move(path, after_root + (path.starts_with(before_root) ?
-                                path.substr(before_root.size()) : "src/" + fs::path(path).filename().generic_string()));
-                        }
-                        rename_target(runner, renamed);
-                        runner = renamed;
+                    const auto before_root = prefix(t);
+                    const auto after_root = "tests/" + renamed + "/";
+                    t["root"] = "tests/" + renamed;
+                    for (const auto& f : old.at("files")) {
+                        if (f.at("target") != runner) continue;
+                        const auto path = f.at("path").get<std::string>();
+                        move(path, after_root + (path.starts_with(before_root) ?
+                            path.substr(before_root.size()) : "src/" + fs::path(path).filename().generic_string()));
                     }
+                    rename_target(runner, renamed);
+                    runner = renamed;
                 }
             }
             const auto enabled = choose(opts, "enabled", "Enable test", test.at("enabled") == true ? "true" : "false",
@@ -1866,7 +2029,7 @@ StructurePlan prepare_structure(const fs::path& root, const Json& old, const std
                 });
             test["arguments"] = Json::parse(arguments);
             if (!runner.empty()) {
-                if (action == "add" || opts.contains("links") || !yes) select_links(c, runner, opts, yes);
+                if (opts.contains("links") || !yes) select_links(c, runner, opts, yes);
             } else {
                 require(!opts.contains("links"), "Command tests use their executable's dependencies; no --links");
             }
@@ -2235,152 +2398,188 @@ StructurePlan prepare_structure(const fs::path& root, const Json& old, const std
             else t["assets"] = split(next_assets, ',');
         };
         if (action == "add") {
+            require(!batch || !opts.contains("namespace"),
+                    "Cannot use --namespace when adding multiple targets; each target uses its own default namespace");
             const auto kind = choose(opts, "type", "Target type", "STATIC", yes,
                                      {"STATIC", "SHARED", "INTERFACE", "EXECUTABLE"});
             const bool library = kind != "EXECUTABLE";
             const bool header_only = kind == "INTERFACE";
-            const auto ns = choose(opts, "namespace", "C++ namespace",
-                                   c.at("namespace").get<std::string>() + "::" + identifier(name), yes);
-            const auto dir = std::string(library ? "libraries/" : "apps/") + name;
-            c["targets"].push_back(make_target(name, kind, ns, dir));
-            if (header_only) {
-                const auto& t = c["targets"].back();
-                const auto header = dir + "/include/" + include_prefix(t) + "/library" + header_extension(c);
-                add_file(c, header, name, "public");
-                reserve(header, guarded_header(c, header, "namespace " + ns + " {\ninline void initialize() {}\n}\n"));
-            } else {
-                const auto path = dir + "/src/" + (library ? "library" : "main") + source_extension(c);
-                add_file(c, path, name);
-                if (library) {
+            for (const auto& tname : names) {
+                const auto default_ns = c.at("namespace").get<std::string>() + "::" + identifier(tname);
+                const auto ns = batch ? default_ns : choose(opts, "namespace", "C++ namespace", default_ns, yes);
+                const auto dir = std::string(library ? "libraries/" : "apps/") + tname;
+                c["targets"].push_back(make_target(tname, kind, ns, dir));
+                if (header_only) {
                     const auto& t = c["targets"].back();
                     const auto header = dir + "/include/" + include_prefix(t) + "/library" + header_extension(c);
-                    add_file(c, header, name, "public");
-                    reserve(header,
-                            guarded_header(c, header, "#include <" + include_prefix(t) + "/export" + header_extension(c) + ">\n\nnamespace " + ns +
-                                                " {\n" + export_macro(t) + " void initialize();\n}\n"));
-                    reserve(path, owned_source_banner() + "#include <" + include_prefix(t) +
-                                      "/library" + header_extension(c) + ">\n\nnamespace " + ns + " {\nvoid initialize() {}\n}\n");
-                } else
-                    reserve(path, owned_source_banner() + "int main() {\n    return 0;\n}\n");
+                    add_file(c, header, tname, "public");
+                    reserve(header, guarded_header(c, header, "namespace " + ns + " {\ninline void initialize() {}\n}\n"));
+                } else {
+                    const auto path = dir + "/src/" + (library ? "library" : "main") + source_extension(c);
+                    add_file(c, path, tname);
+                    if (library) {
+                        const auto& t = c["targets"].back();
+                        const auto header = dir + "/include/" + include_prefix(t) + "/library" + header_extension(c);
+                        add_file(c, header, tname, "public");
+                        reserve(header,
+                                guarded_header(c, header, "#include <" + include_prefix(t) + "/export" + header_extension(c) + ">\n\nnamespace " + ns +
+                                                    " {\n" + export_macro(t) + " void initialize();\n}\n"));
+                        reserve(path, owned_source_banner() + "#include <" + include_prefix(t) +
+                                          "/library" + header_extension(c) + ">\n\nnamespace " + ns + " {\nvoid initialize() {}\n}\n");
+                    } else
+                        reserve(path, owned_source_banner() + "int main() {\n    return 0;\n}\n");
+                }
             }
             update_apps(c);
-            select_links(c, name, opts, yes);
+            select_links(c, names.front(), opts, yes);
+            auto& first = find(c["targets"], "name", names.front());
             if (opts.contains("scope"))
-                for (const auto& link : c["targets"].back().at("links"))
-                    c["targets"].back()["linkScopes"][link.get<std::string>()] = opts.at("scope");
-            apply_target_flags(c["targets"].back());
+                for (const auto& link : first.at("links"))
+                    first["linkScopes"][link.get<std::string>()] = opts.at("scope");
+            apply_target_flags(first);
             if (!yes && opts.empty() && confirm("Configure compile macros (defines)", false))
-                manage_defines_interactive(c["targets"].back());
+                manage_defines_interactive(first);
             if (!yes && opts.empty() &&
                 confirm("Configure advanced build options (assets, PCH, Unity Build, GUI, compile/link flags)", false))
-                manage_advanced_target_options_interactive(c["targets"].back());
-        } else {
-            auto& t = find(c["targets"], "name", name);
-            require(!t.value("test", false), "Use edit/remove test to manage a test runner");
-            const bool library = t.at("kind") != "EXECUTABLE";
-            if (action == "edit") {
-                const auto renamed = choose(opts, "name", "Target name", name, yes);
-                const auto next_ns = choose(opts, "namespace", "C++ namespace", t.at("namespace"), yes);
-                if (next_ns != t.at("namespace").get<std::string>()) {
-                    old_class = t.at("namespace");
-                    new_class = next_ns;
-                    t["namespace"] = next_ns;
-                    for (auto& k : c["kits"]) {
-                        const auto ns = k.at("namespace").get<std::string>();
-                        if (k.at("target") == name && ns.starts_with(old_class + "::"))
-                            k["namespace"] = new_class + ns.substr(old_class.size());
+                manage_advanced_target_options_interactive(first);
+            if (batch) {
+                const Json shared_template = find(c["targets"], "name", names.front());
+                for (std::size_t i = 1; i < names.size(); ++i) {
+                    auto& t = find(c["targets"], "name", names[i]);
+                    for (const auto* field : {"links", "linkScopes", "defines", "defineScopes", "systemLibs",
+                                              "warningsAsErrors", "pch", "unityBuild", "gui", "exceptions",
+                                              "rtti", "compileOptions", "linkOptions", "assets"}) {
+                        if (shared_template.contains(field)) t[field] = shared_template.at(field);
+                        else t.erase(field);
                     }
                 }
-                if (library) {
-                    if (t.at("kind") == "INTERFACE") {
-                        require(!opts.contains("type") || opts.at("type") == "INTERFACE",
-                                "INTERFACE library conversion requires a new target");
-                    } else {
-                        t["kind"] = choose(opts, "type", "Library type", t.at("kind"), yes, {"STATIC", "SHARED"});
-                        require(t.at("kind") != "EXECUTABLE", "Library/executable conversion requires moving "
-                                                              "business entry code; create a new target");
-                    }
-                } else
-                    require(!opts.contains("type") || opts.at("type") == "EXECUTABLE",
-                            "Executable/library conversion requires a new target");
-                if (opts.contains("links") || !yes) {
-                    select_links(c, name, opts, yes);
-                }
-                if (opts.contains("scope") && !opts.contains("defines") && !opts.contains("addDefine") &&
-                    !opts.contains("defineScope"))
-                    for (const auto& link : t.at("links"))
-                        t["linkScopes"][link.get<std::string>()] = opts.at("scope");
-                apply_target_flags(t);
-                if (!yes && opts.empty() && confirm("Manage compile macros (defines)", false))
-                    manage_defines_interactive(t);
-                if (!yes && opts.empty() &&
-                    confirm("Configure advanced build options (assets, PCH, Unity Build, GUI, compile/link flags)", false))
-                    manage_advanced_target_options_interactive(t);
-                if (renamed != name) {
-                    rename_target(name, renamed);
-                }
-                if (t.at("root") == "" && library && t.at("kind") != "INTERFACE") c["libraryType"] = t.at("kind");
-            } else {
+            }
+        } else if (action == "remove") {
+            std::set<std::string> removing(names.begin(), names.end());
+            for (const auto& tname : names) {
+                auto& t = find(c["targets"], "name", tname);
+                require(!t.value("test", false), "Use edit/remove test to manage a test runner");
                 for (const auto& test : c.value("testCases", Json::array()))
-                    require(test.at("target") != name, "Target still has test " +
+                    require(test.at("target") != tname, "Target still has test " +
                             test.at("name").get<std::string>() + "; remove or retarget the test first");
-                for (const auto& other : c.at("targets"))
+                for (const auto& other : c.at("targets")) {
+                    if (removing.contains(other.at("name").get<std::string>())) continue;
                     for (const auto& link : other.at("links"))
-                        require(link != name, "Library is still linked by " +
+                        require(link != tname, "Library is still linked by " +
                                                   other.at("name").get<std::string>() +
                                                   "; edit its --links first");
-                erase_files([&](const Json& f) { return f.at("target") == name; });
+                }
+            }
+            for (const auto& tname : names) {
+                erase_files([&](const Json& f) { return f.at("target") == tname; });
                 for (const auto* group : {"targets", "kits", "classes"}) {
                     auto& entries = c[group];
                     const auto key = std::string(group) == "targets" ? "name" : "target";
                     entries.erase(std::remove_if(entries.begin(), entries.end(),
-                                                 [&](const Json& e) { return e.at(key) == name; }),
+                                                 [&](const Json& e) { return e.at(key) == tname; }),
                                   entries.end());
                 }
             }
+        } else {
+            auto& t = find(c["targets"], "name", name);
+            require(!t.value("test", false), "Use edit/remove test to manage a test runner");
+            const bool library = t.at("kind") != "EXECUTABLE";
+            const auto renamed = choose(opts, "name", "Target name", name, yes);
+            const auto next_ns = choose(opts, "namespace", "C++ namespace", t.at("namespace"), yes);
+            if (next_ns != t.at("namespace").get<std::string>()) {
+                old_class = t.at("namespace");
+                new_class = next_ns;
+                t["namespace"] = next_ns;
+                for (auto& k : c["kits"]) {
+                    const auto ns = k.at("namespace").get<std::string>();
+                    if (k.at("target") == name && ns.starts_with(old_class + "::"))
+                        k["namespace"] = new_class + ns.substr(old_class.size());
+                }
+            }
+            if (library) {
+                if (t.at("kind") == "INTERFACE") {
+                    require(!opts.contains("type") || opts.at("type") == "INTERFACE",
+                            "INTERFACE library conversion requires a new target");
+                } else {
+                    t["kind"] = choose(opts, "type", "Library type", t.at("kind"), yes, {"STATIC", "SHARED"});
+                    require(t.at("kind") != "EXECUTABLE", "Library/executable conversion requires moving "
+                                                          "business entry code; create a new target");
+                }
+            } else
+                require(!opts.contains("type") || opts.at("type") == "EXECUTABLE",
+                        "Executable/library conversion requires a new target");
+            if (opts.contains("links") || !yes) {
+                select_links(c, name, opts, yes);
+            }
+            if (opts.contains("scope") && !opts.contains("defines") && !opts.contains("addDefine") &&
+                !opts.contains("defineScope"))
+                for (const auto& link : t.at("links"))
+                    t["linkScopes"][link.get<std::string>()] = opts.at("scope");
+            apply_target_flags(t);
+            if (!yes && opts.empty() && confirm("Manage compile macros (defines)", false))
+                manage_defines_interactive(t);
+            if (!yes && opts.empty() &&
+                confirm("Configure advanced build options (assets, PCH, Unity Build, GUI, compile/link flags)", false))
+                manage_advanced_target_options_interactive(t);
+            if (renamed != name) {
+                rename_target(name, renamed);
+            }
+            if (t.at("root") == "" && library && t.at("kind") != "INTERFACE") c["libraryType"] = t.at("kind");
         }
         update_apps(c);
     } else if (entity == "kit") {
+        std::vector<std::string> kit_targets;
         if (action == "add") {
+            require(!batch || !opts.contains("namespace"),
+                    "Cannot use --namespace when adding multiple kits; each kit uses its own default namespace");
             const auto owner = select_target(c, opts, yes);
             const auto visibility = select_visibility(c, owner, opts, yes);
-            const auto ns =
-                choose(opts, "namespace", "Kit C++ namespace",
-                       target(c, owner).at("namespace").get<std::string>() + "::" + identifier(name), yes);
             const auto& t = target(c, owner);
+            const auto single_ns = batch ? std::string{}
+                : choose(opts, "namespace", "Kit C++ namespace",
+                         t.at("namespace").get<std::string>() + "::" + identifier(names.front()), yes);
             const bool header_only_target = t.at("kind") == "INTERFACE";
             const bool templated = header_only_target ? true :
                 opts.contains("template") ? opts.at("template").get<bool>() :
                 (!yes && confirm("Template kit (header only; no implementation file)", false));
-            c["kits"].push_back({{"name", name},
-                                 {"target", owner},
-                                 {"visibility", visibility},
-                                 {"namespace", ns},
-                                 {"template", templated},
-                                 {"depends", Json::array()}});
-            const auto path = file_base(t, visibility, name) + "kit" + header_extension(c);
-            add_file(c, path, owner, visibility, name);
-            reserve(path, guarded_header(c, path, "namespace " + ns + " {\n}\n"));
-            if (!templated) {
-                const auto source = prefix(t) + "src/" + name + "/kit" + source_extension(c);
-                const auto include = fs::path(path).lexically_relative(fs::path(source).parent_path()).generic_string();
-                add_file(c, source, owner, visibility, name);
-                reserve(source, owned_source_banner() + "#include \"" + include + "\"\n\nnamespace " + ns + " {\n}\n");
+            for (const auto& kname : names) {
+                const auto ns = batch
+                    ? t.at("namespace").get<std::string>() + "::" + identifier(kname)
+                    : single_ns;
+                c["kits"].push_back({{"name", kname},
+                                     {"target", owner},
+                                     {"visibility", visibility},
+                                     {"namespace", ns},
+                                     {"template", templated},
+                                     {"depends", Json::array()}});
+                const auto path = file_base(t, visibility, kname) + "kit" + header_extension(c);
+                add_file(c, path, owner, visibility, kname);
+                reserve(path, guarded_header(c, path, "namespace " + ns + " {\n}\n"));
+                if (!templated) {
+                    const auto source = prefix(t) + "src/" + kname + "/kit" + source_extension(c);
+                    const auto include = fs::path(path).lexically_relative(fs::path(source).parent_path()).generic_string();
+                    add_file(c, source, owner, visibility, kname);
+                    reserve(source, owned_source_banner() + "#include \"" + include + "\"\n\nnamespace " + ns + " {\n}\n");
+                }
+                kit_targets.push_back(kname);
             }
-        } else {
-            auto& kit = find(c["kits"], "name", name);
-            if (action == "remove") {
-                erase_files([&](const Json& f) { return f.at("kit") == name; });
+        } else if (action == "remove") {
+            for (const auto& kname : names) {
+                (void)find(c["kits"], "name", kname);
+                erase_files([&](const Json& f) { return f.at("kit") == kname; });
                 for (const auto* group : {"kits", "classes"}) {
                     auto& entries = c[group];
                     const auto key = std::string(group) == "kits" ? "name" : "kit";
                     entries.erase(std::remove_if(entries.begin(), entries.end(),
-                                                 [&](const Json& e) { return e.at(key) == name; }),
+                                                 [&](const Json& e) { return e.at(key) == kname; }),
                                   entries.end());
                 }
-            } else {
-                const auto renamed = choose(opts, "name", "Kit name", name, yes);
-                edited_kit = renamed;
+            }
+        } else {
+            auto& kit = find(c["kits"], "name", name);
+            const auto renamed = choose(opts, "name", "Kit name", name, yes);
+            edited_kit = renamed;
+            kit_targets.push_back(renamed);
                 const auto next_ns = choose(opts, "namespace", "Kit C++ namespace", kit.at("namespace"), yes);
                 if (next_ns != kit.at("namespace").get<std::string>()) {
                     old_class = kit.at("namespace");
@@ -2424,30 +2623,32 @@ StructurePlan prepare_structure(const fs::path& root, const Json& old, const std
                 for (auto& other : c["kits"])
                     for (auto& dependency : other["depends"])
                         if (dependency == name) dependency = renamed;
-            }
         }
         if (action != "remove") {
-            const auto& kit_name = edited_kit;
-            auto& kit = find(c["kits"], "name", kit_name);
+            const auto& first_kit_name = kit_targets.front();
+            auto& kit = find(c["kits"], "name", first_kit_name);
             if (opts.contains("depends") || !yes) {
                 validate_config(c);
+                std::set<std::string> self_kits(kit_targets.begin(), kit_targets.end());
                 std::vector<std::string> choices{"-"};
                 for (const auto& other : c.at("kits"))
-                    if (other.at("name") != kit_name &&
+                    if (!self_kits.contains(other.at("name").get<std::string>()) &&
                         (other.at("target") == kit.at("target") || other.at("visibility") == "public"))
                         choices.push_back(other.at("name"));
                 const auto apply = [&](Json& next, const std::string& text) {
-                    auto& selected = find(next["kits"], "name", kit_name);
-                    selected["depends"] = text == "-" ? Json::array() : Json(split(text, ','));
-                    for (const auto& dep : selected.at("depends")) {
-                        const auto& other = find(next["kits"], "name", dep);
-                        if (other.at("target") != selected.at("target")) {
-                            auto& owner = find(next["targets"], "name", selected.at("target"));
-                            if (std::find(owner["links"].begin(), owner["links"].end(), other.at("target")) ==
-                                owner["links"].end()) {
-                                owner["links"].push_back(other.at("target"));
-                                owner["linkScopes"][other.at("target").get<std::string>()] =
-                                    selected.at("visibility") == "public" ? "PUBLIC" : "PRIVATE";
+                    for (const auto& kit_name : kit_targets) {
+                        auto& selected = find(next["kits"], "name", kit_name);
+                        selected["depends"] = text == "-" ? Json::array() : Json(split(text, ','));
+                        for (const auto& dep : selected.at("depends")) {
+                            const auto& other = find(next["kits"], "name", dep);
+                            if (other.at("target") != selected.at("target")) {
+                                auto& owner = find(next["targets"], "name", selected.at("target"));
+                                if (std::find(owner["links"].begin(), owner["links"].end(), other.at("target")) ==
+                                    owner["links"].end()) {
+                                    owner["links"].push_back(other.at("target"));
+                                    owner["linkScopes"][other.at("target").get<std::string>()] =
+                                        selected.at("visibility") == "public" ? "PUBLIC" : "PRIVATE";
+                                }
                             }
                         }
                     }
@@ -2500,68 +2701,73 @@ StructurePlan prepare_structure(const fs::path& root, const Json& old, const std
                 require(!opts.contains("templateParams"),
                         "--template-params requires a template class (--template)");
             }
-            const auto base = snake(name);
-            const auto header = file_base(t, visibility, kit) + base + header_extension(c);
-            const auto source = templated
-                ? (split_tpp ? file_base(t, visibility, kit) + base + ".tpp" : std::string())
-                : prefix(t) + "src/" + (kit.empty() ? "" : kit + "/") + base + source_extension(c);
             const auto ns = kit.empty() ? t.at("namespace").get<std::string>()
                                         : find(c["kits"], "name", kit).at("namespace").get<std::string>();
-            std::string content;
-            if (visibility == "public" && !templated)
-                content += "#include <" + include_prefix(t) + "/export" + header_extension(c) + ">\n\n";
-            content += "namespace " + ns + " {\n";
-            if (templated) content += "template <" + tparams + ">\n";
-            content += "class " + (visibility == "public" && !templated ? export_macro(t) + " " : "") + name +
-                       " {\npublic:\n    ";
-            content += name + "()" + (templated && !split_tpp ? " = default;" : ";") + "\n};\n}\n";
-            if (templated && split_tpp)
-                content += "\n#include \"" + base + ".tpp\"\n";
-            add_file(c, header, owner, visibility, kit);
-            reserve(header, guarded_header(c, header, content));
-            if (!templated) {
-                add_file(c, source, owner, visibility, kit);
-                const auto include =
-                    visibility == "public"
-                        ? include_prefix(t) + "/" + (kit.empty() ? "" : kit + "/") + base + header_extension(c)
-                        : fs::path(header)
-                              .lexically_relative(fs::path(source).parent_path())
-                              .generic_string();
-                reserve(source, owned_source_banner() + "#include " + (visibility == "public" ? "<" : "\"") +
-                                    include + (visibility == "public" ? ">\n\n" : "\"\n\n") + "namespace " +
-                                    ns + " {\n" + name + "::" + name + "() = default;\n}\n");
-            } else if (split_tpp) {
-                add_file(c, source, owner, visibility, kit);
-                const auto targs = template_arg_list(tparams);
-                const std::string tpp_body =
-                    "namespace " + ns + " {\n"
-                    "template <" + tparams + ">\n" +
-                    name + "<" + targs + ">::" + name + "() = default;\n}\n";
-                reserve(source, guarded_header(c, source, tpp_body));
+            for (const auto& cls_name : names) {
+                const auto base = snake(cls_name);
+                const auto header = file_base(t, visibility, kit) + base + header_extension(c);
+                const auto source = templated
+                    ? (split_tpp ? file_base(t, visibility, kit) + base + ".tpp" : std::string())
+                    : prefix(t) + "src/" + (kit.empty() ? "" : kit + "/") + base + source_extension(c);
+                std::string content;
+                if (visibility == "public" && !templated)
+                    content += "#include <" + include_prefix(t) + "/export" + header_extension(c) + ">\n\n";
+                content += "namespace " + ns + " {\n";
+                if (templated) content += "template <" + tparams + ">\n";
+                content += "class " + (visibility == "public" && !templated ? export_macro(t) + " " : "") + cls_name +
+                           " {\npublic:\n    ";
+                content += cls_name + "()" + (templated && !split_tpp ? " = default;" : ";") + "\n};\n}\n";
+                if (templated && split_tpp)
+                    content += "\n#include \"" + base + ".tpp\"\n";
+                add_file(c, header, owner, visibility, kit);
+                reserve(header, guarded_header(c, header, content));
+                if (!templated) {
+                    add_file(c, source, owner, visibility, kit);
+                    const auto include =
+                        visibility == "public"
+                            ? include_prefix(t) + "/" + (kit.empty() ? "" : kit + "/") + base + header_extension(c)
+                            : fs::path(header)
+                                  .lexically_relative(fs::path(source).parent_path())
+                                  .generic_string();
+                    reserve(source, owned_source_banner() + "#include " + (visibility == "public" ? "<" : "\"") +
+                                        include + (visibility == "public" ? ">\n\n" : "\"\n\n") + "namespace " +
+                                        ns + " {\n" + cls_name + "::" + cls_name + "() = default;\n}\n");
+                } else if (split_tpp) {
+                    add_file(c, source, owner, visibility, kit);
+                    const auto targs = template_arg_list(tparams);
+                    const std::string tpp_body =
+                        "namespace " + ns + " {\n"
+                        "template <" + tparams + ">\n" +
+                        cls_name + "<" + targs + ">::" + cls_name + "() = default;\n}\n";
+                    reserve(source, guarded_header(c, source, tpp_body));
+                }
+                Json cls_entry = {{"name", cls_name},
+                                  {"target", owner},
+                                  {"kit", kit},
+                                  {"visibility", visibility},
+                                  {"template", templated},
+                                  {"header", header},
+                                  {"source", source}};
+                if (templated) {
+                    cls_entry["templateParams"] = tparams;
+                    if (split_tpp) cls_entry["splitTemplate"] = true;
+                }
+                c["classes"].push_back(std::move(cls_entry));
             }
-            Json cls_entry = {{"name", name},
-                              {"target", owner},
-                              {"kit", kit},
-                              {"visibility", visibility},
-                              {"template", templated},
-                              {"header", header},
-                              {"source", source}};
-            if (templated) {
-                cls_entry["templateParams"] = tparams;
-                if (split_tpp) cls_entry["splitTemplate"] = true;
-            }
-            c["classes"].push_back(std::move(cls_entry));
-        } else {
-            auto& cls = find(c["classes"], "name", name);
-            if (action == "remove") {
+        } else if (action == "remove") {
+            for (const auto& cls_name : names) {
+                auto& cls = find(c["classes"], "name", cls_name);
                 const auto header = cls.at("header").get<std::string>(),
                            source = cls.at("source").get<std::string>();
                 erase_files([&](const Json& f) { return f.at("path") == header || f.at("path") == source; });
                 auto& classes = c["classes"];
                 classes.erase(std::remove_if(classes.begin(), classes.end(),
-                                             [&](const Json& e) { return e.at("name") == name; }),
+                                             [&](const Json& e) { return e.at("name") == cls_name; }),
                               classes.end());
-            } else {
+            }
+        } else {
+            auto& cls = find(c["classes"], "name", name);
+            {
                 const auto renamed = choose(opts, "name", "New class name", name, yes);
                 const auto owner = cls.at("target").get<std::string>();
                 const auto kit = cls.at("kit").get<std::string>();
@@ -2687,9 +2893,14 @@ StructurePlan prepare_structure(const fs::path& root, const Json& old, const std
         }
     } else if (entity == "file") {
         if (action == "add") {
-            auto filename = name.empty() ?
-                choose(opts, "filename", "Filename or part of an existing filename", "", yes) : name;
-            require(!filename.empty(), "Supply a filename with --yes, or omit --yes to enter one");
+            auto filenames = names;
+            if (filenames.empty()) {
+                const auto raw = choose(opts, "filename",
+                                        "Filename(s) or part of an existing filename (comma-separated for batch)",
+                                        "", yes);
+                filenames = expand_batch_names({raw});
+            }
+            require(!filenames.empty(), "Supply a filename with --yes, or omit --yes to enter one");
             auto owner = std::string(), visibility = std::string();
             const auto kit_name = select_kit(c, opts, yes);
             const auto kit = kit_name == "-" ? "" : kit_name;
@@ -2706,63 +2917,92 @@ StructurePlan prepare_structure(const fs::path& root, const Json& old, const std
                 visibility = select_visibility(c, owner, opts, yes);
             }
             const auto& t = target(c, owner);
-            if (filename.find_first_of("/\\") == std::string::npos) {
-                auto candidates = source_files(root, t);
-                if (!kit.empty())
-                    std::erase_if(candidates, [&](const std::string& path) {
-                        return !path.starts_with(file_base(t, visibility, kit)) &&
-                               !path.starts_with(prefix(t) + "src/" + kit + "/");
-                    });
-                const auto matches = matching(candidates, filename, true);
-                if (matches.size() == 1) filename = matches.front();
-                else if (matches.size() > 1) {
-                    require(!yes, "Ambiguous filename: " + filename + ". Omit --yes to select a match.");
-                    filename = pick(matches, "Select an existing source file");
+            for (auto filename : filenames) {
+                if (filename.find_first_of("/\\") == std::string::npos) {
+                    auto candidates = source_files(root, t);
+                    if (!kit.empty())
+                        std::erase_if(candidates, [&](const std::string& path) {
+                            return !path.starts_with(file_base(t, visibility, kit)) &&
+                                   !path.starts_with(prefix(t) + "src/" + kit + "/");
+                        });
+                    const auto matches = matching(candidates, filename, true);
+                    if (matches.size() == 1) filename = matches.front();
+                    else if (matches.size() > 1) {
+                        require(!yes, "Ambiguous filename: " + filename + ". Omit --yes to select a match.");
+                        filename = pick(matches, "Select an existing source file");
+                    }
                 }
+                filename = normalize_source_path(filename);
+                const auto path = filename.find('/') != std::string::npos ? filename :
+                    (implementation(filename) ? prefix(t) + "src/" + (kit.empty() ? "" : kit + "/") :
+                                               file_base(t, visibility, kit)) + filename;
+                add_file(c, path, owner, visibility, kit);
+                if (!fs::exists(root / path))
+                    reserve(path, implementation(path) ? owned_source_banner() : guarded_header(c, path, ""));
             }
-            filename = normalize_source_path(filename);
-            const auto path = filename.find('/') != std::string::npos ? filename :
-                (implementation(filename) ? prefix(t) + "src/" + (kit.empty() ? "" : kit + "/") :
-                                           file_base(t, visibility, kit)) + filename;
-            add_file(c, path, owner, visibility, kit);
-            if (!fs::exists(root / path))
-                reserve(path, implementation(path) ? owned_source_banner() : guarded_header(c, path, ""));
-        } else {
-            const auto path = resolve_file(c, name, yes);
-            (void)find(c["files"], "path", path);
-            if (action == "edit") {
-                const auto new_name = normalize_source_path(choose(opts, "name", "New filename (same directory)",
-                    fs::path(path).filename().generic_string(), yes));
-                const auto destination_path = new_name.find('/') == std::string::npos ?
-                    (fs::path(path).parent_path() / new_name).generic_string() : new_name;
-                require(implementation(path) == implementation(destination_path),
-                        "Keep the header/implementation role when renaming");
-                move(path, destination_path);
-            } else {
+        } else if (action == "remove") {
+            const auto paths = resolve_files(c, names, yes);
+            for (const auto& path : paths) {
+                (void)find(c["files"], "path", path);
                 for (const auto& cls : c.at("classes"))
                     require(cls.at("header") != path && cls.at("source") != path,
                             "Use remove class to remove a class's files together");
                 erase_files([&](const Json& f) { return f.at("path") == path; });
             }
+        } else {
+            const auto path = resolve_file(c, name, yes);
+            (void)find(c["files"], "path", path);
+            const auto new_name = normalize_source_path(choose(opts, "name", "New filename (same directory)",
+                fs::path(path).filename().generic_string(), yes));
+            const auto destination_path = new_name.find('/') == std::string::npos ?
+                (fs::path(path).parent_path() / new_name).generic_string() : new_name;
+            require(implementation(path) == implementation(destination_path),
+                    "Keep the header/implementation role when renaming");
+            move(path, destination_path);
         }
     } else {
         throw std::runtime_error("Unknown structure entity: " + entity);
     }
     validate_config(c);
+    bool confirmed_remove = false;
     if (action == "remove") {
+        const bool force = opts.value("force", false);
         std::map<std::string, std::string> deleted;
         for (const auto& [path, content] : changes)
             if (!content) deleted[path] = path + ".removed";
-        const auto check_references = [&](const Json& f) {
+        std::vector<IncludeReference> refs;
+        for (const auto& f : old.at("files")) {
             const auto path = f.at("path").get<std::string>();
-            if (deleted.contains(path) || !fs::exists(project_path(root, path))) return;
+            if (deleted.contains(path) || !fs::exists(project_path(root, path))) continue;
             const auto content = read_text(project_path(root, path));
             expected_sources[path] = content;
-            require(rewrite_includes(old, old, f, path, content, deleted) == content,
-                    "Source still includes a file being removed: " + path +
-                        ". Update business references first.");
-        };
-        for (const auto& f : old.at("files")) check_references(f);
+            auto file_refs = find_removed_include_references(old, f, path, content, deleted);
+            refs.insert(refs.end(), file_refs.begin(), file_refs.end());
+        }
+        if (!refs.empty()) {
+            if (force) {
+                std::cout << "Warning: The following source files still include file(s) being removed "
+                             "(update them manually):\n";
+                for (const auto& r : refs) {
+                    std::cout << "  - " << r.source_path << ':' << r.line_number << ": "
+                              << r.directive << " -> " << r.removed_path << '\n';
+                }
+            } else if (!yes && !dry_run) {
+                std::cout << "Warning: The following source files still include file(s) being removed:\n";
+                for (const auto& r : refs) {
+                    std::cout << "  - " << r.source_path << ':' << r.line_number << ": "
+                              << r.directive << " -> " << r.removed_path << '\n';
+                }
+                for (const auto& [p, text] : changes)
+                    if (!text) std::cout << "remove " << p << '\n';
+                if (!confirm("Force remove these files anyway (you will need to update those #include references manually)",
+                             false))
+                    throw InputCancelled("Cancelled; project unchanged");
+                confirmed_remove = true;
+            } else {
+                throw std::runtime_error(format_removed_include_references(refs));
+            }
+        }
     }
     if (!moves.empty() || !old_class.empty()) {
         for (const auto& f : old.at("files")) {
@@ -2817,7 +3057,7 @@ StructurePlan prepare_structure(const fs::path& root, const Json& old, const std
             expected_sources[to] = std::nullopt;
         }
     }
-    if (action == "remove" && !yes && !dry_run) {
+    if (action == "remove" && !yes && !dry_run && !confirmed_remove) {
         for (const auto& [p, text] : changes)
             if (!text) std::cout << "remove " << p << '\n';
         if (!confirm("Delete these business files and update the project", false))
@@ -2828,7 +3068,8 @@ StructurePlan prepare_structure(const fs::path& root, const Json& old, const std
 }
 
 void structure_command(const fs::path& destination, const std::string& action, const std::string& entity,
-                       const std::string& requested_name, const Json& options, bool yes, bool dry_run) {
+                       const std::vector<std::string>& requested_names, const Json& options, bool yes,
+                       bool dry_run) {
     const auto root = resolve_project_root(destination);
     const auto old = project_config(root);
     validate_config(old);
@@ -2837,8 +3078,9 @@ void structure_command(const fs::path& destination, const std::string& action, c
         list_entries(old, entity, options);
         return;
     }
-    auto name = requested_name;
+    auto names = expand_batch_names(requested_names);
     auto opts = options;
+    const bool initial_force = options.value("force", false);
     std::optional<StructurePlan> plan;
     for (;;) {
         if (action != "add" && entity != "file") {
@@ -2848,18 +3090,37 @@ void structure_command(const fs::path& destination, const std::string& action, c
             for (const auto& entry : old.value(group, Json::array())) choices.push_back(entry.at("name"));
             require(!choices.empty(), "No items available: " + entity);
             if (yes) {
-                require(!name.empty(), "Supply a " + entity + " name with --yes, or omit --yes to browse");
+                require(!names.empty(), "Supply a " + entity + " name with --yes, or omit --yes to browse");
+            } else if (action == "remove") {
+                if (names.empty()) {
+                    names = expand_batch_names({pick(choices, "Select " + entity + "(s)", "", "", true,
+                                                     reject_clear_selection)});
+                } else {
+                    std::vector<std::string> resolved;
+                    std::set<std::string> seen;
+                    for (const auto& query : names) {
+                        const auto matches = matching(choices, query, true);
+                        const auto picked = matches.size() == 1
+                            ? std::vector<std::string>{matches.front()}
+                            : expand_batch_names({pick(choices, "Select " + entity + "(s)", query, "", true,
+                                                       reject_clear_selection)});
+                        for (const auto& item : picked)
+                            if (seen.insert(item).second) resolved.push_back(item);
+                    }
+                    names = std::move(resolved);
+                }
             } else {
-                const auto matches = matching(choices, name, true);
-                name = !name.empty() && matches.size() == 1 ? matches.front() :
-                    pick(choices, "Select " + entity, name);
+                const auto query = names.empty() ? std::string{} : names.front();
+                const auto matches = matching(choices, query, true);
+                names = {!query.empty() && matches.size() == 1 ? matches.front()
+                                                               : pick(choices, "Select " + entity, query)};
             }
-        } else if (action == "add" && name.empty()) {
+        } else if (action == "add" && entity != "file" && names.empty()) {
             require(!yes, "Supply a " + entity + " name with --yes");
-            name = input_value("New " + entity + " name", "");
+            names = expand_batch_names({input_value("New " + entity + " name(s) (comma-separated for batch)", "")});
         }
         try {
-            plan = prepare_structure(root, old, action, entity, name, opts, yes, dry_run);
+            plan = prepare_structure(root, old, action, entity, names, opts, yes, dry_run);
             break;
         } catch (const InputCancelled&) {
             throw;
@@ -2869,13 +3130,21 @@ void structure_command(const fs::path& destination, const std::string& action, c
             if (yes) throw;
             std::cout << "  Error: " << error.what()
                       << "\n  Re-enter this operation's choices; q cancels. No changes were written.\n";
-            name.clear();
+            names.clear();
             opts = Json::object();
+            if (initial_force) opts["force"] = true;
         }
     }
     // Saving is outside the retry loop: write/transaction failures must never replay an operation.
     save_project(root, plan->config, local_config(root), false, dry_run,
                  plan->changes, plan->expected_sources, old);
+}
+
+void structure_command(const fs::path& destination, const std::string& action, const std::string& entity,
+                       const std::string& requested_name, const Json& options, bool yes, bool dry_run) {
+    std::vector<std::string> names;
+    if (!requested_name.empty()) names.push_back(requested_name);
+    structure_command(destination, action, entity, names, options, yes, dry_run);
 }
 
 void status_command(const fs::path& destination, bool sync, bool yes, bool dry_run, bool json_output) {
