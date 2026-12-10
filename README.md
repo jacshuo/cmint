@@ -481,7 +481,7 @@ ctest --test-dir build/macos --output-on-failure --no-tests=error
 
 # Run full E2E regression suite (auto-discovers every public leaf command)
 ./tests/e2e.sh --cli ./build/macos/cmint                        # macOS / Linux
-pwsh -NoProfile -File .\tests\e2e.ps1 -Cli .\build\arm64\cmint.exe  # Windows
+pwsh -NoProfile -File .\tests\e2e.ps1 -Cli .\build\windows\cmint.exe  # Windows
 ```
 
 ## License

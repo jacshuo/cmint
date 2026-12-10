@@ -13,9 +13,35 @@ if (-not $VcpkgRoot -or -not (Test-Path -LiteralPath (Join-Path $VcpkgRoot 'scri
     throw 'Set VCPKG_ROOT or pass -VcpkgRoot pointing to a bootstrapped vcpkg checkout.'
 }
 $VcpkgRoot = (Resolve-Path -LiteralPath $VcpkgRoot).Path
-foreach ($tool in @('cmake', 'ctest', 'git', 'clang-format', 'clang-tidy')) {
+$isArm64 = [Runtime.InteropServices.RuntimeInformation]::OSArchitecture -eq [Runtime.InteropServices.Architecture]::Arm64
+$vsArch = if ($isArm64) { 'arm64' } else { 'x64' }
+$clCmd = Get-Command 'cl' -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+$clArchMatches = $clCmd -and ($clCmd.Source -match ("[\\/]{0}[\\/]cl\.exe$" -f [regex]::Escape($vsArch)))
+if (-not (Get-Command 'ninja' -CommandType Application -ErrorAction SilentlyContinue) -or -not $clArchMatches) {
+    $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+    if (Test-Path -LiteralPath $vswhere) {
+        $vsComponent = if ($isArm64) { 'Microsoft.VisualStudio.Component.VC.Tools.ARM64' } else { 'Microsoft.VisualStudio.Component.VC.Tools.x86.x64' }
+        $vsPath = (& $vswhere -latest -products * -requires $vsComponent -property installationPath | Select-Object -First 1)
+        if ($vsPath) {
+            $vcvarsall = Join-Path $vsPath 'VC\Auxiliary\Build\vcvarsall.bat'
+            if (Test-Path -LiteralPath $vcvarsall) {
+                $envDump = & $env:ComSpec /c "call `"$vcvarsall`" $vsArch >nul && set"
+                if ($LASTEXITCODE -eq 0) {
+                    foreach ($line in $envDump) {
+                        $eq = $line.IndexOf('=')
+                        if ($eq -gt 0) {
+                            [Environment]::SetEnvironmentVariable($line.Substring(0, $eq), $line.Substring($eq + 1), 'Process')
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+foreach ($tool in @('cmake', 'ctest', 'ninja', 'cl', 'git', 'clang-format', 'clang-tidy')) {
     $null = Get-Command $tool -CommandType Application -ErrorAction Stop
 }
+$cmakeExe = (Get-Command 'cmake' -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
 if (-not $Report) { $Report = Join-Path $Repository 'build\e2e-results.json' }
 $Report = [IO.Path]::GetFullPath($Report)
 [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($Report)) | Out-Null
@@ -579,14 +605,10 @@ int main(int argc, char** argv) {
     # + exhaustive option/boundary/error checks + real build/run/install + eject standalone build/run.
     $vendorFixtures = Join-Path $PSScriptRoot 'fixtures\vendor'
     $vendorBuildRoot = Join-Path $work 'prebuilt-vendors'
-    & cmake -S (Join-Path $vendorFixtures 'shared_math') -B (Join-Path $vendorBuildRoot 'shared_math') -G Ninja -DCMAKE_BUILD_TYPE=Release | Out-Null
-    if ($LASTEXITCODE -ne 0) { throw 'Failed to configure shared_math fixture' }
-    & cmake --build (Join-Path $vendorBuildRoot 'shared_math') --parallel | Out-Null
-    if ($LASTEXITCODE -ne 0) { throw 'Failed to build shared_math fixture' }
-    & cmake -S (Join-Path $vendorFixtures 'static_util') -B (Join-Path $vendorBuildRoot 'static_util') -G Ninja -DCMAKE_BUILD_TYPE=Release | Out-Null
-    if ($LASTEXITCODE -ne 0) { throw 'Failed to configure static_util fixture' }
-    & cmake --build (Join-Path $vendorBuildRoot 'static_util') --parallel | Out-Null
-    if ($LASTEXITCODE -ne 0) { throw 'Failed to build static_util fixture' }
+    $null = Invoke-Check @('-S', (Join-Path $vendorFixtures 'shared_math'), '-B', (Join-Path $vendorBuildRoot 'shared_math'), '-G', 'Ninja', '-DCMAKE_CXX_COMPILER=cl', '-DCMAKE_BUILD_TYPE=Release') -Executable $cmakeExe
+    $null = Invoke-Check @('--build', (Join-Path $vendorBuildRoot 'shared_math'), '--parallel') -Executable $cmakeExe
+    $null = Invoke-Check @('-S', (Join-Path $vendorFixtures 'static_util'), '-B', (Join-Path $vendorBuildRoot 'static_util'), '-G', 'Ninja', '-DCMAKE_CXX_COMPILER=cl', '-DCMAKE_BUILD_TYPE=Release') -Executable $cmakeExe
+    $null = Invoke-Check @('--build', (Join-Path $vendorBuildRoot 'static_util'), '--parallel') -Executable $cmakeExe
     $sharedLib = Join-Path $vendorBuildRoot 'shared_math\shared_math.lib'
     $sharedDll = Join-Path $vendorBuildRoot 'shared_math\shared_math.dll'
     $staticLib = Join-Path $vendorBuildRoot 'static_util\static_util.lib'
@@ -677,15 +699,10 @@ int main() {
     $null = Invoke-Check @('eject', '-C', $ejectProject, '--yes')
     Assert ((-not (Test-Path -LiteralPath (Join-Path $ejectProject '.cmint'))) -and
             (Test-Path -LiteralPath (Join-Path $ejectProject 'cmake\Vendors.cmake'))) 'eject did not relocate Vendors.cmake'
-    Push-Location $ejectProject
-    try {
-        & cmake --preset local | Out-Null
-        if ($LASTEXITCODE -ne 0) { throw 'Ejected standalone cmake configure failed' }
-        & cmake --build --preset local --parallel | Out-Null
-        if ($LASTEXITCODE -ne 0) { throw 'Ejected standalone cmake build failed' }
-        $ejectedOut = & (Join-Path $ejectProject 'build\local\bin\sample.exe')
-        Assert (($ejectedOut -join "`n") -match '"total":94') 'Ejected standalone executable failed'
-    } finally { Pop-Location }
+    $null = Invoke-Check @('--preset', 'local') -Executable $cmakeExe -Directory $ejectProject
+    $null = Invoke-Check @('--build', '--preset', 'local', '--parallel') -Executable $cmakeExe -Directory $ejectProject
+    $ejectedOut = & (Join-Path $ejectProject 'build\local\bin\sample.exe')
+    Assert (($ejectedOut -join "`n") -match '"total":94') 'Ejected standalone executable failed'
 
     Write-Fixture $sampleMain $savedSampleMain
     $null = Invoke-Check @('deps', 'remove', 'nlohmann-json', '-C', $project, '--yes')
@@ -706,7 +723,7 @@ int main() {
     $sdkSrcProject = Join-Path $work 'math-sdk-producer'
     $sdkInstallDir = Join-Path $work 'installed-math-sdk'
     $null = Invoke-Check @('new', $sdkSrcProject, '--name', 'math_sdk', '--layout', 'library', '--yes', '--no-local')
-    $null = Invoke-Check @('local', $sdkSrcProject, '--yes')
+    $null = Invoke-Check @('local', $sdkSrcProject, '--yes', '--build-type', 'Release')
     $null = Invoke-Check @('install', '-C', $sdkSrcProject, '--prefix', $sdkInstallDir)
 
     New-Item -ItemType Directory -Force -Path (Join-Path $project 'assets'), (Join-Path $project 'configs') | Out-Null

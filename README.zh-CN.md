@@ -779,7 +779,7 @@ ctest --test-dir build/macos --output-on-failure --no-tests=error
 
 ```powershell
 # PowerShell 7；已设置 VCPKG_ROOT 时可省略 -VcpkgRoot
-pwsh -NoProfile -File .\tests\e2e.ps1 -Cli .\build\arm64\cmint.exe
+pwsh -NoProfile -File .\tests\e2e.ps1 -Cli .\build\windows\cmint.exe
 ```
 
 端到端脚本会在临时目录（含空格路径）完整演练所有公开子命令、交互选择与取消、异常输入与依赖环拦截、symlink/junction 防护、并发锁、文件自愈、真实 `vcpkg` 安装编译、格式化与静态分析，并校验每一个末级子命令都至少成功执行一次；测试结束后自动清理临时目录并输出结构化 JSON 报告 `build/e2e-results.json`。
