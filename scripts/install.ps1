@@ -33,6 +33,7 @@ function Install-Cmint {
 
     $tempDir = Join-Path ([System.IO.Path]::GetTempPath()) ("cmint-install-" + [System.Guid]::NewGuid().ToString('N'))
     New-Item -ItemType Directory -Path $tempDir -Force | Out-Null
+    $staging = $null
 
     try {
         $archivePath = Join-Path $tempDir $archive
@@ -68,7 +69,39 @@ function Install-Cmint {
 
         New-Item -ItemType Directory -Path $installDir -Force | Out-Null
         $binaryDest = Join-Path $installDir 'cmint.exe'
-        Copy-Item -LiteralPath $binarySource -Destination $binaryDest -Force
+
+        # Clean up any leftover backups from a previous self-upgrade.
+        Get-ChildItem -LiteralPath $installDir -Filter 'cmint.exe.old*' -File -ErrorAction SilentlyContinue |
+            Remove-Item -Force -ErrorAction SilentlyContinue
+
+        # Stage in the same directory so Move-Item stays on the same volume.
+        # Windows blocks overwriting a running executable, but allows renaming it.
+        $staging = Join-Path $installDir ("cmint.exe.new." + [System.Guid]::NewGuid().ToString('N'))
+        Copy-Item -LiteralPath $binarySource -Destination $staging -Force
+
+        $backup = $null
+        if (Test-Path -LiteralPath $binaryDest) {
+            $candidate = Join-Path $installDir 'cmint.exe.old'
+            if (Test-Path -LiteralPath $candidate) {
+                $candidate = Join-Path $installDir ("cmint.exe.old." + [System.Guid]::NewGuid().ToString('N'))
+            }
+            Move-Item -LiteralPath $binaryDest -Destination $candidate -Force
+            $backup = $candidate
+        }
+
+        try {
+            Move-Item -LiteralPath $staging -Destination $binaryDest -Force
+            $staging = $null
+        } catch {
+            if ($backup -and (Test-Path -LiteralPath $backup) -and -not (Test-Path -LiteralPath $binaryDest)) {
+                Move-Item -LiteralPath $backup -Destination $binaryDest -Force -ErrorAction SilentlyContinue
+            }
+            throw
+        }
+
+        if ($backup) {
+            Remove-Item -LiteralPath $backup -Force -ErrorAction SilentlyContinue
+        }
 
         $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
         $entries = @()
@@ -89,6 +122,9 @@ function Install-Cmint {
         Write-Host "Installed $installedVersion to $binaryDest"
         Write-Host "Run 'cmint doctor' to inspect your local C++ toolchain."
     } finally {
+        if ($staging -and (Test-Path -LiteralPath $staging)) {
+            Remove-Item -LiteralPath $staging -Force -ErrorAction SilentlyContinue
+        }
         Remove-Item -LiteralPath $tempDir -Recurse -Force -ErrorAction SilentlyContinue
     }
 }
