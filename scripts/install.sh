@@ -26,10 +26,17 @@ while [ "$INSTALL_DIR" != "/" ] && [ "${INSTALL_DIR%/}" != "$INSTALL_DIR" ]; do
     INSTALL_DIR="${INSTALL_DIR%/}"
 done
 REQUESTED_VERSION="${CMINT_VERSION:-}"
+CUSTOM_BASE_URL="${CMINT_BASE_URL:-}"
 
 validate_inputs() {
     printf '%s\n' "$REPO" | awk '/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/ { ok = 1 } END { exit(ok ? 0 : 1) }' \
         || err "Invalid CMINT_REPO '$REPO' (expected owner/repo)"
+    if [ -n "$CUSTOM_BASE_URL" ]; then
+        case "$CUSTOM_BASE_URL" in
+            https://*|http://localhost*|http://127.0.0.1*|file:///*) ;;
+            *) err "Invalid CMINT_BASE_URL '$CUSTOM_BASE_URL'" ;;
+        esac
+    fi
 }
 
 validate_version() {
@@ -110,8 +117,15 @@ verify_sha256() {
 tmpdir=""
 staging=""
 cleanup() {
-    [ -n "$tmpdir" ] && rm -rf "$tmpdir"
-    [ -n "$staging" ] && rm -f "$staging"
+    rc=$?
+    trap - EXIT
+    if [ -n "$tmpdir" ] && [ -d "$tmpdir" ]; then
+        rm -rf "$tmpdir" || true
+    fi
+    if [ -n "$staging" ] && [ -e "$staging" ]; then
+        rm -f "$staging" || true
+    fi
+    exit "$rc"
 }
 
 main() {
@@ -125,7 +139,11 @@ main() {
     version="$(resolve_version)"
     tag="v$version"
     archive="cmint-${version}-${platform}.tar.gz"
-    base_url="https://github.com/$REPO/releases/download/$tag"
+    if [ -n "$CUSTOM_BASE_URL" ]; then
+        base_url="${CUSTOM_BASE_URL%/}"
+    else
+        base_url="https://github.com/$REPO/releases/download/$tag"
+    fi
 
     tmpdir="$(mktemp -d)"
     trap cleanup EXIT
@@ -153,6 +171,7 @@ main() {
     staging=""
 
     installed_version="$("$INSTALL_DIR/cmint" --version)"
+    [ -n "$installed_version" ] || err "Installed binary verification returned empty version"
     say "Installed $installed_version to $INSTALL_DIR/cmint"
 
     case ":${PATH:-}:" in
@@ -166,3 +185,4 @@ main() {
 }
 
 main "$@"
+exit 0

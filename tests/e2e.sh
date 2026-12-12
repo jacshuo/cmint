@@ -1116,6 +1116,39 @@ invoke_check -- upgrade --version 1.1.0 --dry-run --yes --json
 check_unchanged --error "Invalid version format" -- upgrade --version invalid-ver --dry-run --yes
 sh -n "$REPOSITORY/scripts/install.sh" && assert_true 1 "install.sh POSIX syntax valid" || assert_true 0 "install.sh syntax error"
 
+# Functional end-to-end execution of scripts/install.sh (fresh install + overwrite upgrade + checksum mismatch rejection).
+INST_WORK="$WORK/installer-e2e"
+mkdir -p "$INST_WORK/pkg/bin" "$INST_WORK/feed" "$INST_WORK/dest"
+cp "$CLI" "$INST_WORK/pkg/bin/cmint"
+chmod 755 "$INST_WORK/pkg/bin/cmint"
+INST_OS="$(uname -s | tr '[:upper:]' '[:lower:]')"
+[[ "$INST_OS" == "darwin" ]] && INST_OS="macos"
+INST_ARCH="$(uname -m)"
+[[ "$INST_ARCH" == "amd64" ]] && INST_ARCH="x86_64"
+[[ "$INST_ARCH" == "aarch64" ]] && INST_ARCH="arm64"
+INST_ARCHIVE="cmint-9.9.9-${INST_OS}-${INST_ARCH}.tar.gz"
+tar -czf "$INST_WORK/feed/$INST_ARCHIVE" -C "$INST_WORK/pkg" bin
+if command -v sha256sum >/dev/null 2>&1; then
+    (cd "$INST_WORK/feed" && sha256sum "$INST_ARCHIVE" > SHA256SUMS.txt)
+else
+    (cd "$INST_WORK/feed" && shasum -a 256 "$INST_ARCHIVE" > SHA256SUMS.txt)
+fi
+INST_FEED_URI="$(python3 -c 'import pathlib, sys; print(pathlib.Path(sys.argv[1]).resolve().as_uri())' "$INST_WORK/feed")"
+CMINT_BASE_URL="$INST_FEED_URI" CMINT_VERSION="9.9.9" CMINT_INSTALL_DIR="$INST_WORK/dest" \
+    /bin/sh "$REPOSITORY/scripts/install.sh" >/dev/null \
+    && assert_true 1 "install.sh fresh install exited 0" || assert_true 0 "install.sh fresh install failed"
+CMINT_BASE_URL="$INST_FEED_URI" CMINT_VERSION="9.9.9" CMINT_INSTALL_DIR="$INST_WORK/dest" \
+    /bin/sh -c "cat \"$REPOSITORY/scripts/install.sh\" | sh" >/dev/null \
+    && assert_true 1 "install.sh overwrite upgrade exited 0" || assert_true 0 "install.sh overwrite upgrade failed"
+[[ -x "$INST_WORK/dest/cmint" ]] && assert_true 1 "install.sh produced executable cmint" || assert_true 0 "install.sh missing cmint"
+printf '0000000000000000000000000000000000000000000000000000000000000000  %s\n' "$INST_ARCHIVE" > "$INST_WORK/feed/SHA256SUMS.txt"
+if CMINT_BASE_URL="$INST_FEED_URI" CMINT_VERSION="9.9.9" CMINT_INSTALL_DIR="$INST_WORK/dest" \
+    /bin/sh "$REPOSITORY/scripts/install.sh" >/dev/null 2>&1; then
+    assert_true 0 "install.sh accepted bad SHA-256"
+else
+    assert_true 1 "install.sh rejected bad SHA-256"
+fi
+
 # Clean up temporary assets/vendor/options on main project and verify clean build.
 write_fixture "$PROJECT/apps/sample/src/main.cpp" "$SAVED_SAMPLE_MAIN"
 invoke_check -- edit target sample -C "$PROJECT" --pch - --unity-build false --compile-options - --assets - --yes

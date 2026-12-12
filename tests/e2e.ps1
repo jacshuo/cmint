@@ -815,8 +815,55 @@ int main(int, char** argv) {
     $null = Invoke-Check @('upgrade', '--version', '1.1.0', '--dry-run', '--yes', '--json')
     Check-Unchanged @('upgrade', '--version', 'invalid-ver', '--dry-run', '--yes') 'Invalid version format'
     $psParseErrors = $null
-    [void][System.Management.Automation.Language.Parser]::ParseFile((Join-Path $Repository 'scripts\install.ps1'), [ref]$null, [ref]$psParseErrors)
+    $installPs1Path = Join-Path $Repository 'scripts\install.ps1'
+    [void][System.Management.Automation.Language.Parser]::ParseFile($installPs1Path, [ref]$null, [ref]$psParseErrors)
     Assert ($psParseErrors.Count -eq 0) "install.ps1 syntax error: $($psParseErrors | Out-String)"
+
+    # Functional end-to-end execution of scripts/install.ps1 (fresh install + locked running-binary self-upgrade).
+    $instWork = Join-Path $work 'installer-e2e'
+    $instPkgBin = Join-Path $instWork 'pkg\bin'
+    $instFeed = Join-Path $instWork 'feed'
+    $instDest = Join-Path $instWork 'dest'
+    [void][System.IO.Directory]::CreateDirectory($instPkgBin)
+    [void][System.IO.Directory]::CreateDirectory($instFeed)
+    [void][System.IO.Directory]::CreateDirectory($instDest)
+    Copy-Item -LiteralPath $cli -Destination (Join-Path $instPkgBin 'cmint.exe')
+    $instPlat = if ($isArm64) { 'windows-arm64' } else { 'windows-x86_64' }
+    $instZip = "cmint-9.9.9-$instPlat.zip"
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    [System.IO.Compression.ZipFile]::CreateFromDirectory((Join-Path $instWork 'pkg'), (Join-Path $instFeed $instZip))
+    $instHash = (Get-FileHash -LiteralPath (Join-Path $instFeed $instZip) -Algorithm SHA256).Hash.ToLowerInvariant()
+    [System.IO.File]::WriteAllText((Join-Path $instFeed 'SHA256SUMS.txt'), "$instHash  $instZip`n")
+    $instFeedUri = ([System.Uri]$instFeed).AbsoluteUri.TrimEnd('/')
+
+    $prevBase = $env:CMINT_BASE_URL; $prevVer = $env:CMINT_VERSION; $prevDir = $env:CMINT_INSTALL_DIR; $prevNoPath = $env:CMINT_NO_MODIFY_PATH
+    try {
+        $env:CMINT_BASE_URL = $instFeedUri
+        $env:CMINT_VERSION = '9.9.9'
+        $env:CMINT_INSTALL_DIR = $instDest
+        $env:CMINT_NO_MODIFY_PATH = '1'
+        & pwsh -NoProfile -Command "& ([scriptblock]::Create([System.IO.File]::ReadAllText('$installPs1Path')))" | Out-Null
+        Assert ($LASTEXITCODE -eq 0) "install.ps1 fresh install failed with exit code $LASTEXITCODE"
+
+        $psi = [System.Diagnostics.ProcessStartInfo]::new((Join-Path $instDest 'cmint.exe'))
+        $psi.Arguments = "new `"$(Join-Path $instWork 'live-hold')`" --no-local"
+        $psi.RedirectStandardInput = $true
+        $psi.RedirectStandardOutput = $true
+        $psi.RedirectStandardError = $true
+        $psi.UseShellExecute = $false
+        $psi.CreateNoWindow = $true
+        $liveProc = [System.Diagnostics.Process]::Start($psi)
+        try {
+            Start-Sleep -Milliseconds 300
+            & pwsh -NoProfile -Command "& ([scriptblock]::Create([System.IO.File]::ReadAllText('$installPs1Path')))" | Out-Null
+            Assert ($LASTEXITCODE -eq 0) "install.ps1 live running-binary self-upgrade failed with exit code $LASTEXITCODE"
+        } finally {
+            try { if (-not $liveProc.HasExited) { $liveProc.Kill() }; $liveProc.WaitForExit() } catch {}
+            $liveProc.Dispose()
+        }
+    } finally {
+        $env:CMINT_BASE_URL = $prevBase; $env:CMINT_VERSION = $prevVer; $env:CMINT_INSTALL_DIR = $prevDir; $env:CMINT_NO_MODIFY_PATH = $prevNoPath
+    }
 
     Write-Fixture $sampleMain $savedSampleMain
     $null = Invoke-Check @('edit', 'target', 'sample', '-C', $project, '--pch', '-', '--unity-build', 'false', '--compile-options', '-', '--assets', '-', '--yes')

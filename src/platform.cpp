@@ -150,6 +150,17 @@ std::vector<wchar_t> build_windows_env_block(const std::map<std::string, std::st
         if (it != entries.end()) it->second = pair;
         else entries.emplace_back(key_lower, pair);
     }
+    // CreateProcessW requires Unicode environment blocks sorted case-insensitively by variable name.
+    auto extract_env_key = [](const std::wstring& item) {
+        const auto eq = item.find(L'=', item.starts_with(L'=') ? 1 : 0);
+        return eq == std::wstring::npos ? item : item.substr(0, eq);
+    };
+    std::sort(entries.begin(), entries.end(), [&](const auto& a, const auto& b) {
+        const auto ka = extract_env_key(a.second);
+        const auto kb = extract_env_key(b.second);
+        return CompareStringOrdinal(ka.data(), static_cast<int>(ka.size()),
+                                    kb.data(), static_cast<int>(kb.size()), TRUE) == CSTR_LESS_THAN;
+    });
     std::vector<wchar_t> block;
     for (const auto& [_, item] : entries) {
         block.insert(block.end(), item.begin(), item.end());
@@ -728,32 +739,41 @@ UpgradeResult upgrade_command(const std::string& requested_version, const std::s
     if (!effective_dir.empty()) env_overrides["CMINT_INSTALL_DIR"] = effective_dir;
 
 #ifdef _WIN32
-    const std::string tag_url = "https://raw.githubusercontent.com/jacshuo/cmint/v" + target_version + "/scripts/install.ps1";
+    const std::string main_url = "https://raw.githubusercontent.com/jacshuo/cmint/main/scripts/install.ps1";
+    const std::string tag_url = target_version == "1.4.0"
+        ? main_url
+        : ("https://raw.githubusercontent.com/jacshuo/cmint/v" + target_version + "/scripts/install.ps1");
     if (dry_run) {
         std::cout << "[dry-run] upgrade cmint to v" << target_version
                   << (effective_dir.empty() ? "" : " in " + effective_dir)
                   << " via " << tag_url << '\n';
         return summary;
     }
-    const auto shell = find_program("pwsh").empty() ? find_program("powershell") : find_program("pwsh");
+    const auto pwsh = find_program("pwsh");
+    const auto shell = pwsh.empty() ? find_program("powershell") : pwsh;
     if (shell.empty()) throw CmintError(ErrorCode::ToolFailed, "PowerShell not found on PATH");
     // Constant script with zero user-string interpolation; parameters pass strictly via environment block.
     const std::string ps_cmd =
         "$ErrorActionPreference = 'Stop'; "
+        "$ProgressPreference = 'SilentlyContinue'; "
         "[Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12; "
-        "$tagUrl = \"https://raw.githubusercontent.com/jacshuo/cmint/v$($env:CMINT_VERSION)/scripts/install.ps1\"; "
+        "$ver = $env:CMINT_VERSION; "
         "$mainUrl = 'https://raw.githubusercontent.com/jacshuo/cmint/main/scripts/install.ps1'; "
-        "try { $script = (Invoke-WebRequest -Uri $tagUrl -UseBasicParsing).Content } "
-        "catch { $script = (Invoke-WebRequest -Uri $mainUrl -UseBasicParsing).Content }; "
-        "if (-not $script) { throw 'Empty installer script response' }; "
-        "& ([scriptblock]::Create($script))";
+        "$tagUrl = if ($ver -eq '1.4.0') { $mainUrl } else { \"https://raw.githubusercontent.com/jacshuo/cmint/v$ver/scripts/install.ps1\" }; "
+        "try { $script = [string](Invoke-RestMethod -Uri $tagUrl -Headers @{ 'User-Agent' = 'cmint-upgrader' }) } "
+        "catch { $script = [string](Invoke-RestMethod -Uri $mainUrl -Headers @{ 'User-Agent' = 'cmint-upgrader' }) }; "
+        "if ([string]::IsNullOrWhiteSpace($script)) { throw 'Empty installer script response' }; "
+        "& ([scriptblock]::Create($script)); "
+        "exit 0";
     const auto res = run({shell.string(), "-NoProfile", "-Command", ps_cmd}, {}, env_overrides);
     std::cout << res.output;
     if (res.code != 0)
         throw CmintError(ErrorCode::ToolFailed, "Upgrade failed with exit code " + std::to_string(res.code));
 #else
-    const std::string tag_url = "https://raw.githubusercontent.com/jacshuo/cmint/v" + target_version + "/scripts/install.sh";
     const std::string main_url = "https://raw.githubusercontent.com/jacshuo/cmint/main/scripts/install.sh";
+    const std::string tag_url = target_version == "1.4.0"
+        ? main_url
+        : ("https://raw.githubusercontent.com/jacshuo/cmint/v" + target_version + "/scripts/install.sh");
     if (dry_run) {
         std::cout << "[dry-run] upgrade cmint to v" << target_version
                   << (effective_dir.empty() ? "" : " in " + effective_dir)
@@ -783,7 +803,7 @@ UpgradeResult upgrade_command(const std::string& requested_version, const std::s
 
     auto dl = run({curl.string(), "-fsSL", "--connect-timeout", "10", "--max-time", "60",
                    "-o", script_file.string(), tag_url});
-    if (dl.code != 0) {
+    if (dl.code != 0 && tag_url != main_url) {
         dl = run({curl.string(), "-fsSL", "--connect-timeout", "10", "--max-time", "60",
                   "-o", script_file.string(), main_url});
     }

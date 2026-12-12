@@ -1,4 +1,5 @@
 $ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
 
 function Resolve-CmintLatestVersion {
     param([Parameter(Mandatory = $true)][string]$Repo)
@@ -30,13 +31,70 @@ function Resolve-CmintLatestVersion {
     return ([string]$release.tag_name).TrimStart('v')
 }
 
+function Get-CmintWindowsPlatform {
+    $arch = $null
+    try {
+        # HKLM Session Manager\Environment stores the native kernel architecture (e.g. ARM64),
+        # even when invoked from an x64-emulated PowerShell session on Windows 11 ARM64.
+        $regEnv = Get-ItemProperty -LiteralPath 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Environment' -Name 'PROCESSOR_ARCHITECTURE' -ErrorAction Stop
+        if ($regEnv -and $regEnv.PROCESSOR_ARCHITECTURE) {
+            $arch = [string]$regEnv.PROCESSOR_ARCHITECTURE
+        }
+    } catch {}
+    if (-not $arch) { $arch = $env:PROCESSOR_ARCHITEW6432 }
+    if (-not $arch) { $arch = $env:PROCESSOR_ARCHITECTURE }
+    if (-not $arch) { throw 'Could not detect Windows CPU architecture' }
+    switch ($arch.ToUpperInvariant()) {
+        'AMD64' { return 'windows-x86_64' }
+        'X64'   { return 'windows-x86_64' }
+        'ARM64' { return 'windows-arm64' }
+        default { throw "Unsupported Windows architecture: $arch" }
+    }
+}
+
+function Save-CmintAsset {
+    param(
+        [Parameter(Mandatory = $true)][string]$Uri,
+        [Parameter(Mandatory = $true)][string]$Destination
+    )
+
+    if ($Uri.StartsWith('file://', [System.StringComparison]::OrdinalIgnoreCase)) {
+        $localPath = ([System.Uri]$Uri).LocalPath
+        if (-not [System.IO.File]::Exists($localPath)) {
+            throw "Local asset not found: $localPath"
+        }
+        [System.IO.File]::Copy($localPath, $Destination, $true)
+        return
+    }
+    Invoke-WebRequest -Uri $Uri -OutFile $Destination -UseBasicParsing
+}
+
+function Get-CmintFileSha256 {
+    param([Parameter(Mandatory = $true)][string]$LiteralPath)
+
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try {
+        $stream = [System.IO.File]::OpenRead($LiteralPath)
+        try {
+            $hashBytes = $sha.ComputeHash($stream)
+            return ([System.BitConverter]::ToString($hashBytes)).Replace('-', '').ToLowerInvariant()
+        } finally {
+            $stream.Dispose()
+        }
+    } finally {
+        $sha.Dispose()
+    }
+}
+
 function Add-CmintUserPath {
     param([Parameter(Mandatory = $true)][string]$InstallDir)
 
+    if ($env:CMINT_NO_MODIFY_PATH -eq '1') { return $false }
     $normTarget = $InstallDir.TrimEnd('\', '/')
-    $envKey = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment', $true)
-    if (-not $envKey) { return $false }
+    $envKey = $null
     try {
+        $envKey = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment', $true)
+        if (-not $envKey) { return $false }
         $rawPath = [string]$envKey.GetValue('Path', '', [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
         $rawEntries = if ($rawPath) { @($rawPath.Split(';') | Where-Object { $_ -ne '' }) } else { @() }
         $alreadyPresent = $false
@@ -54,8 +112,11 @@ function Add-CmintUserPath {
             return $true
         }
         return $false
+    } catch {
+        Write-Warning "Could not update user PATH in registry: $($_.Exception.Message)"
+        return $false
     } finally {
-        $envKey.Close()
+        if ($envKey) { $envKey.Close() }
     }
 }
 
@@ -81,16 +142,7 @@ function Install-Cmint {
     }
 
     $requestedVersion = $env:CMINT_VERSION
-
-    $arch = $env:PROCESSOR_ARCHITEW6432
-    if (-not $arch) { $arch = $env:PROCESSOR_ARCHITECTURE }
-    if (-not $arch) { throw 'Could not detect Windows CPU architecture' }
-    switch ($arch.ToUpper()) {
-        'AMD64' { $platform = 'windows-x86_64' }
-        'X64'   { $platform = 'windows-x86_64' }
-        'ARM64' { $platform = 'windows-arm64' }
-        default { throw "Unsupported Windows architecture: $arch" }
-    }
+    $platform = Get-CmintWindowsPlatform
 
     if ($requestedVersion) {
         $resolvedVersion = $requestedVersion.TrimStart('v')
@@ -103,7 +155,15 @@ function Install-Cmint {
 
     $tag = "v$resolvedVersion"
     $archive = "cmint-$resolvedVersion-$platform.zip"
-    $baseUrl = "https://github.com/$repo/releases/download/$tag"
+    if ($env:CMINT_BASE_URL) {
+        $customBase = $env:CMINT_BASE_URL.TrimEnd('/')
+        if ($customBase -notmatch '^(https://|http://localhost|http://127\.0\.0\.1|file:///)') {
+            throw "Invalid CMINT_BASE_URL '$customBase'"
+        }
+        $baseUrl = $customBase
+    } else {
+        $baseUrl = "https://github.com/$repo/releases/download/$tag"
+    }
 
     $tempDir = Join-Path ([System.IO.Path]::GetTempPath()) ("cmint-install-" + [System.Guid]::NewGuid().ToString('N'))
     [void][System.IO.Directory]::CreateDirectory($tempDir)
@@ -114,15 +174,15 @@ function Install-Cmint {
         $sumsPath = Join-Path $tempDir 'SHA256SUMS.txt'
 
         Write-Host "Downloading cmint $tag ($platform)..."
-        Invoke-WebRequest -Uri "$baseUrl/$archive" -OutFile $archivePath -UseBasicParsing
-        Invoke-WebRequest -Uri "$baseUrl/SHA256SUMS.txt" -OutFile $sumsPath -UseBasicParsing
+        Save-CmintAsset -Uri "$baseUrl/$archive" -Destination $archivePath
+        Save-CmintAsset -Uri "$baseUrl/SHA256SUMS.txt" -Destination $sumsPath
 
         $expected = $null
-        foreach ($line in (Get-Content -LiteralPath $sumsPath)) {
+        foreach ($line in [System.IO.File]::ReadAllLines($sumsPath)) {
             if ($line -match '^([0-9a-fA-F]{64})\s+(.+)$') {
                 $entryName = $Matches[2].Trim().TrimStart('*')
                 if ($entryName -eq $archive) {
-                    $expected = $Matches[1].ToLower()
+                    $expected = $Matches[1].ToLowerInvariant()
                     break
                 }
             }
@@ -131,53 +191,59 @@ function Install-Cmint {
             throw "Checksum entry not found for $archive in SHA256SUMS.txt"
         }
 
-        $actual = (Get-FileHash -LiteralPath $archivePath -Algorithm SHA256).Hash.ToLower()
+        $actual = Get-CmintFileSha256 -LiteralPath $archivePath
         if ($actual -ne $expected) {
             throw "SHA-256 mismatch for $archive (expected $expected, got $actual)"
         }
 
         $extractDir = Join-Path $tempDir 'extract'
-        Expand-Archive -LiteralPath $archivePath -DestinationPath $extractDir -Force
+        Add-Type -AssemblyName System.IO.Compression.FileSystem
+        [System.IO.Compression.ZipFile]::ExtractToDirectory($archivePath, $extractDir)
 
         $binarySource = Join-Path $extractDir 'bin\cmint.exe'
-        if (-not (Test-Path -LiteralPath $binarySource)) {
+        if (-not [System.IO.File]::Exists($binarySource)) {
             throw 'Archive did not contain bin\cmint.exe'
         }
 
         [void][System.IO.Directory]::CreateDirectory($installDir)
         $binaryDest = Join-Path $installDir 'cmint.exe'
 
-        # Clean up any leftover backups from a previous self-upgrade.
-        Get-ChildItem -LiteralPath $installDir -Filter 'cmint.exe.old*' -File -ErrorAction SilentlyContinue |
-            ForEach-Object { Remove-Item -LiteralPath $_.FullName -Force -ErrorAction SilentlyContinue }
+        # Clean up any unlocked backups from a previous self-upgrade without setting $? = $false.
+        try {
+            foreach ($oldFile in [System.IO.Directory]::GetFiles($installDir, 'cmint.exe.old*')) {
+                try { [System.IO.File]::Delete($oldFile) } catch {}
+            }
+        } catch {}
 
-        # Stage in the same directory so Move-Item stays on the same volume.
+        # Stage in the same directory so file move stays on the same volume.
         # Windows blocks overwriting a running executable, but allows renaming it.
         $staging = Join-Path $installDir ("cmint.exe.new." + [System.Guid]::NewGuid().ToString('N'))
-        Copy-Item -LiteralPath $binarySource -Destination $staging -Force
+        [System.IO.File]::Copy($binarySource, $staging, $true)
 
         $backup = $null
-        if (Test-Path -LiteralPath $binaryDest) {
+        if ([System.IO.File]::Exists($binaryDest)) {
             $candidate = Join-Path $installDir 'cmint.exe.old'
-            if (Test-Path -LiteralPath $candidate) {
+            if ([System.IO.File]::Exists($candidate)) {
                 $candidate = Join-Path $installDir ("cmint.exe.old." + [System.Guid]::NewGuid().ToString('N'))
             }
-            Move-Item -LiteralPath $binaryDest -Destination $candidate -Force
+            [System.IO.File]::Move($binaryDest, $candidate)
             $backup = $candidate
         }
 
         try {
-            Move-Item -LiteralPath $staging -Destination $binaryDest -Force
+            [System.IO.File]::Move($staging, $binaryDest)
             $staging = $null
         } catch {
-            if ($backup -and (Test-Path -LiteralPath $backup) -and -not (Test-Path -LiteralPath $binaryDest)) {
-                Move-Item -LiteralPath $backup -Destination $binaryDest -Force -ErrorAction SilentlyContinue
+            if ($backup -and [System.IO.File]::Exists($backup) -and -not [System.IO.File]::Exists($binaryDest)) {
+                try { [System.IO.File]::Move($backup, $binaryDest) } catch {}
             }
             throw
         }
 
         if ($backup) {
-            Remove-Item -LiteralPath $backup -Force -ErrorAction SilentlyContinue
+            # During `cmint upgrade`, $backup is the still-running parent cmint.exe so Delete throws;
+            # catching via .NET leaves PowerShell's $? = $true instead of causing a non-zero exit code.
+            try { [System.IO.File]::Delete($backup) } catch {}
         }
 
         if (Add-CmintUserPath -InstallDir $installDir) {
@@ -195,16 +261,23 @@ function Install-Cmint {
             $env:Path = if ($env:Path) { "$installDir;$env:Path" } else { $installDir }
         }
 
-        $installedVersion = & $binaryDest --version
-        Write-Host "Installed $installedVersion to $binaryDest"
+        $global:LASTEXITCODE = 0
+        $versionOut = (& $binaryDest --version 2>&1 | Out-String).Trim()
+        if ($LASTEXITCODE -ne 0 -or -not $versionOut) {
+            throw "Installed binary verification failed (exit code $LASTEXITCODE): $versionOut"
+        }
+        Write-Host "Installed $versionOut to $binaryDest"
         Write-Host "Run 'cmint doctor' to inspect your local C++ toolchain."
+        $global:LASTEXITCODE = 0
     } finally {
-        if ($staging -and (Test-Path -LiteralPath $staging)) {
-            Remove-Item -LiteralPath $staging -Force -ErrorAction SilentlyContinue
+        if ($staging) {
+            try {
+                if ([System.IO.File]::Exists($staging)) { [System.IO.File]::Delete($staging) }
+            } catch {}
         }
-        if (Test-Path -LiteralPath $tempDir) {
-            Remove-Item -LiteralPath $tempDir -Recurse -Force -ErrorAction SilentlyContinue
-        }
+        try {
+            if ([System.IO.Directory]::Exists($tempDir)) { [System.IO.Directory]::Delete($tempDir, $true) }
+        } catch {}
     }
 }
 
