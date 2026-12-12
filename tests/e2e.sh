@@ -84,18 +84,26 @@ if [[ -z "$VCPKG_ROOT_ARG" || ! -f "$VCPKG_ROOT_ARG/scripts/buildsystems/vcpkg.c
 fi
 VCPKG_ROOT_ABS="$(cd "$VCPKG_ROOT_ARG" && pwd)"
 
-for tool in python3 cmake ctest git clang-format; do
+for llvm_dir in "/opt/homebrew/opt/llvm/bin" "/opt/homebrew/bin" "/usr/local/opt/llvm/bin"; do
+    if [[ -d "$llvm_dir" && ":$PATH:" != *":$llvm_dir:"* ]]; then
+        export PATH="$PATH:$llvm_dir"
+    fi
+done
+
+for tool in python3 cmake ctest git; do
     if ! command -v "$tool" >/dev/null 2>&1; then
         echo "Error: required tool not found on PATH: $tool" >&2
         exit 1
     fi
 done
 
+HAS_CLANG_FORMAT=0
+if command -v clang-format >/dev/null 2>&1; then
+    HAS_CLANG_FORMAT=1
+fi
+
 HAS_CLANG_TIDY=0
 if command -v clang-tidy >/dev/null 2>&1; then
-    HAS_CLANG_TIDY=1
-elif [[ -x "/opt/homebrew/opt/llvm/bin/clang-tidy" ]]; then
-    export PATH="/opt/homebrew/opt/llvm/bin:$PATH"
     HAS_CLANG_TIDY=1
 fi
 
@@ -830,9 +838,13 @@ invoke_check --error "tests failed" -- test "$PROJECT"
 write_fixture "$SMOKE" "$SMOKE_TEXT"
 invoke_check -- test "$PROJECT"
 
-invoke_check --error "clang-format failed" -- format "$PROJECT" --check
-invoke_check -- format "$PROJECT"
-invoke_check -- format "$PROJECT" --check
+if [[ "$HAS_CLANG_FORMAT" == "1" ]]; then
+    invoke_check --error "clang-format failed" -- format "$PROJECT" --check
+    invoke_check -- format "$PROJECT"
+    invoke_check -- format "$PROJECT" --check
+else
+    echo "SKIP: clang-format not found; skipping format check"
+fi
 if [[ "$HAS_CLANG_TIDY" == "1" ]]; then
     invoke_check -- lint "$PROJECT"
 else
@@ -1158,13 +1170,15 @@ rm -rf "$PROJECT/assets" "$PROJECT/configs" "$PROJECT/.github"
 invoke_check -- build "$PROJECT"
 
 # 12. Verify every discovered leaf command succeeded at least once.
-python3 - "$LEAF_COMMANDS_FILE" "$RECORDS_FILE" "$CLI" "$HAS_CLANG_TIDY" <<'PY'
+python3 - "$LEAF_COMMANDS_FILE" "$RECORDS_FILE" "$CLI" "$HAS_CLANG_TIDY" "$HAS_CLANG_FORMAT" <<'PY'
 import json, sys
-leaf_file, records_file, cli, has_tidy = sys.argv[1:5]
+leaf_file, records_file, cli, has_tidy, has_fmt = sys.argv[1:6]
 leaves = [line.strip() for line in open(leaf_file, encoding="utf-8") if line.strip()]
 records = [json.loads(line) for line in open(records_file, encoding="utf-8") if line.strip()]
 for leaf in leaves:
     if leaf == "lint" and has_tidy != "1":
+        continue
+    if leaf == "format" and has_fmt != "1":
         continue
     covered = [
         r for r in records

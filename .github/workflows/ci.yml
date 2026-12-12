@@ -142,6 +142,20 @@ jobs:
         run: cmake --build build/native --parallel
       - name: Run unit and generated-project integration tests
         run: ctest --test-dir build/native --output-on-failure --no-tests=error --timeout 600
+      - name: Ensure clang-format on Linux runners
+        if: runner.os == 'Linux'
+        run: |
+          if ! command -v clang-format >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends clang-format
+          fi
+      - name: Run full end-to-end regression suite (Unix)
+        if: runner.os != 'Windows'
+        run: ./tests/e2e.sh --cli ./build/native/cmint --vcpkg-root "$RUNNER_TEMP/cmint-vcpkg" --report build/e2e-results.json
+      - name: Run full end-to-end regression suite (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: pwsh -NoProfile -File ./tests/e2e.ps1 -Cli ./build/native/cmint.exe -VcpkgRoot "$env:RUNNER_TEMP\cmint-vcpkg" -Report build/e2e-results.json
       - name: Install and package
         run: |
           build/native/cmint doctor
@@ -256,6 +270,7 @@ jobs:
           path: |
             build/native/Testing/Temporary/
             build/native/CMakeFiles/CMakeConfigureLog.yaml
+            build/e2e-results.json
           if-no-files-found: warn
           overwrite: true
           retention-days: 7

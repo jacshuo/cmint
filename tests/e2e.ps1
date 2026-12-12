@@ -17,30 +17,48 @@ $isArm64 = [Runtime.InteropServices.RuntimeInformation]::OSArchitecture -eq [Run
 $vsArch = if ($isArm64) { 'arm64' } else { 'x64' }
 $clCmd = Get-Command 'cl' -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
 $clArchMatches = $clCmd -and ($clCmd.Source -match ("[\\/]{0}[\\/]cl\.exe$" -f [regex]::Escape($vsArch)))
-if (-not (Get-Command 'ninja' -CommandType Application -ErrorAction SilentlyContinue) -or -not $clArchMatches) {
-    $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
-    if (Test-Path -LiteralPath $vswhere) {
+$vsInstallRoot = $null
+if (${env:ProgramFiles(x86)}) {
+    $vswhereProbe = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+    if (Test-Path -LiteralPath $vswhereProbe) {
         $vsComponent = if ($isArm64) { 'Microsoft.VisualStudio.Component.VC.Tools.ARM64' } else { 'Microsoft.VisualStudio.Component.VC.Tools.x86.x64' }
-        $vsPath = (& $vswhere -latest -products * -requires $vsComponent -property installationPath | Select-Object -First 1)
-        if ($vsPath) {
-            $vcvarsall = Join-Path $vsPath 'VC\Auxiliary\Build\vcvarsall.bat'
-            if (Test-Path -LiteralPath $vcvarsall) {
-                $envDump = & $env:ComSpec /c "call `"$vcvarsall`" $vsArch >nul && set"
-                if ($LASTEXITCODE -eq 0) {
-                    foreach ($line in $envDump) {
-                        $eq = $line.IndexOf('=')
-                        if ($eq -gt 0) {
-                            [Environment]::SetEnvironmentVariable($line.Substring(0, $eq), $line.Substring($eq + 1), 'Process')
-                        }
-                    }
+        $vsInstallRoot = (& $vswhereProbe -latest -products * -requires $vsComponent -property installationPath | Select-Object -First 1)
+    }
+}
+if ((-not (Get-Command 'ninja' -CommandType Application -ErrorAction SilentlyContinue) -or -not $clArchMatches) -and $vsInstallRoot) {
+    $vcvarsall = Join-Path $vsInstallRoot 'VC\Auxiliary\Build\vcvarsall.bat'
+    if (Test-Path -LiteralPath $vcvarsall) {
+        $envDump = & $env:ComSpec /c "call `"$vcvarsall`" $vsArch >nul && set"
+        if ($LASTEXITCODE -eq 0) {
+            foreach ($line in $envDump) {
+                $eq = $line.IndexOf('=')
+                if ($eq -gt 0) {
+                    [Environment]::SetEnvironmentVariable($line.Substring(0, $eq), $line.Substring($eq + 1), 'Process')
                 }
             }
         }
     }
 }
-foreach ($tool in @('cmake', 'ctest', 'ninja', 'cl', 'git', 'clang-format', 'clang-tidy')) {
+$llvmCandidateDirs = [Collections.Generic.List[string]]::new()
+if ($vsInstallRoot) {
+    if ($isArm64) { $llvmCandidateDirs.Add((Join-Path $vsInstallRoot 'VC\Tools\Llvm\ARM64\bin')) }
+    $llvmCandidateDirs.Add((Join-Path $vsInstallRoot 'VC\Tools\Llvm\x64\bin'))
+    $llvmCandidateDirs.Add((Join-Path $vsInstallRoot 'VC\Tools\Llvm\bin'))
+}
+if ($env:ProgramFiles) {
+    $llvmCandidateDirs.Add((Join-Path $env:ProgramFiles 'LLVM\bin'))
+}
+foreach ($llvmDir in $llvmCandidateDirs) {
+    if ((Test-Path -LiteralPath $llvmDir) -and (($env:Path -split ';') -notcontains $llvmDir)) {
+        $env:Path = "$env:Path;$llvmDir"
+    }
+}
+foreach ($tool in @('cmake', 'ctest', 'ninja', 'cl', 'git')) {
     $null = Get-Command $tool -CommandType Application -ErrorAction Stop
 }
+$hasClangFormat = [bool](Get-Command 'clang-format' -CommandType Application -ErrorAction SilentlyContinue)
+$hasClangTidy = [bool](Get-Command 'clang-tidy' -CommandType Application -ErrorAction SilentlyContinue)
+Write-Host "clang-format available: $hasClangFormat; clang-tidy available: $hasClangTidy"
 $cmakeExe = (Get-Command 'cmake' -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
 if (-not $Report) { $Report = Join-Path $Repository 'build\e2e-results.json' }
 $Report = [IO.Path]::GetFullPath($Report)
@@ -530,10 +548,18 @@ int main(int argc, char** argv) {
     try { $null = Invoke-Check @('test', $project) 'tests failed' }
     finally { Write-Fixture $smoke $smokeText }
     $null = Invoke-Check @('test', $project)
-    $null = Invoke-Check @('format', $project, '--check') 'clang-format failed'
-    $null = Invoke-Check @('format', $project)
-    $null = Invoke-Check @('format', $project, '--check')
-    $null = Invoke-Check @('lint', $project)
+    if ($hasClangFormat) {
+        $null = Invoke-Check @('format', $project, '--check') 'clang-format failed'
+        $null = Invoke-Check @('format', $project)
+        $null = Invoke-Check @('format', $project, '--check')
+    } else {
+        Write-Host 'SKIP: clang-format not found; skipping format check'
+    }
+    if ($hasClangTidy) {
+        $null = Invoke-Check @('lint', $project)
+    } else {
+        Write-Host 'SKIP: clang-tidy not found; skipping lint check'
+    }
     $null = Invoke-Check @('local', $project, '--yes', '--build-type', 'Release', '--lto', 'on')
     $null = Invoke-Check @('test', $project)
 
@@ -873,6 +899,8 @@ int main(int, char** argv) {
     $null = Invoke-Check @('build', $project)
 
     foreach ($leaf in $leafCommands) {
+        if ($leaf -eq 'format' -and -not $hasClangFormat) { continue }
+        if ($leaf -eq 'lint' -and -not $hasClangTidy) { continue }
         $covered = @($records | Where-Object {
             $invocation = $_.arguments -join ' '
             $_.executable -eq $cli -and $_.exit -eq 0 -and
@@ -892,7 +920,11 @@ int main(int, char** argv) {
             assertions = $script:assertions; results = @($records.ToArray()) } |
             ConvertTo-Json -Depth 10 | Set-Content -LiteralPath $Report -Encoding utf8
     } finally {
-        Remove-Item -LiteralPath $work -Recurse -Force
+        for ($attempt = 1; $attempt -le 5; $attempt++) {
+            if (-not (Test-Path -LiteralPath $work)) { break }
+            Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue
+            if (Test-Path -LiteralPath $work) { Start-Sleep -Milliseconds 300 }
+        }
         if (Test-Path -LiteralPath $work) { throw "Fixture cleanup failed: $work" }
         Write-Host "Temporary project removed. Report: $Report"
     }
