@@ -1,6 +1,7 @@
 #include "cmint/scaffold.hpp"
 
 #include <chrono>
+#include <cstdlib>
 #include <fstream>
 #include <iostream>
 #include <sstream>
@@ -782,6 +783,45 @@ void ergonomics_and_toolchain(const fs::path& root) {
                        [](const Json& f) { return f.at("path") == "apps/ergo/src/ide_helper.cxx"; }),
           "status --sync did not prune missing source file");
 }
+
+void path_probing(const fs::path& root) {
+    const auto restricted = root / "restricted";
+    const auto valid = root / "valid";
+    fs::create_directories(restricted);
+    fs::create_directories(valid);
+    const std::string tool_name = host_os() == "Windows" ? "cmint_probe_tool.exe" : "cmint_probe_tool";
+    const auto expected_tool = valid / tool_name;
+    write(expected_tool, "stub\n");
+
+    const auto old_path = environment("PATH");
+    auto set_path = [](const std::string& value) {
+#ifdef _WIN32
+        _putenv_s("PATH", value.c_str());
+#else
+        setenv("PATH", value.c_str(), 1);
+#endif
+    };
+    struct Restore {
+        fs::path restricted_dir;
+        std::string saved_path;
+        std::function<void(const std::string&)> setter;
+        ~Restore() {
+            std::error_code ec;
+            fs::permissions(restricted_dir, fs::perms::owner_all, fs::perm_options::replace, ec);
+            setter(saved_path);
+        }
+    } restore{restricted, old_path, set_path};
+
+#ifndef _WIN32
+    std::error_code perm_ec;
+    fs::permissions(restricted, fs::perms::none, fs::perm_options::replace, perm_ec);
+#endif
+    const std::string sep = host_os() == "Windows" ? ";" : ":";
+    set_path(restricted.string() + sep + valid.string());
+    const auto found = find_program("cmint_probe_tool");
+    check(found == fs::absolute(expected_tool),
+          "find_program should skip unreadable PATH entries and locate subsequent matches; got: " + found.string());
+}
 }
 
 int main() {
@@ -795,6 +835,7 @@ int main() {
         managed_tests(root / "managed-tests");
         compile_database(root / "database");
         ergonomics_and_toolchain(root / "ergonomics");
+        path_probing(root / "path-probing");
         fs::remove_all(root);
         std::cout << "All cmint tests passed\n";
         return 0;

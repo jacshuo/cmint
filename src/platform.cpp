@@ -194,7 +194,11 @@ fs::path find_program(const std::string& name) {
         if (directory.empty()) continue;
         auto candidate = fs::path(directory) / name;
         if (host_os() == "Windows" && candidate.extension().empty()) candidate += ".exe";
-        if (fs::is_regular_file(candidate)) return fs::absolute(candidate);
+        std::error_code ec;
+        if (fs::is_regular_file(candidate, ec) && !ec) {
+            const auto abs = fs::absolute(candidate, ec);
+            return ec ? candidate : abs;
+        }
     }
     return {};
 }
@@ -202,7 +206,11 @@ fs::path find_program(const std::string& name) {
 std::string find_compiler_launcher() {
     for (const auto* name : {"ccache", "sccache"}) {
         const auto found = find_program(name);
-        if (!found.empty()) return fs::weakly_canonical(found).generic_string();
+        if (!found.empty()) {
+            std::error_code ec;
+            const auto canonical = fs::weakly_canonical(found, ec);
+            return (ec ? found : canonical).generic_string();
+        }
     }
     return {};
 }
@@ -234,7 +242,8 @@ std::vector<Toolchain> discover_toolchains() {
     auto add = [&](const fs::path& path, const std::string& family,
                    const std::string& architecture, const std::string& setup,
                    const std::string& ninja_path) {
-        if (!fs::is_regular_file(path) || is_compiler_wrapper(path)) return;
+        std::error_code file_ec;
+        if (!fs::is_regular_file(path, file_ec) || file_ec || is_compiler_wrapper(path)) return;
         // Preserve symlink filename (e.g. clang++ -> clang-22) so Clang invokes its C++ driver.
         const auto normalized = fs::absolute(path).lexically_normal().generic_string();
         std::error_code ec;
@@ -304,11 +313,15 @@ std::vector<Toolchain> discover_toolchains() {
             if (!directory.empty()) directories.insert(directory);
         const std::regex compiler_name(R"((g\+\+|clang\+\+)(-[0-9]+)?)");
         for (const auto& directory : directories) {
-            if (!fs::is_directory(directory)) continue;
-            for (const auto& item : fs::directory_iterator(directory)) {
-                const auto name = item.path().filename().string();
+            std::error_code dir_ec;
+            if (!fs::is_directory(directory, dir_ec) || dir_ec) continue;
+            fs::directory_iterator it(directory, fs::directory_options::skip_permission_denied, dir_ec);
+            if (dir_ec) continue;
+            for (; it != fs::directory_iterator(); it.increment(dir_ec)) {
+                if (dir_ec) break;
+                const auto name = it->path().filename().string();
                 if (std::regex_match(name, compiler_name))
-                    add(item.path(), name.starts_with("g++") ? "gcc" : "clang",
+                    add(it->path(), name.starts_with("g++") ? "gcc" : "clang",
                         host_arch(), "", ninja);
             }
         }
