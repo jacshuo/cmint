@@ -39,8 +39,23 @@ async function findRelease(github, repo, tag) {
         return (await github.rest.repos.getReleaseByTag({ ...repo, tag })).data;
     } catch (error) {
         if (error.status !== 404) throw error;
-        return null;
     }
+    // GitHub's getReleaseByTag returns 404 for draft releases; scan listReleases so
+    // retries reuse an existing draft instead of creating duplicate drafts.
+    if (github.paginate && github.rest?.repos?.listReleases) {
+        const releases = await github.paginate(github.rest.repos.listReleases, {
+            ...repo, per_page: 100,
+        });
+        return releases.find(release => release.tag_name === tag) || null;
+    }
+    return null;
+}
+
+function hasNewerVersionTag(tags, version) {
+    const targetParts = parseVersion(version);
+    return tags.some(candidate => candidate.name.startsWith('v') &&
+        versionPattern.test(candidate.name.slice(1)) &&
+        compareVersions(parseVersion(candidate.name.slice(1)), targetParts) < 0);
 }
 
 async function findRunTag(github, context, tags) {
@@ -80,9 +95,7 @@ async function prepare({ github, context, core }) {
             );
             tag = retryTag || `v${version}`;
             const release = await findRelease(github, context.repo, tag);
-            const newerTag = tags.some(candidate => candidate.name.startsWith('v') &&
-                versionPattern.test(candidate.name.slice(1)) &&
-                compareVersions(parseVersion(candidate.name.slice(1)), parseVersion(version)) < 0);
+            const newerTag = hasNewerVersionTag(tags, version);
             shouldPublish = (!release || release.draft) && !newerTag;
             if (newerTag) core.info(`A newer version than ${tag} exists; skipping this obsolete release`);
             else core.info(shouldPublish ? `Preparing ${tag}` : `${tag} is already published; skipping release`);
@@ -184,12 +197,21 @@ async function publish({ github, context, core }) {
             asset.size !== fs.statSync(path.join(directory, asset.name)).size)) {
         throw new Error('Release assets are incomplete; leaving the release as a draft');
     }
+    let makeLatest = 'true';
+    if (github.paginate && github.rest?.repos?.listTags) {
+        const latestTags = await github.paginate(github.rest.repos.listTags, {
+            ...repo, per_page: 100,
+        });
+        if (hasNewerVersionTag(latestTags, version)) {
+            makeLatest = 'false';
+        }
+    }
     const published = await github.rest.repos.updateRelease({
-        ...repo, release_id: release.id, draft: false, make_latest: 'true',
+        ...repo, release_id: release.id, draft: false, make_latest: makeLatest,
     });
     core.info(`Published ${published.data.html_url}`);
     await core.summary.addHeading(`Published ${tag}`)
         .addLink('Download binaries', published.data.html_url).write();
 }
 
-module.exports = { selectVersion, findRunTag, archiveNames, prepare, publish };
+module.exports = { selectVersion, findRelease, findRunTag, archiveNames, prepare, publish };

@@ -458,7 +458,7 @@ cmint format --check && cmint lint && cmint test
 | | `cmint deps edit [port]` | Interactive UML dependency editor |
 | | `cmint deps remove [port...]` | Remove one or more vcpkg packages and unlink all targets/kits |
 | | `cmint baseline [dir]` | Pin local vcpkg HEAD into `vcpkg.json` |
-| **Local / Prebuilt (`vendor`)** | `cmint vendor list` | Show vendored libraries (`SHARED`/`STATIC`/`INTERFACE`/`CMAKE`) & links |
+| **Local / Prebuilt (`vendor`)** | `cmint vendor list` | Show vendored libraries (`SHARED`/`STATIC`/`INTERFACE`/`CMAKE`/`PREFIX`) & links |
 | | `cmint vendor add [name]` | Interactive/CLI add for DLL/lib/so/dylib, header-only SDK, or local CMake subdir |
 | | `cmint vendor edit [name]` | Interactive/CLI edit for paths, `--cmake-target`, defines, or target/kit links |
 | | `cmint vendor remove [name...]` | Remove one or more vendors and unlink all targets/kits (`--delete-files` cleans `third_party/`) |

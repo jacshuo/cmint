@@ -1,0 +1,280 @@
+#pragma once
+
+#include "cmint/scaffold.hpp"
+
+#include <algorithm>
+#include <cctype>
+#include <set>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace cmint::detail {
+
+inline void require(bool condition, const std::string& message,
+                    ErrorCode code = ErrorCode::ValidationError,
+                    const std::string& hint = {}) {
+    if (!condition) throw CmintError(code, message, hint);
+}
+
+inline std::string to_lower_copy(std::string text) {
+    std::transform(text.begin(), text.end(), text.begin(),
+                   [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
+    return text;
+}
+
+inline std::string upper_copy(std::string text) {
+    std::transform(text.begin(), text.end(), text.begin(),
+                   [](unsigned char ch) { return static_cast<char>(std::toupper(ch)); });
+    return text;
+}
+
+inline std::string join_csv(const std::vector<std::string>& items) {
+    std::string out;
+    for (const auto& item : items) {
+        if (!out.empty()) out += ',';
+        out += item;
+    }
+    return out;
+}
+
+inline std::string join_json_csv(const Json& array) {
+    std::string out;
+    for (const auto& item : array) {
+        if (!out.empty()) out += ',';
+        out += item.get<std::string>();
+    }
+    return out;
+}
+
+inline bool is_unescaped_quote(std::string_view text, std::size_t index) {
+    if (index >= text.size() || text[index] != '"') return false;
+    std::size_t backslashes = 0;
+    while (index > backslashes && text[index - 1 - backslashes] == '\\') {
+        ++backslashes;
+    }
+    return (backslashes % 2) == 0;
+}
+
+inline std::vector<std::string> split_csv_quoted(const std::string& text) {
+    std::vector<std::string> out;
+    std::string current;
+    bool in_quotes = false;
+    for (std::size_t i = 0; i < text.size(); ++i) {
+        const char ch = text[i];
+        if (ch == '"' && is_unescaped_quote(text, i)) {
+            in_quotes = !in_quotes;
+            current += ch;
+        } else if (ch == ',' && !in_quotes) {
+            auto part = trim(current);
+            if (!part.empty()) out.push_back(std::move(part));
+            current.clear();
+        } else {
+            current += ch;
+        }
+    }
+    auto part = trim(current);
+    if (!part.empty()) out.push_back(std::move(part));
+    return out;
+}
+
+inline bool is_any_absolute_path(std::string_view path) {
+    if (path.empty()) return false;
+    if (path.front() == '/' || path.front() == '\\') return true;
+    if (path.size() >= 3 && std::isalpha(static_cast<unsigned char>(path[0])) &&
+        path[1] == ':' && (path[2] == '/' || path[2] == '\\')) {
+        return true;
+    }
+    if (path.size() >= 2 && std::isalpha(static_cast<unsigned char>(path[0])) && path[1] == ':') {
+        return true;
+    }
+    return false;
+}
+
+inline bool has_parent_traversal_or_unsafe_segments(std::string_view raw, bool allow_dot = false) {
+    if (raw.empty() || is_any_absolute_path(raw)) return true;
+    std::string normalized(raw);
+    std::replace(normalized.begin(), normalized.end(), '\\', '/');
+    std::size_t start = 0;
+    while (start <= normalized.size()) {
+        const auto slash = normalized.find('/', start);
+        const auto seg = normalized.substr(start, slash == std::string::npos ? std::string::npos : slash - start);
+        if (seg == ".." || (!allow_dot && seg == ".") || seg.find(':') != std::string::npos) {
+            return true;
+        }
+        if (slash == std::string::npos) break;
+        start = slash + 1;
+    }
+    return false;
+}
+
+inline std::string normalize_clean_relative_path(std::string raw) {
+    raw = trim(std::move(raw));
+    std::replace(raw.begin(), raw.end(), '\\', '/');
+    while (raw.size() > 1 && raw.back() == '/') raw.pop_back();
+    while (raw.starts_with("./")) raw.erase(0, 2);
+    return raw;
+}
+
+// Escape backslashes, double quotes, and $ so CMake quoted arguments treat text literally.
+inline std::string escape_cmake_literal(std::string_view value) {
+    std::string out;
+    out.reserve(value.size() + 4);
+    for (char ch : value) {
+        if (ch == '\\' || ch == '"' || ch == '$') out += '\\';
+        out += ch;
+    }
+    return out;
+}
+
+// Escape a literal payload embedded inside $<...:payload> inside a CMake double-quoted string.
+inline std::string escape_cmake_genex_payload(std::string_view value) {
+    std::string out;
+    out.reserve(value.size() + 8);
+    for (char ch : value) {
+        if (ch == '>') {
+            out += "$<ANGLE-R>";
+        } else if (ch == ';') {
+            out += "$<SEMICOLON>";
+        } else {
+            if (ch == '\\' || ch == '"' || ch == '$') out += '\\';
+            out += ch;
+        }
+    }
+    return out;
+}
+
+inline std::string cmake_bracket_argument(const std::string& text) {
+    std::string delimiter = "=";
+    while ((text + "]").find("]" + delimiter + "]") != std::string::npos) {
+        delimiter += '=';
+    }
+    return "[" + delimiter + "[\n" + text + "]" + delimiter + "]";
+}
+
+inline std::string normalize_platform_prefix(const std::string& token) {
+    const auto lower = to_lower_copy(token);
+    if (lower == "win" || lower == "windows") return "win";
+    if (lower == "macos" || lower == "darwin") return "macos";
+    if (lower == "linux") return "linux";
+    if (lower == "unix") return "unix";
+    return "";
+}
+
+inline std::string normalize_config_prefix(const std::string& token) {
+    const auto lower = to_lower_copy(token);
+    if (lower == "debug" || lower == "release" || lower == "relwithdebinfo" || lower == "minsizerel")
+        return lower;
+    return "";
+}
+
+inline std::string cmake_config_upper(const std::string& config_lower) {
+    if (config_lower == "debug") return "DEBUG";
+    if (config_lower == "release") return "RELEASE";
+    if (config_lower == "relwithdebinfo") return "RELWITHDEBINFO";
+    if (config_lower == "minsizerel") return "MINSIZEREL";
+    return "";
+}
+
+inline std::string cmake_config_name(const std::string& config_lower) {
+    if (config_lower == "debug") return "Debug";
+    if (config_lower == "release") return "Release";
+    if (config_lower == "relwithdebinfo") return "RelWithDebInfo";
+    if (config_lower == "minsizerel") return "MinSizeRel";
+    return "";
+}
+
+inline const std::set<std::string>& reserved_target_and_device_names() {
+    static const std::set<std::string> names{
+        "all", "clean", "help", "test", "install", "package",
+        "edit_cache", "rebuild_cache", "build", "con", "prn", "aux", "nul",
+        "com1", "com2", "com3", "com4", "com5", "com6", "com7", "com8", "com9",
+        "lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9"
+    };
+    return names;
+}
+
+inline const std::set<std::string>& reserved_device_names() {
+    static const std::set<std::string> names{
+        "con", "prn", "aux", "nul",
+        "com1", "com2", "com3", "com4", "com5", "com6", "com7", "com8", "com9",
+        "lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9"
+    };
+    return names;
+}
+
+inline const std::set<std::string>& cpp_keywords() {
+    static const std::set<std::string> keywords{
+        "alignas", "alignof", "and", "and_eq", "asm", "auto", "bitand", "bitor", "bool", "break",
+        "case", "catch", "char", "char8_t", "char16_t", "char32_t", "class", "compl", "concept",
+        "const", "consteval", "constexpr", "constinit", "const_cast", "continue", "co_await",
+        "co_return", "co_yield", "decltype", "default", "delete", "do", "double", "dynamic_cast",
+        "else", "enum", "explicit", "export", "extern", "false", "float", "for", "friend", "goto",
+        "if", "inline", "int", "long", "mutable", "namespace", "new", "noexcept", "not", "not_eq",
+        "nullptr", "operator", "or", "or_eq", "private", "protected", "public", "register",
+        "reinterpret_cast", "requires", "return", "short", "signed", "sizeof", "static",
+        "static_assert", "static_cast", "std", "struct", "switch", "template", "this",
+        "thread_local", "throw", "true", "try", "typedef", "typeid", "typename", "union",
+        "unsigned", "using", "virtual", "void", "volatile", "wchar_t", "while", "xor", "xor_eq"
+    };
+    return keywords;
+}
+
+inline bool is_valid_namespace_segment(const std::string& seg) {
+    if (seg.empty() || !(seg.front() >= 'a' && seg.front() <= 'z')) return false;
+    if (seg.find("__") != std::string::npos) return false;
+    for (char ch : seg) {
+        if (!((ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch == '_')) return false;
+    }
+    return !cpp_keywords().contains(seg) && !reserved_target_and_device_names().contains(seg);
+}
+
+inline bool is_cmake_link_keyword(const std::string& token) {
+    return token == "PRIVATE" || token == "PUBLIC" || token == "INTERFACE" ||
+           token == "debug" || token == "optimized" || token == "general";
+}
+
+inline bool is_shared_library_filename(const std::string& raw_path) {
+    const auto fname = to_lower_copy(fs::path(raw_path).filename().string());
+    const auto ext = to_lower_copy(fs::path(raw_path).extension().string());
+    if (ext == ".dll" || ext == ".dylib" || ext == ".so") return true;
+    // Match versioned shared libraries such as libfoo.so.1 or libfoo.so.1.2.3
+    const auto so_pos = fname.find(".so.");
+    if (so_pos != std::string::npos && so_pos + 4 < fname.size()) {
+        for (std::size_t i = so_pos + 4; i < fname.size(); ++i) {
+            if (!std::isdigit(static_cast<unsigned char>(fname[i])) && fname[i] != '.') return false;
+        }
+        return true;
+    }
+    return false;
+}
+
+inline Json* find_target_mut(Json& config, const std::string& name) {
+    if (!config.contains("targets")) return nullptr;
+    for (auto& t : config["targets"])
+        if (t.at("name") == name) return &t;
+    return nullptr;
+}
+
+inline const Json* find_target(const Json& config, const std::string& name) {
+    if (!config.contains("targets")) return nullptr;
+    for (const auto& t : config.at("targets"))
+        if (t.at("name") == name) return &t;
+    return nullptr;
+}
+
+inline Json* find_kit_mut(Json& config, const std::string& name) {
+    if (!config.contains("kits")) return nullptr;
+    for (auto& k : config["kits"])
+        if (k.at("name") == name) return &k;
+    return nullptr;
+}
+
+inline const Json* find_kit(const Json& config, const std::string& name) {
+    if (!config.contains("kits")) return nullptr;
+    for (const auto& k : config.at("kits"))
+        if (k.at("name") == name) return &k;
+    return nullptr;
+}
+
+} // namespace cmint::detail

@@ -30,17 +30,45 @@ struct Toolchain {
     std::string ninja;
 };
 
+enum class ErrorCode {
+    ValidationError,
+    NotFound,
+    Conflict,
+    ToolFailed,
+    IoError,
+    InternalError
+};
+
+class CmintError : public std::runtime_error {
+    ErrorCode code_;
+    std::string hint_;
+
+public:
+    CmintError(ErrorCode code, const std::string& message, std::string hint = {})
+        : std::runtime_error(message), code_(code), hint_(std::move(hint)) {}
+    ErrorCode code() const noexcept { return code_; }
+    const std::string& hint() const noexcept { return hint_; }
+};
+
+struct UpgradeResult {
+    std::string current_version;
+    std::string target_version;
+    bool update_available{};
+};
+
 std::string host_os();
 std::string host_arch();
 std::string environment(const std::string& name);
-ProcessResult run(const std::vector<std::string>& arguments, const fs::path& cwd = {});
+ProcessResult run(const std::vector<std::string>& arguments, const fs::path& cwd = {},
+                  const std::map<std::string, std::string>& env_overrides = {});
+int run_passthrough(const std::vector<std::string>& arguments, const fs::path& cwd = {});
 fs::path find_program(const std::string& name);
 std::string find_compiler_launcher();
 std::vector<Toolchain> discover_toolchains();
 Json select_local(const std::vector<Toolchain>& tools, const std::string& id = "");
 void doctor(bool check_update = false);
-void upgrade_command(const std::string& requested_version, const std::string& install_dir,
-                     bool check_only, bool yes, bool dry_run);
+UpgradeResult upgrade_command(const std::string& requested_version, const std::string& install_dir,
+                              bool check_only, bool yes, bool dry_run);
 void ci_init_command(const fs::path& root, const Json& options, bool yes, bool dry_run);
 
 std::string read_text(const fs::path& path);
@@ -61,10 +89,15 @@ Json dependency(const std::string& port, const std::string& package = "",
 std::optional<std::pair<std::string, std::string>> known_dependency_mapping(const std::string& port);
 std::vector<std::string> split(const std::string& text, char delimiter);
 std::string trim(std::string text);
-class InputCancelled : public std::runtime_error {
+class InputCancelled : public CmintError {
 public:
-    using std::runtime_error::runtime_error;
+    explicit InputCancelled(const std::string& message)
+        : CmintError(ErrorCode::ValidationError, message,
+                     "Pass --yes and required arguments for non-interactive execution.") {}
 };
+
+void set_json_mode(bool enabled) noexcept;
+bool is_json_mode() noexcept;
 using InputValidator = std::function<void(const std::string&)>;
 std::string search_key(std::string text);
 std::vector<std::string> matching(const std::vector<std::string>& items, const std::string& query,

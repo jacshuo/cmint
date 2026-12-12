@@ -8,6 +8,23 @@
 #include <iostream>
 
 namespace cmint {
+namespace {
+thread_local bool g_json_mode = false;
+
+void input_error(const std::string& message) {
+    std::cout << "  " << terminal::color(terminal::error) << "Error: " << message
+              << terminal::color(terminal::reset) << "\n  Try again; q cancels.\n";
+}
+}
+
+void set_json_mode(bool enabled) noexcept {
+    g_json_mode = enabled;
+}
+
+bool is_json_mode() noexcept {
+    return g_json_mode;
+}
+
 std::string search_key(std::string text) {
     std::replace(text.begin(), text.end(), '\\', '/');
     for (auto& ch : text) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
@@ -29,17 +46,10 @@ std::vector<std::string> matching(const std::vector<std::string>& items, const s
     return partial;
 }
 
-namespace {
-void input_error(const std::string& message) {
-    std::cout << "  " << terminal::color(terminal::error) << "Error: " << message
-              << terminal::color(terminal::reset) << "\n  Try again; q cancels.\n";
-}
-}
-
 std::string pick(const std::vector<std::string>& items, const std::string& title,
                  std::string query, const std::string& fallback, bool multiple,
                  const InputValidator& validate, const std::map<std::string, std::string>& details) {
-    if (items.empty()) throw std::runtime_error("No items available: " + title);
+    if (items.empty()) throw CmintError(ErrorCode::NotFound, "No items available: " + title);
     constexpr std::size_t page_size = 12;
     std::size_t page = 0;
     const auto search = [&](const std::string& text, bool exact_first) {
@@ -84,8 +94,8 @@ std::string pick(const std::vector<std::string>& items, const std::string& title
         if (multiple) std::cout << "  Comma-separated numbers/names replace the list; '-' clears.\n";
         const auto typed = prompt(fallback.empty() ? "Select" : "Select [" + fallback + "]", "");
         const auto answer = typed.empty() ? fallback : typed;
-        if (typed == "n") { if (page + 1 < pages) ++page; continue; }
-        if (typed == "p") { if (page > 0) --page; continue; }
+        if (paginated && typed == "n") { if (page + 1 < pages) ++page; continue; }
+        if (paginated && typed == "p") { if (page > 0) --page; continue; }
         if (typed.starts_with('/')) { query = typed.substr(1); page = 0; continue; }
         std::string result, problem;
         const auto tokens = multiple ? split(answer, ',') : std::vector<std::string>{answer};
@@ -105,8 +115,10 @@ std::string pick(const std::vector<std::string>& items, const std::string& title
                 } else {
                     const auto found = search(token, true);
                     if (!token.empty() && found.size() == 1) selected = found.front();
-                    else {
-                        problem = found.empty() ? "No matches: " + token : "Ambiguous selection: " + token;
+                    else if (found.empty()) {
+                        problem = "No matches: " + token;
+                    } else {
+                        problem = "Ambiguous selection: " + token;
                         query = token;
                         page = 0;
                     }
@@ -136,10 +148,13 @@ std::string input_value(const std::string& title, const std::string& fallback,
     const auto checked = [&](const std::string& value) {
         if (validate) validate(value);
         if (!choices.empty()) {
-            for (const auto& item : multiple ? split(value, ',') : std::vector<std::string>{value}) {
-                if (multiple && value == "-") break;
+            if (multiple && trim(value) == "-") return;
+            const auto items = multiple ? split(value, ',') : std::vector<std::string>{value};
+            if (items.empty())
+                throw CmintError(ErrorCode::ValidationError, "Invalid selection for " + title + ": empty value");
+            for (const auto& item : items) {
                 if (std::find(choices.begin(), choices.end(), item) == choices.end())
-                    throw std::runtime_error("Invalid selection for " + title + ": " + item);
+                    throw CmintError(ErrorCode::ValidationError, "Invalid selection for " + title + ": " + item);
             }
         }
     };

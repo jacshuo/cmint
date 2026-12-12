@@ -731,7 +731,7 @@ cmint test
 | | `cmint deps edit [端口]` | ASCII 依赖链交互编辑（增删链接、改 visibility、改映射、卸载） |
 | | `cmint deps remove [端口...]` | 批量或单个移除 vcpkg 依赖并清理所有 target/kit 链接 |
 | | `cmint baseline [目录]` | 锁定当前 vcpkg HEAD 为团队 `builtin-baseline` |
-| **本地/预编译库（`vendor`）** | `cmint vendor list` | 展示已接入的本地/预编译外部库（`SHARED`/`STATIC`/`INTERFACE`/`CMAKE`）与绑定图 |
+| **本地/预编译库（`vendor`）** | `cmint vendor list` | 展示已接入的本地/预编译外部库（`SHARED`/`STATIC`/`INTERFACE`/`CMAKE`/`PREFIX`）与绑定图 |
 | | `cmint vendor add [名称]` | 交互/命令行接入 `.dll`/`.lib`/`.so`/`.dylib`/`.a`、纯头文件 SDK 或本地 CMake 子目录 |
 | | `cmint vendor edit [名称]` | 交互/命令行编辑路径、多平台/配置变体、`--cmake-target`、宏或 target/kit 链接 |
 | | `cmint vendor remove [名称...]` | 批量或单个移除外部库并清理全部链接（`--delete-files` 同步清理 `third_party/<名称>/`） |
@@ -756,7 +756,7 @@ cmint test
 ### 1. 编译与 CTest 基础测试（Windows / Linux / macOS）
 
 ```sh
-# 配置并编译（按平台选用 CMakePresets.json 中的预设，例如 macos / linux / windows）
+# 配置并编译（按平台选用 CMakePresets.json 中的预设：macos / linux / windows / windows-arm64）
 cmake --preset macos
 cmake --build --preset macos --parallel
 

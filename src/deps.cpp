@@ -1,4 +1,5 @@
 #include "cmint/scaffold.hpp"
+#include "internal.hpp"
 #include "terminal.hpp"
 
 #include <algorithm>
@@ -12,27 +13,13 @@
 
 namespace cmint {
 namespace {
-void require(bool condition, const std::string& message) {
-    if (!condition) throw std::runtime_error(message);
-}
-
-std::string join_csv(const std::vector<std::string>& items) {
-    std::string out;
-    for (const auto& item : items) {
-        if (!out.empty()) out += ',';
-        out += item;
-    }
-    return out;
-}
-
-std::string join_json_csv(const Json& array) {
-    std::string out;
-    for (const auto& item : array) {
-        if (!out.empty()) out += ',';
-        out += item.get<std::string>();
-    }
-    return out;
-}
+using detail::require;
+using detail::join_csv;
+using detail::join_json_csv;
+using detail::find_target;
+using detail::find_target_mut;
+using detail::find_kit;
+using detail::find_kit_mut;
 
 std::pair<std::string, std::vector<std::string>> parse_port_spec(const std::string& spec) {
     std::string name = trim(spec);
@@ -60,30 +47,6 @@ int find_dep_index(const Json& config, const std::string& port) {
     return -1;
 }
 
-Json* find_target_mut(Json& config, const std::string& name) {
-    for (auto& t : config["targets"])
-        if (t.at("name") == name) return &t;
-    return nullptr;
-}
-
-const Json* find_target(const Json& config, const std::string& name) {
-    for (const auto& t : config.at("targets"))
-        if (t.at("name") == name) return &t;
-    return nullptr;
-}
-
-Json* find_kit_mut(Json& config, const std::string& name) {
-    for (auto& k : config["kits"])
-        if (k.at("name") == name) return &k;
-    return nullptr;
-}
-
-const Json* find_kit(const Json& config, const std::string& name) {
-    for (const auto& k : config.at("kits"))
-        if (k.at("name") == name) return &k;
-    return nullptr;
-}
-
 bool kit_has_package(const Json& kit, const std::string& port) {
     if (!kit.contains("packages") || !kit.at("packages").is_array()) return false;
     for (const auto& p : kit.at("packages"))
@@ -100,10 +63,12 @@ bool target_links_dep(const Json& t, const Json& dep) {
 }
 
 std::string target_dep_scope(const Json& t, const Json& dep) {
+    if (t.at("kind") == "INTERFACE") return "INTERFACE";
     const std::string fallback = t.at("kind") == "EXECUTABLE" ? "PRIVATE" : "PUBLIC";
     for (const auto& imported : dep.at("targets")) {
         const auto key = imported.get<std::string>();
-        if (t.at("linkScopes").contains(key)) return t.at("linkScopes").at(key).get<std::string>();
+        if (t.contains("linkScopes") && t.at("linkScopes").contains(key))
+            return t.at("linkScopes").at(key).get<std::string>();
     }
     return fallback;
 }
@@ -262,12 +227,13 @@ void link_dep_to_target(Json& config, const Json& dep, const std::string& target
                         const std::string& scope) {
     require(!dep.at("targets").empty(), "Manifest-only dependency cannot be linked to targets");
     auto* t = find_target_mut(config, target_name);
-    require(t != nullptr, "Unknown target: " + target_name);
-    require(scope == "PRIVATE" || scope == "PUBLIC", "Visibility must be PRIVATE or PUBLIC");
+    require(t != nullptr, "Unknown target: " + target_name, ErrorCode::NotFound);
+    const bool is_iface = t->at("kind") == "INTERFACE";
+    require(is_iface || scope == "PRIVATE" || scope == "PUBLIC", "Visibility must be PRIVATE or PUBLIC");
     for (const auto& imported : dep.at("targets")) {
         if (std::find((*t)["links"].begin(), (*t)["links"].end(), imported) == (*t)["links"].end())
             (*t)["links"].push_back(imported);
-        (*t)["linkScopes"][imported.get<std::string>()] = scope;
+        if (!is_iface) (*t)["linkScopes"][imported.get<std::string>()] = scope;
     }
 }
 
@@ -403,17 +369,20 @@ std::optional<UsageHint> probe_vcpkg_usage(const fs::path& root, const std::stri
     try {
         const auto text = read_text(usage_path);
         UsageHint hint;
+        static const std::regex find_pkg_re(
+            R"(find_package\s*\(\s*([A-Za-z][A-Za-z0-9_.+-]*)(?:\s+(CONFIG|MODULE))?)");
+        static const std::regex link_re(
+            R"(target_link_libraries\s*\([^)]*?\b(?:PRIVATE|PUBLIC|INTERFACE)\s+([^)]+)\))");
+        static const std::regex tok_re(
+            R"([A-Za-z_][A-Za-z0-9_.+-]*(?:::[A-Za-z0-9_.+-]+)+)");
         std::smatch match;
-        if (std::regex_search(text, match,
-                std::regex(R"(find_package\s*\(\s*([A-Za-z][A-Za-z0-9_.+-]*)(?:\s+(CONFIG|MODULE))?)"))) {
+        if (std::regex_search(text, match, find_pkg_re)) {
             hint.package = match[1].str();
             if (match[2].matched) hint.mode = match[2].str();
         }
         std::vector<std::string> found_targets;
-        const std::regex link_re(R"(target_link_libraries\s*\([^)]*?\b(?:PRIVATE|PUBLIC|INTERFACE)\s+([^)]+)\))");
         for (std::sregex_iterator it(text.begin(), text.end(), link_re), end; it != end; ++it) {
             const auto body = (*it)[1].str();
-            const std::regex tok_re(R"([A-Za-z_][A-Za-z0-9_.:+-]*::[A-Za-z0-9_.:+-]+)");
             for (std::sregex_iterator tit(body.begin(), body.end(), tok_re), tend; tit != tend; ++tit) {
                 const auto tok = tit->str();
                 if (std::find(found_targets.begin(), found_targets.end(), tok) == found_targets.end())
@@ -459,16 +428,18 @@ std::string pick_scope_for_target(const Json& config, const std::string& target_
                                   const std::optional<std::string>& explicit_scope,
                                   bool yes, const std::string& fallback = "PRIVATE") {
     const auto* t = find_target(config, target_name);
-    require(t != nullptr, "Unknown target: " + target_name);
+    require(t != nullptr, "Unknown target: " + target_name, ErrorCode::NotFound);
+    if (t->at("kind") == "INTERFACE") return "PUBLIC";
     const bool is_exe = t->at("kind") == "EXECUTABLE";
     if (explicit_scope) {
         require(*explicit_scope == "PRIVATE" || *explicit_scope == "PUBLIC",
                 "Scope must be PRIVATE or PUBLIC");
         return *explicit_scope;
     }
-    if (is_exe || yes) return is_exe ? "PRIVATE" : fallback;
+    const std::string eff_fallback = (fallback == "INTERFACE") ? "PUBLIC" : fallback;
+    if (is_exe || yes) return is_exe ? "PRIVATE" : eff_fallback;
     return input_value("Link visibility for target " + target_name + " [" + t->at("kind").get<std::string>() + "]",
-                       fallback, {"PRIVATE", "PUBLIC"});
+                       eff_fallback, {"PRIVATE", "PUBLIC"});
 }
 
 std::string resolve_existing_port(const Json& config, const std::string& query, bool yes,
@@ -889,14 +860,28 @@ void edit_dep_command(const fs::path& root, const std::string& port_arg, const J
                 link_dep_to_kit(config, config.at("dependencies").at(dep_index), kname, scope, explicit_scope.has_value());
             }
         }
-        if (opts.contains("target") && opts.contains("scope")) {
+        if (opts.contains("target")) {
+            require(opts.contains("scope"),
+                    "--target in 'cmint deps edit' requires --scope <PRIVATE|PUBLIC> (use --add-target or --remove-target to change links)");
             const auto tname = opts.at("target").get<std::string>();
             const auto* t = find_target(config, tname);
-            require(t != nullptr, "Unknown target: " + tname);
+            require(t != nullptr, "Unknown target: " + tname, ErrorCode::NotFound);
+            require(t->at("kind") != "INTERFACE",
+                    "INTERFACE target '" + tname + "' always uses INTERFACE linkage");
             require(target_links_dep(*t, config.at("dependencies").at(dep_index)),
                     "Target '" + tname + "' does not link '" + port + "'. Use --add-target first.");
             link_dep_to_target(config, config.at("dependencies").at(dep_index), tname,
                                opts.at("scope").get<std::string>());
+        } else if (opts.contains("scope") && !opts.contains("addTarget") && !opts.contains("addKit")) {
+            const auto& cur_dep = config.at("dependencies").at(dep_index);
+            const auto linked = linked_targets_for_dep(config, cur_dep);
+            require(!linked.empty(),
+                    "Dependency '" + port + "' is not linked to any target; pass --add-target with --scope.");
+            for (const auto& tname : linked) {
+                const auto* t = find_target(config, tname);
+                if (t && target_links_dep(*t, cur_dep) && t->at("kind") != "INTERFACE")
+                    link_dep_to_target(config, cur_dep, tname, opts.at("scope").get<std::string>());
+            }
         }
         if (opts.contains("removeKit")) {
             for (const auto& kname : split(opts.at("removeKit").get<std::string>(), ','))
@@ -928,9 +913,20 @@ void edit_dep_command(const fs::path& root, const std::string& port_arg, const J
         if (!dep.at("targets").empty()) {
             actions.push_back("add-link");
             details["add-link"] = "Add target or kit dependency (with visibility)";
-            if (!linked_targets_for_dep(config, dep).empty()) {
-                actions.push_back("edit-visibility");
-                details["edit-visibility"] = "Change PRIVATE/PUBLIC visibility for a linked target";
+            const auto linked = linked_targets_for_dep(config, dep);
+            if (!linked.empty()) {
+                bool has_configurable_scope = false;
+                for (const auto& tname : linked) {
+                    const auto* t = find_target(config, tname);
+                    if (t && target_links_dep(*t, dep) && t->at("kind") != "INTERFACE") {
+                        has_configurable_scope = true;
+                        break;
+                    }
+                }
+                if (has_configurable_scope) {
+                    actions.push_back("edit-visibility");
+                    details["edit-visibility"] = "Change PRIVATE/PUBLIC visibility for a linked target";
+                }
                 actions.push_back("remove-link");
                 details["remove-link"] = "Remove a target or kit dependency link";
             }
@@ -958,13 +954,15 @@ void edit_dep_command(const fs::path& root, const std::string& port_arg, const J
         if (action == "add-link") {
             interactive_add_links(config, dep, std::nullopt, false);
         } else if (action == "edit-visibility") {
-            const auto linked = linked_targets_for_dep(config, dep);
+            std::vector<std::string> editable;
             std::map<std::string, std::string> tdetails;
-            for (const auto& tname : linked) {
+            for (const auto& tname : linked_targets_for_dep(config, dep)) {
                 const auto* t = find_target(config, tname);
+                if (!t || !target_links_dep(*t, dep) || t->at("kind") == "INTERFACE") continue;
+                editable.push_back(tname);
                 tdetails[tname] = "[" + t->at("kind").get<std::string>() + "] current=" + target_dep_scope(*t, dep);
             }
-            const auto chosen = pick(linked, "Select target to change visibility", "", "", false, {}, tdetails);
+            const auto chosen = pick(editable, "Select target to change visibility", "", "", false, {}, tdetails);
             const auto* t = find_target(config, chosen);
             const auto current = target_dep_scope(*t, dep);
             const auto next_scope = input_value("New visibility for " + chosen, current, {"PRIVATE", "PUBLIC"});
@@ -1118,11 +1116,12 @@ std::vector<std::string> direct_registered_includes(const fs::path& root, const 
         };
         add_linked(*owner);
     }
-    const std::regex directive(R"(^[ \t]*#[ \t]*include[ \t]*([<"])([^">]+)[">])");
+    static const std::regex directive(R"(^[ \t]*#[ \t]*include[ \t]*([<"])([^">]+)[">])");
     std::istringstream in(text);
     std::string line;
     std::set<std::string> dedup;
     while (std::getline(in, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
         std::smatch match;
         if (!std::regex_search(line, match, directive)) continue;
         std::vector<std::string> candidates;
@@ -1131,10 +1130,18 @@ std::vector<std::string> direct_registered_includes(const fs::path& root, const 
         for (const auto& sr : search_roots)
             candidates.push_back((fs::path(sr) / match[2].str()).lexically_normal().generic_string());
         for (const auto& cand : candidates) {
-            const auto it = std::find_if(config.at("files").begin(), config.at("files").end(),
-                                         [&](const Json& f) { return f.at("path") == cand; });
+            auto it = std::find_if(config.at("files").begin(), config.at("files").end(),
+                                   [&](const Json& f) { return f.at("path") == cand; });
+            if (it == config.at("files").end()) {
+                const auto cand_lower = detail::to_lower_copy(cand);
+                it = std::find_if(config.at("files").begin(), config.at("files").end(),
+                                  [&](const Json& f) {
+                                      return detail::to_lower_copy(f.at("path").get<std::string>()) == cand_lower;
+                                  });
+            }
             if (it != config.at("files").end()) {
-                if (dedup.insert(cand).second) found.push_back(cand);
+                const auto resolved_path = it->at("path").get<std::string>();
+                if (dedup.insert(resolved_path).second) found.push_back(resolved_path);
                 break;
             }
         }
@@ -1242,17 +1249,28 @@ void tree_command(const fs::path& input_root, const Json& options) {
         for (const auto& k : config.at("kits"))
             if (visible_kits.empty() ? visible_targets.contains(k.at("target")) : visible_kits.contains(k.at("name")))
                 out_kits.push_back(k);
-        for (const auto& cls : config.at("classes"))
-            if (visible_targets.contains(cls.at("target"))) out_classes.push_back(cls);
-        for (const auto& f : config.at("files"))
-            if (focused_file_path ? f.at("path") == *focused_file_path : visible_targets.contains(f.at("target")))
-                out_files.push_back(f);
+        for (const auto& cls : config.at("classes")) {
+            const bool match_cls = !focus_kit_q.empty()
+                ? visible_kits.contains(cls.at("kit").get<std::string>())
+                : visible_targets.contains(cls.at("target"));
+            if (match_cls) out_classes.push_back(cls);
+        }
+        for (const auto& f : config.at("files")) {
+            const bool match_file = focused_file_path
+                ? f.at("path") == *focused_file_path
+                : (!focus_kit_q.empty()
+                    ? visible_kits.contains(f.at("kit").get<std::string>())
+                    : visible_targets.contains(f.at("target")));
+            if (match_file) out_files.push_back(f);
+        }
         for (const auto& tc : config.value("testCases", Json::array()))
             if (visible_targets.contains(tc.at("target"))) out_tests.push_back(tc);
         std::cout << json_text(Json{
             {"focus", focus_label}, {"targets", out_targets}, {"kits", out_kits},
             {"classes", out_classes}, {"files", out_files},
-            {"dependencies", config.at("dependencies")}, {"testCases", out_tests}
+            {"dependencies", config.at("dependencies")},
+            {"vendors", config.value("vendors", Json::array())},
+            {"testCases", out_tests}
         });
         return;
     }

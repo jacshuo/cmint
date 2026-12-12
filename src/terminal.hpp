@@ -43,8 +43,11 @@ inline bool is_tty() {
 }
 
 inline const char* color(const char* style, bool stderr_stream = false) {
+    if (stderr_stream) {
+        static const bool stderr_color = supports_color(true);
+        return stderr_color ? style : "";
+    }
     static const bool stdout_color = supports_color(false);
-    static const bool stderr_color = supports_color(true);
-    return (stderr_stream ? stderr_color : stdout_color) ? style : "";
+    return stdout_color ? style : "";
 }
 }

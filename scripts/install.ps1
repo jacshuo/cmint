@@ -1,10 +1,85 @@
 $ErrorActionPreference = 'Stop'
 
+function Resolve-CmintLatestVersion {
+    param([Parameter(Mandatory = $true)][string]$Repo)
+
+    $latestPage = "https://github.com/$Repo/releases/latest"
+    try {
+        $req = [System.Net.HttpWebRequest]::Create($latestPage)
+        $req.Method = 'HEAD'
+        $req.AllowAutoRedirect = $true
+        $req.Timeout = 15000
+        $req.UserAgent = 'cmint-installer'
+        $resp = $req.GetResponse()
+        try {
+            $finalPath = $resp.ResponseUri.AbsolutePath
+            if ($finalPath -match '/releases/tag/v([0-9]+\.[0-9]+\.[0-9]+)$') {
+                return $Matches[1]
+            }
+        } finally {
+            $resp.Close()
+        }
+    } catch {
+        # Fall back to GitHub REST API below if redirect probing is blocked.
+    }
+
+    $release = Invoke-RestMethod -Uri "https://api.github.com/repos/$Repo/releases/latest" -Headers @{ 'User-Agent' = 'cmint-installer' }
+    if (-not $release -or -not $release.tag_name) {
+        throw "Could not resolve latest release from $latestPage"
+    }
+    return ([string]$release.tag_name).TrimStart('v')
+}
+
+function Add-CmintUserPath {
+    param([Parameter(Mandatory = $true)][string]$InstallDir)
+
+    $normTarget = $InstallDir.TrimEnd('\', '/')
+    $envKey = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment', $true)
+    if (-not $envKey) { return $false }
+    try {
+        $rawPath = [string]$envKey.GetValue('Path', '', [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+        $rawEntries = if ($rawPath) { @($rawPath.Split(';') | Where-Object { $_ -ne '' }) } else { @() }
+        $alreadyPresent = $false
+        foreach ($entry in $rawEntries) {
+            $expanded = [Environment]::ExpandEnvironmentVariables($entry).TrimEnd('\', '/')
+            if (($entry.TrimEnd('\', '/') -ieq $normTarget) -or ($expanded -ieq $normTarget)) {
+                $alreadyPresent = $true
+                break
+            }
+        }
+        if (-not $alreadyPresent) {
+            $newRawPath = (($rawEntries + $InstallDir) -join ';')
+            # Write as ExpandString (REG_EXPAND_SZ) so existing %USERPROFILE% / %SystemRoot% entries stay intact.
+            $envKey.SetValue('Path', $newRawPath, [Microsoft.Win32.RegistryValueKind]::ExpandString)
+            return $true
+        }
+        return $false
+    } finally {
+        $envKey.Close()
+    }
+}
+
 function Install-Cmint {
     [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 
     $repo = if ($env:CMINT_REPO) { $env:CMINT_REPO } else { 'jacshuo/cmint' }
-    $installDir = if ($env:CMINT_INSTALL_DIR) { $env:CMINT_INSTALL_DIR } else { Join-Path $env:LOCALAPPDATA 'cmint\bin' }
+    if ($repo -notmatch '^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$') {
+        throw "Invalid CMINT_REPO '$repo' (expected owner/repo)"
+    }
+
+    if ($env:CMINT_INSTALL_DIR) {
+        $rawInstallDir = $env:CMINT_INSTALL_DIR
+    } elseif ($env:LOCALAPPDATA) {
+        $rawInstallDir = Join-Path $env:LOCALAPPDATA 'cmint\bin'
+    } else {
+        throw 'LOCALAPPDATA is not set; specify CMINT_INSTALL_DIR explicitly'
+    }
+    $installDir = [System.IO.Path]::GetFullPath($rawInstallDir)
+    $rootPath = [System.IO.Path]::GetPathRoot($installDir)
+    if ($installDir -ne $rootPath) {
+        $installDir = $installDir.TrimEnd('\', '/')
+    }
+
     $requestedVersion = $env:CMINT_VERSION
 
     $arch = $env:PROCESSOR_ARCHITEW6432
@@ -20,11 +95,10 @@ function Install-Cmint {
     if ($requestedVersion) {
         $resolvedVersion = $requestedVersion.TrimStart('v')
     } else {
-        $release = Invoke-RestMethod -Uri "https://api.github.com/repos/$repo/releases/latest" -Headers @{ 'User-Agent' = 'cmint-installer' }
-        if (-not $release -or -not $release.tag_name) {
-            throw "Could not resolve latest release from https://api.github.com/repos/$repo/releases/latest"
-        }
-        $resolvedVersion = ([string]$release.tag_name).TrimStart('v')
+        $resolvedVersion = Resolve-CmintLatestVersion -Repo $repo
+    }
+    if ($resolvedVersion -notmatch '^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$') {
+        throw "Invalid release version '$resolvedVersion' (expected major.minor.patch)"
     }
 
     $tag = "v$resolvedVersion"
@@ -32,7 +106,7 @@ function Install-Cmint {
     $baseUrl = "https://github.com/$repo/releases/download/$tag"
 
     $tempDir = Join-Path ([System.IO.Path]::GetTempPath()) ("cmint-install-" + [System.Guid]::NewGuid().ToString('N'))
-    New-Item -ItemType Directory -Path $tempDir -Force | Out-Null
+    [void][System.IO.Directory]::CreateDirectory($tempDir)
     $staging = $null
 
     try {
@@ -45,9 +119,12 @@ function Install-Cmint {
 
         $expected = $null
         foreach ($line in (Get-Content -LiteralPath $sumsPath)) {
-            if ($line -match '^([0-9a-fA-F]{64})\s+(.+)$' -and $Matches[2].Trim() -eq $archive) {
-                $expected = $Matches[1].ToLower()
-                break
+            if ($line -match '^([0-9a-fA-F]{64})\s+(.+)$') {
+                $entryName = $Matches[2].Trim().TrimStart('*')
+                if ($entryName -eq $archive) {
+                    $expected = $Matches[1].ToLower()
+                    break
+                }
             }
         }
         if (-not $expected) {
@@ -67,12 +144,12 @@ function Install-Cmint {
             throw 'Archive did not contain bin\cmint.exe'
         }
 
-        New-Item -ItemType Directory -Path $installDir -Force | Out-Null
+        [void][System.IO.Directory]::CreateDirectory($installDir)
         $binaryDest = Join-Path $installDir 'cmint.exe'
 
         # Clean up any leftover backups from a previous self-upgrade.
         Get-ChildItem -LiteralPath $installDir -Filter 'cmint.exe.old*' -File -ErrorAction SilentlyContinue |
-            Remove-Item -Force -ErrorAction SilentlyContinue
+            ForEach-Object { Remove-Item -LiteralPath $_.FullName -Force -ErrorAction SilentlyContinue }
 
         # Stage in the same directory so Move-Item stays on the same volume.
         # Windows blocks overwriting a running executable, but allows renaming it.
@@ -103,18 +180,18 @@ function Install-Cmint {
             Remove-Item -LiteralPath $backup -Force -ErrorAction SilentlyContinue
         }
 
-        $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
-        $entries = @()
-        if ($userPath) {
-            $entries = @($userPath.Split(';') | Where-Object { $_ -ne '' })
-        }
-        if ($entries -notcontains $installDir) {
-            $newUserPath = (($entries + $installDir) -join ';')
-            [Environment]::SetEnvironmentVariable('Path', $newUserPath, 'User')
+        if (Add-CmintUserPath -InstallDir $installDir) {
             Write-Host "Added $installDir to your user PATH."
         }
-        $currentEntries = if ($env:Path) { @($env:Path.Split(';')) } else { @() }
-        if ($currentEntries -notcontains $installDir) {
+        $currentEntries = if ($env:Path) { @($env:Path.Split(';') | ForEach-Object { $_.TrimEnd('\', '/') }) } else { @() }
+        $hasInSession = $false
+        foreach ($ce in $currentEntries) {
+            if ($ce -ieq $installDir.TrimEnd('\', '/')) {
+                $hasInSession = $true
+                break
+            }
+        }
+        if (-not $hasInSession) {
             $env:Path = if ($env:Path) { "$installDir;$env:Path" } else { $installDir }
         }
 
@@ -125,7 +202,9 @@ function Install-Cmint {
         if ($staging -and (Test-Path -LiteralPath $staging)) {
             Remove-Item -LiteralPath $staging -Force -ErrorAction SilentlyContinue
         }
-        Remove-Item -LiteralPath $tempDir -Recurse -Force -ErrorAction SilentlyContinue
+        if (Test-Path -LiteralPath $tempDir) {
+            Remove-Item -LiteralPath $tempDir -Recurse -Force -ErrorAction SilentlyContinue
+        }
     }
 }
 

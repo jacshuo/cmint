@@ -1,6 +1,9 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { selectVersion, findRunTag, prepare, publish } = require('./release.cjs');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const { selectVersion, findRelease, findRunTag, archiveNames, prepare, publish } = require('./release.cjs');
 
 const tag = (name, sha = 'previous') => ({ name, commit: { sha } });
 
@@ -50,6 +53,104 @@ test('manual retry finds its annotated tag rather than another run on the same c
     assert.equal(await findRunTag(github, { ...context, runId: 43 }, [
         tag('v0.2.0', 'current'),
     ]), null);
+});
+
+test('findRelease falls back to listReleases to locate draft releases on 404', async () => {
+    const draft = { id: 99, tag_name: 'v1.2.3', draft: true };
+    const github = {
+        paginate: async (fn) => fn(),
+        rest: {
+            repos: {
+                getReleaseByTag: async () => {
+                    const err = new Error('Not Found');
+                    err.status = 404;
+                    throw err;
+                },
+                listReleases: async () => [{ id: 1, tag_name: 'v1.2.2', draft: false }, draft],
+            },
+        },
+    };
+    const found = await findRelease(github, { owner: 'owner', repo: 'repo' }, 'v1.2.3');
+    assert.deepEqual(found, draft);
+    const missing = await findRelease(github, { owner: 'owner', repo: 'repo' }, 'v9.9.9');
+    assert.equal(missing, null);
+});
+
+test('publish reuses an existing draft release and avoids downgrading latest if a newer tag exists', async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'cmint-rel-test-'));
+    const origCwd = process.cwd();
+    const origVer = process.env.RELEASE_VERSION;
+    const origTag = process.env.RELEASE_TAG;
+    try {
+        const dist = path.join(tmp, 'dist');
+        fs.mkdirSync(dist);
+        for (const name of archiveNames('1.2.3')) {
+            fs.writeFileSync(path.join(dist, name), `payload-${name}`);
+        }
+        process.chdir(tmp);
+        process.env.RELEASE_VERSION = '1.2.3';
+        process.env.RELEASE_TAG = 'v1.2.3';
+
+        let createCalled = false;
+        let updatedPayload = null;
+        const uploadedAssets = [];
+        const github = {
+            paginate: async (fn, params) => fn(params),
+            rest: {
+                git: {
+                    getRef: async () => ({ data: { object: { sha: 'tag-sha' } } }),
+                },
+                repos: {
+                    getCommit: async () => ({ data: { sha: 'sha-123' } }),
+                    getReleaseByTag: async () => {
+                        const err = new Error('Not Found');
+                        err.status = 404;
+                        throw err;
+                    },
+                    listReleases: async () => [{ id: 777, tag_name: 'v1.2.3', draft: true }],
+                    createRelease: async () => {
+                        createCalled = true;
+                        return { data: { id: 888, draft: true } };
+                    },
+                    listReleaseAssets: async () => uploadedAssets,
+                    deleteReleaseAsset: async () => {},
+                    uploadReleaseAsset: async ({ name, data }) => {
+                        uploadedAssets.push({ id: uploadedAssets.length + 1, name, state: 'uploaded', size: data.length });
+                    },
+                    listTags: async () => [tag('v1.2.3', 'sha-123'), tag('v1.3.0', 'newer-sha')],
+                    updateRelease: async (payload) => {
+                        updatedPayload = payload;
+                        return { data: { html_url: 'https://example.invalid/releases/v1.2.3' } };
+                    },
+                },
+            },
+        };
+        const summary = {
+            addHeading() { return this; },
+            addLink() { return this; },
+            async write() {},
+        };
+        const core = { info() {}, summary };
+        const context = {
+            eventName: 'workflow_dispatch',
+            ref: 'refs/heads/main',
+            sha: 'sha-123',
+            runId: 55,
+            repo: { owner: 'owner', repo: 'repo' },
+        };
+        await publish({ github, context, core });
+        assert.equal(createCalled, false, 'publish should reuse existing draft release');
+        assert.equal(updatedPayload.release_id, 777);
+        assert.equal(updatedPayload.draft, false);
+        assert.equal(updatedPayload.make_latest, 'false');
+    } finally {
+        process.chdir(origCwd);
+        if (origVer === undefined) delete process.env.RELEASE_VERSION;
+        else process.env.RELEASE_VERSION = origVer;
+        if (origTag === undefined) delete process.env.RELEASE_TAG;
+        else process.env.RELEASE_TAG = origTag;
+        fs.rmSync(tmp, { recursive: true, force: true });
+    }
 });
 
 test('invalid increments and malformed base versions fail explicitly', () => {

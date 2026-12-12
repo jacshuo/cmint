@@ -1,4 +1,5 @@
 #include "cmint/scaffold.hpp"
+#include "internal.hpp"
 #include "terminal.hpp"
 
 #include <algorithm>
@@ -45,7 +46,7 @@ std::string extension(const Json& c, const char* key, const char* legacy,
     auto value = c.value(key, std::string(legacy));
     if (value.starts_with('.')) value.erase(0, 1);
     if (!supported.contains(value))
-        throw std::runtime_error(std::string("Unsupported ") + key + ": " + value);
+        throw CmintError(ErrorCode::ValidationError, std::string("Unsupported ") + key + ": " + value);
     return "." + value;
 }
 }
@@ -61,7 +62,8 @@ std::string source_extension(const Json& c) {
 std::string header_guard(const Json& c) {
     const auto value = c.value("headerGuard", std::string("guard"));
     if (value != "guard" && value != "pragma")
-        throw std::runtime_error("Unsupported headerGuard: " + value + " (expected guard or pragma)");
+        throw CmintError(ErrorCode::ValidationError,
+                         "Unsupported headerGuard: " + value + " (expected guard or pragma)");
     return value;
 }
 
@@ -71,7 +73,7 @@ std::optional<std::pair<std::string, std::string>> known_dependency_mapping(cons
         {"spdlog", {"spdlog", "spdlog::spdlog"}},
         {"nlohmann-json", {"nlohmann_json", "nlohmann_json::nlohmann_json"}},
         {"cli11", {"CLI11", "CLI11::CLI11"}},
-        {"catch2", {"Catch2", "Catch2::Catch2"}},
+        {"catch2", {"Catch2", "Catch2::Catch2WithMain"}},
         {"utfcpp", {"utf8cpp", "utf8cpp::utf8cpp"}},
         {"gtest", {"GTest", "GTest::gtest,GTest::gtest_main"}},
         {"benchmark", {"benchmark", "benchmark::benchmark"}},
@@ -96,19 +98,20 @@ std::optional<std::pair<std::string, std::string>> known_dependency_mapping(cons
 
 Json dependency(const std::string& port, const std::string& package,
                 const std::string& targets, const std::string& scope, const std::string& mode) {
-    std::string name = port;
+    std::string name = trim(port);
     std::vector<std::string> features;
     const auto open = name.find('[');
     if (open != std::string::npos) {
-        if (name.back() != ']') throw std::runtime_error("Expected port[feature1,feature2]");
+        if (name.back() != ']')
+            throw CmintError(ErrorCode::ValidationError, "Expected port[feature1,feature2]");
         features = split(name.substr(open + 1, name.size() - open - 2), ',');
-        name.resize(open);
+        name = trim(name.substr(0, open));
     }
     const auto known = known_dependency_mapping(name);
-    auto cmake_package = package;
+    auto cmake_package = trim(package);
     auto cmake_targets = targets;
     if (cmake_package.empty()) {
-        if (!known) throw std::runtime_error(
+        if (!known) throw CmintError(ErrorCode::ValidationError,
             "Unknown CMake mapping for " + name +
             ". Supply --package and --targets from the port's usage file, or --package - for manifest-only.");
         cmake_package = known->first;
@@ -125,37 +128,28 @@ Json dependency(const std::string& port, const std::string& package,
 
 void validate_config(const Json& c) {
     auto require = [](bool condition, const std::string& message) {
-        if (!condition) throw std::runtime_error(message);
+        if (!condition) throw CmintError(ErrorCode::ValidationError, message);
     };
     require(c.at("schema") == 2, "Unsupported project schema; create a project with this version of cmint");
     (void)header_extension(c);
     (void)source_extension(c);
     (void)header_guard(c);
-    const std::regex name("[a-z][a-z0-9]*([-_][a-z0-9]+)*");
-    const std::regex identifier("[a-z][a-z0-9_]*");
-    const std::regex port_name("[a-z0-9]+(-[a-z0-9]+)*");
-    const std::regex cmake_name("[A-Za-z][A-Za-z0-9_.+-]*");
-    const std::regex target_name("[A-Za-z_][A-Za-z0-9_.:+-]*");
+    static const std::regex name_re("[a-z][a-z0-9]*([-_][a-z0-9]+)*");
+    static const std::regex identifier_re("[a-z][a-z0-9_]*");
+    static const std::regex port_name_re("[a-z0-9]+(-[a-z0-9]+)*");
+    static const std::regex cmake_name_re("[A-Za-z][A-Za-z0-9_.+-]*");
+    static const std::regex target_name_re("[A-Za-z_][A-Za-z0-9_.+-]*(::[A-Za-z0-9_.+-]+)*");
+    static const std::regex version_re("[0-9]+\\.[0-9]+\\.[0-9]+");
+    static const std::regex sha_re("[0-9a-f]{40}");
+
     const auto project = c.at("name").get<std::string>();
     const auto ns = c.at("namespace").get<std::string>();
-    require(std::regex_match(project, name), "Project name: use lowercase letters, digits, '-' or '_'; start with a letter");
-    require(std::regex_match(ns, identifier) && ns.find("__") == std::string::npos,
+    require(std::regex_match(project, name_re),
+            "Project name: use lowercase letters, digits, '-' or '_'; start with a letter");
+    require(std::regex_match(ns, identifier_re) && ns.find("__") == std::string::npos,
             "Namespace: use lowercase letters, digits and single underscores; start with a letter");
-    const std::set<std::string> keywords{
-        "alignas","alignof","and","and_eq","asm","auto","bitand","bitor","bool","break",
-        "case","catch","char","char8_t","char16_t","char32_t","class","compl","concept",
-        "const","consteval","constexpr","constinit","const_cast","continue","co_await",
-        "co_return","co_yield","decltype","default","delete","do","double","dynamic_cast",
-        "else","enum","explicit","export","extern","false","float","for","friend","goto",
-        "if","inline","int","long","mutable","namespace","new","noexcept","not","not_eq",
-        "nullptr","operator","or","or_eq","private","protected","public","register",
-        "reinterpret_cast","requires","return","short","signed","sizeof","static",
-        "static_assert","static_cast","std","struct","switch","template","this",
-        "thread_local","throw","true","try","typedef","typeid","typename","union",
-        "unsigned","using","virtual","void","volatile","wchar_t","while","xor","xor_eq"
-    };
-    require(!keywords.contains(ns), "Namespace is a C++ keyword or reserved namespace");
-    require(std::regex_match(c.at("version").get<std::string>(), std::regex("[0-9]+\\.[0-9]+\\.[0-9]+")),
+    require(!detail::cpp_keywords().contains(ns), "Namespace is a C++ keyword or reserved namespace");
+    require(std::regex_match(c.at("version").get<std::string>(), version_re),
             "Version must be major.minor.patch");
     const auto layout = c.at("layout").get<std::string>();
     require(layout == "app" || layout == "layered" || layout == "library",
@@ -171,41 +165,54 @@ void validate_config(const Json& c) {
         require(layout != "layered" || !c.at("apps").empty(), "Layered layout requires at least one executable");
     }
     std::set<std::string> app_names;
-    const std::set<std::string> reserved{"all", "clean", "help", "test", "install", "package",
-        "edit_cache", "rebuild_cache", "build", "con", "prn", "aux", "nul",
-        "com1", "com2", "com3", "com4", "com5", "com6", "com7", "com8", "com9",
-        "lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9"};
+    const auto& reserved = detail::reserved_target_and_device_names();
     require(!reserved.contains(project) && !reserved.contains(ns), "Reserved project/namespace name");
     for (const auto& app : c.at("apps")) {
         const auto value = app.get<std::string>();
-        require(std::regex_match(value, name) && !reserved.contains(value) &&
+        require(std::regex_match(value, name_re) && !reserved.contains(value) &&
                 value != ns + "_core" && value != ns + "_tests" &&
                 app_names.insert(value).second, "Invalid, duplicate or reserved executable name: " + value);
     }
     require(c.at("tests").is_boolean() && c.at("vcpkg").is_boolean(), "tests and vcpkg must be booleans");
     const auto baseline = c.at("baseline").get<std::string>();
-    require(baseline.empty() || std::regex_match(baseline, std::regex("[0-9a-f]{40}")),
+    require(baseline.empty() || std::regex_match(baseline, sha_re),
             "vcpkg baseline must be a full lowercase 40-character Git commit SHA");
     require(c.at("dependencies").is_array(), "dependencies must be an array");
     require(c.at("vcpkg").get<bool>() || c.at("dependencies").empty(), "Dependencies require vcpkg=true");
     std::set<std::string> ports;
+    std::map<std::string, std::string> package_modes;
     for (const auto& dep : c.at("dependencies")) {
         const auto port = dep.at("port").get<std::string>();
-        require(std::regex_match(port, port_name) && ports.insert(port).second,
+        require(std::regex_match(port, port_name_re) && ports.insert(port).second,
                 "Invalid or duplicate vcpkg port: " + port);
         require(dep.at("features").is_array() && dep.at("targets").is_array(),
                 "Dependency features and targets must be arrays");
-        for (const auto& feature : dep.at("features"))
-            require(std::regex_match(feature.get<std::string>(), port_name), "Invalid vcpkg feature");
+        std::set<std::string> seen_features;
+        for (const auto& feature : dep.at("features")) {
+            const auto feat = feature.get<std::string>();
+            require(std::regex_match(feat, port_name_re) && seen_features.insert(feat).second,
+                    "Invalid or duplicate vcpkg feature: " + feat);
+        }
         require(dep.at("defaultFeatures").is_boolean(), "defaultFeatures must be boolean");
         const auto package = dep.at("package").get<std::string>();
         const auto mode = dep.value("mode", "CONFIG");
         require(mode == "CONFIG" || mode == "MODULE", "Dependency mode must be CONFIG or MODULE");
-        require(package.empty() || std::regex_match(package, cmake_name), "Invalid CMake package name");
+        require(package.empty() || std::regex_match(package, cmake_name_re), "Invalid CMake package name");
+        if (!package.empty()) {
+            const auto [it, inserted] = package_modes.emplace(package, mode);
+            require(inserted || it->second == mode,
+                    "Conflicting find modes for CMake package: " + package);
+        }
         require(!package.empty() || dep.at("targets").empty(), "Manifest-only dependencies cannot specify CMake targets");
         require(package.empty() || !dep.at("targets").empty(), "Supply at least one imported CMake target");
-        for (const auto& target : dep.at("targets"))
-            require(std::regex_match(target.get<std::string>(), target_name), "Invalid CMake imported target");
+        std::set<std::string> seen_targets;
+        for (const auto& target : dep.at("targets")) {
+            const auto t = target.get<std::string>();
+            require(std::regex_match(t, target_name_re) && !detail::is_cmake_link_keyword(t),
+                    "Invalid CMake imported target: " + t);
+            require(seen_targets.insert(t).second,
+                    "Duplicate CMake imported target: " + t);
+        }
         const auto scope = dep.at("scope").get<std::string>();
         require(scope == "PUBLIC" || scope == "PRIVATE", "Dependency scope must be PUBLIC or PRIVATE");
     }
@@ -213,6 +220,9 @@ void validate_config(const Json& c) {
 }
 
 std::string prompt(const std::string& label, const std::string& fallback) {
+    if (is_json_mode())
+        throw CmintError(ErrorCode::ValidationError,
+                         "Interactive input is disabled in --json mode; pass --yes and required options.");
     std::cout << "  " << label;
     if (!fallback.empty()) {
         std::cout << " " << terminal::color(terminal::accent) << '[' << fallback << ']'
@@ -237,6 +247,37 @@ bool confirm(const std::string& label, bool fallback) {
 }
 
 namespace {
+void unlink_all_vcpkg_dependencies(Json& c) {
+    std::set<std::string> vendor_targets;
+    for (const auto& v : c.value("vendors", Json::array())) {
+        if (v.contains("cmakeTarget")) vendor_targets.insert(v.at("cmakeTarget").get<std::string>());
+    }
+    std::set<std::string> dep_targets;
+    for (const auto& dep : c.value("dependencies", Json::array())) {
+        for (const auto& imported : dep.value("targets", Json::array())) {
+            const auto name = imported.get<std::string>();
+            if (!vendor_targets.contains(name)) dep_targets.insert(name);
+        }
+    }
+    if (c.contains("targets")) {
+        for (auto& t : c["targets"]) {
+            if (t.contains("links") && t.at("links").is_array()) {
+                auto& links = t["links"];
+                links.erase(std::remove_if(links.begin(), links.end(), [&](const Json& item) {
+                    return dep_targets.contains(item.get<std::string>());
+                }), links.end());
+            }
+            if (t.contains("linkScopes") && t.at("linkScopes").is_object()) {
+                for (const auto& dt : dep_targets) t["linkScopes"].erase(dt);
+            }
+        }
+    }
+    if (c.contains("kits")) {
+        for (auto& k : c["kits"]) k.erase("packages");
+    }
+    c["dependencies"] = Json::array();
+}
+
 Json wizard_once(Json c, bool editing) {
     const auto text_field = [&](const std::string& key, const std::string& title) {
         return input_value(title, c.at(key), {}, [&](const std::string& value) {
@@ -285,7 +326,8 @@ Json wizard_once(Json c, bool editing) {
         if (apps.empty()) apps = c.at("name");
         c["apps"] = split(input_value("Executable names (comma-separated; app layout accepts one)", apps, {},
             [&](const std::string& value) {
-                auto next = editing ? c : default_config("probe");
+                auto next = editing ? c : default_config(c.at("name").get<std::string>());
+                next["namespace"] = c.at("namespace");
                 next["layout"] = c.at("layout");
                 next["apps"] = split(value, ',');
                 if (editing) reconcile_structure(next);
@@ -368,8 +410,24 @@ Json wizard_once(Json c, bool editing) {
                     const auto scope = input_value("Link visibility", "PRIVATE", {"PRIVATE", "PUBLIC"});
                     try {
                         auto next = c;
-                        next["dependencies"].push_back(dependency(port, package == "auto" ? "" : package, targets, scope, mode));
-                        if (editing) reconcile_structure(next);
+                        const auto dep = dependency(port, package == "auto" ? "" : package, targets, scope, mode);
+                        next["dependencies"].push_back(dep);
+                        if (editing) {
+                            reconcile_structure(next);
+                            if (!dep.at("targets").empty() && next.contains("targets") && !next.at("targets").empty()) {
+                                auto& primary = next["targets"][0];
+                                const auto effective_scope = primary.at("kind") == "EXECUTABLE" ? "PRIVATE" : scope;
+                                for (const auto& imported : dep.at("targets")) {
+                                    if (std::find(primary["links"].begin(), primary["links"].end(), imported) ==
+                                        primary["links"].end()) {
+                                        primary["links"].push_back(imported);
+                                    }
+                                    if (primary.at("kind") != "INTERFACE") {
+                                        primary["linkScopes"][imported.get<std::string>()] = effective_scope;
+                                    }
+                                }
+                            }
+                        }
                         validate_config(next);
                         c = std::move(next);
                         break;
@@ -381,7 +439,7 @@ Json wizard_once(Json c, bool editing) {
         } else if (!c.at("dependencies").empty()) {
             if (!confirm("Disabling vcpkg requires removing all dependency mappings. Continue", false))
                 throw InputCancelled("Cancelled; project unchanged");
-            c["dependencies"] = Json::array();
+            unlink_all_vcpkg_dependencies(c);
         }
     }
     if (level == 3) {

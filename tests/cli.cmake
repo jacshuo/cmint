@@ -775,4 +775,48 @@ if(NOT cli_output MATCHES "Destination must be new or empty" OR
    NOT EXISTS "${project}/new-destination/CMakeLists.txt")
     message(FATAL_ERROR "Invalid destination did not allow entering a different directory")
 endif()
+
+# Regression checks: trailing-slash `new`, `status --sync --json`, `upgrade --check --json` & quote-safe install-dir,
+# non-interactive `--json` fail-fast validation, `tree --kit --json` filtering, and Fish completion scoping.
+set(trailing_project "${CMAKE_CURRENT_BINARY_DIR}/cli-trailing-${token}")
+run_cli(success new "${trailing_project}/" --yes --no-local)
+file(READ "${trailing_project}/.cmint/project.json" trailing_meta)
+string(JSON trailing_name GET "${trailing_meta}" name)
+if(NOT trailing_name MATCHES "^cli-trailing-")
+    message(FATAL_ERROR "Trailing slash destination produced unexpected project name: ${trailing_name}")
+endif()
+
+file(WRITE "${trailing_project}/apps/${trailing_name}/src/extra_sync.cpp" "int extra_sync() { return 0; }\n")
+run_cli(success status -C "${trailing_project}" --sync --yes --json)
+string(JSON sync_ok GET "${cli_output}" ok)
+string(JSON sync_reg_len LENGTH "${cli_output}" registeredFiles)
+if(NOT sync_ok OR NOT sync_reg_len EQUAL 1)
+    message(FATAL_ERROR "status --sync --yes --json returned unexpected payload:\n${cli_output}")
+endif()
+
+run_cli(success upgrade --version 1.1.0 --check --json)
+string(JSON upg_target GET "${cli_output}" targetVersion)
+if(NOT upg_target STREQUAL "1.1.0" OR NOT cli_output MATCHES "\"currentVersion\"" OR NOT cli_output MATCHES "\"updateAvailable\"")
+    message(FATAL_ERROR "upgrade --check --json missing structured version fields:\n${cli_output}")
+endif()
+run_cli(success upgrade --version 1.1.0 --install-dir "${CMAKE_CURRENT_BINARY_DIR}/dir'quote-${token}" --dry-run --yes)
+
+execute_process(COMMAND "${CLI}" add target -C "${trailing_project}" --json
+    RESULT_VARIABLE json_prompt_status OUTPUT_VARIABLE json_prompt_out ERROR_VARIABLE json_prompt_err)
+if(json_prompt_status EQUAL 0 OR NOT json_prompt_out MATCHES "\"code\": \"VALIDATION_ERROR\"")
+    message(FATAL_ERROR "Interactive command in --json mode without --yes must fail fast with VALIDATION_ERROR:\n${json_prompt_out}${json_prompt_err}")
+endif()
+
+run_cli(success tree "${deps_project}" --kit http --json)
+string(JSON kit_tree_has_vendors TYPE "${cli_output}" vendors)
+if(NOT kit_tree_has_vendors STREQUAL "ARRAY")
+    message(FATAL_ERROR "tree --json missing vendors array:\n${cli_output}")
+endif()
+
+run_cli(success completion fish)
+if(NOT cli_output MATCHES "not __fish_seen_subcommand_from")
+    message(FATAL_ERROR "Fish completion missing subcommand guard:\n${cli_output}")
+endif()
+
+file(REMOVE_RECURSE "${trailing_project}" "${deps_project}" "${vendor_project}" "${vendor_fixture}" "${lib_only}")
 file(REMOVE_RECURSE "${project}")

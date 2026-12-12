@@ -24,6 +24,17 @@
       }
     },
     {
+      "name": "windows-arm64",
+      "inherits": "base",
+      "condition": {"type": "equals", "lhs": "${hostSystemName}", "rhs": "Windows"},
+      "cacheVariables": {
+        "CMAKE_CXX_COMPILER": "cl",
+        "CMAKE_MSVC_RUNTIME_LIBRARY": "MultiThreaded$<$<CONFIG:Debug>:Debug>",
+        "VCPKG_TARGET_TRIPLET": "arm64-windows-static",
+        "VCPKG_HOST_TRIPLET": "arm64-windows-static"
+      }
+    },
+    {
       "name": "linux",
       "inherits": "base",
       "condition": {"type": "equals", "lhs": "${hostSystemName}", "rhs": "Linux"}
@@ -36,11 +47,13 @@
   ],
   "buildPresets": [
     {"name": "windows", "configurePreset": "windows"},
+    {"name": "windows-arm64", "configurePreset": "windows-arm64"},
     {"name": "linux", "configurePreset": "linux"},
     {"name": "macos", "configurePreset": "macos"}
   ],
   "testPresets": [
     {"name": "windows", "configurePreset": "windows", "output": {"outputOnFailure": true}},
+    {"name": "windows-arm64", "configurePreset": "windows-arm64", "output": {"outputOnFailure": true}},
     {"name": "linux", "configurePreset": "linux", "output": {"outputOnFailure": true}},
     {"name": "macos", "configurePreset": "macos", "output": {"outputOnFailure": true}}
   ]

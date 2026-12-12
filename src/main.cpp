@@ -1,4 +1,5 @@
 #include "cmint/scaffold.hpp"
+#include "internal.hpp"
 #include "terminal.hpp"
 
 #include <CLI/CLI.hpp>
@@ -41,34 +42,79 @@ bool has_json_flag(int argc, char** argv) {
     return false;
 }
 
-JsonErrorInfo classify_error(const std::string& message) {
-    const auto has = [&](const char* needle) { return message.find(needle) != std::string::npos; };
-    if (has("Not a managed cmint project"))
+std::string error_code_name(ErrorCode code) {
+    switch (code) {
+        case ErrorCode::ValidationError: return "VALIDATION_ERROR";
+        case ErrorCode::NotFound:        return "NOT_FOUND";
+        case ErrorCode::Conflict:        return "CONFLICT";
+        case ErrorCode::ToolFailed:      return "TOOL_FAILED";
+        case ErrorCode::IoError:         return "IO_ERROR";
+        case ErrorCode::InternalError:   return "INTERNAL_ERROR";
+    }
+    return "INTERNAL_ERROR";
+}
+
+std::string default_error_hint(ErrorCode code) {
+    switch (code) {
+        case ErrorCode::ValidationError:
+            return "Check command arguments and project settings with 'cmint show'.";
+        case ErrorCode::NotFound:
+            return "Inspect available items with 'cmint tree --json' or 'cmint list <entity> --json'.";
+        case ErrorCode::Conflict:
+            return "Use a different name/path, or inspect current state with 'cmint status --json'.";
+        case ErrorCode::ToolFailed:
+            return "Inspect toolchain setup with 'cmint doctor' or rerun without --json for build logs.";
+        case ErrorCode::IoError:
+            return "Check file permissions and paths, then retry.";
+        case ErrorCode::InternalError:
+            return "Rerun without --json for full details.";
+    }
+    return "Rerun without --json for full details.";
+}
+
+JsonErrorInfo classify_error_message(const std::string& message) {
+    const auto lower = detail::to_lower_copy(message);
+    const auto has = [&](const char* needle) {
+        return lower.find(detail::to_lower_copy(needle)) != std::string::npos;
+    };
+    if (has("not a managed cmint project"))
         return {"NOT_FOUND", "Run inside a cmint project directory or pass -C <path>."};
-    if (has("Project is locked"))
+    if (has("project is locked"))
         return {"CONFLICT", "Wait for any active cmint process to finish, or remove .cmint/lock if stale."};
-    if (has("Source still includes a file being removed"))
+    if (has("source still includes a file being removed"))
         return {"CONFLICT", "Update the referencing #include directives, or re-run with --force to remove anyway."};
-    if (has("already exists") || has("Refusing to overwrite") || has("must be new or empty") ||
+    if (has("already exists") || has("refusing to overwrite") || has("must be new or empty") ||
         has("changed during this operation") || has("collision"))
         return {"CONFLICT", "Use a different name/path, or inspect current state with 'cmint status --json'."};
     if (has("failed with exit code") || has("git init failed") ||
         has("clang-format failed") || has("clang-tidy failed"))
         return {"TOOL_FAILED", "Inspect toolchain setup with 'cmint doctor' or rerun without --json for build logs."};
-    if (has("Cannot read") || has("Cannot write") || has("Cannot replace") || has("Cannot remove") ||
-        has("Unsafe managed path") || has("symlink/reparse point"))
+    if (has("cannot read") || has("cannot write") || has("cannot replace") || has("cannot remove") ||
+        has("read failed") || has("write failed") || has("unsafe managed path") || has("symlink/reparse point"))
         return {"IO_ERROR", "Check file permissions and paths, then retry."};
-    if (has("not found") || has("Unknown ") || has("No executable") || has("No enabled tests") ||
-        has("No unique") || has("missing"))
-        return {"NOT_FOUND", "Inspect available items with 'cmint tree --json' or 'cmint list <entity> --json'."};
-    if (has("Run cmint local") || has("another OS"))
+    if (has("run cmint local") || has("another os"))
         return {"VALIDATION_ERROR", "Run 'cmint local --yes --json' to configure this machine."};
-    if (has("Enable vcpkg") || has("vcpkg root") || has("VCPKG_ROOT"))
+    if (has("enable vcpkg") || has("vcpkg root") || has("vcpkg_root"))
         return {"VALIDATION_ERROR", "Configure vcpkg with 'cmint local --yes --vcpkg-root <path>' or enable vcpkg first."};
-    if (has("Invalid ") || has("must be") || has("fixed after creation") ||
-        has("Unsupported ") || has("Tests are disabled") || has("Cancelled"))
+    if (has("invalid ") || has("must be") || has("fixed after creation") ||
+        has("unsupported ") || has("tests are disabled") || has("cancelled") || has("input ended") ||
+        has("interactive input"))
         return {"VALIDATION_ERROR", "Check command arguments and project settings with 'cmint show'."};
+    if (has("not found") || has("unknown ") || has("no executable") || has("no enabled tests") ||
+        has("no unique") || has("missing"))
+        return {"NOT_FOUND", "Inspect available items with 'cmint tree --json' or 'cmint list <entity> --json'."};
     return {"INTERNAL_ERROR", "Rerun without --json for full details."};
+}
+
+JsonErrorInfo classify_error(const std::exception& error) {
+    if (const auto* typed = dynamic_cast<const CmintError*>(&error)) {
+        auto info = classify_error_message(error.what());
+        const auto code = error_code_name(typed->code());
+        if (!typed->hint().empty()) return {code, typed->hint()};
+        if (info.code == code) return info;
+        return {code, default_error_hint(typed->code())};
+    }
+    return classify_error_message(error.what());
 }
 
 void emit_json_error(const std::string& code, const std::string& message, const std::string& hint) {
@@ -79,7 +125,8 @@ void emit_json_error(const std::string& code, const std::string& message, const 
 }
 
 template <typename Fn>
-void run_json_write(const std::string& command_name, bool dry_run, bool as_json, Fn&& fn) {
+void run_json_write(const std::string& command_name, bool dry_run, bool as_json, Fn&& fn,
+                    Json* extra_fields = nullptr) {
     if (!as_json) {
         fn();
         return;
@@ -87,25 +134,35 @@ void run_json_write(const std::string& command_name, bool dry_run, bool as_json,
     struct Guard {
         std::ostringstream buffer;
         std::streambuf* previous;
+        bool prev_json;
         bool active{true};
-        Guard() : previous(std::cout.rdbuf(buffer.rdbuf())) { begin_change_tracking(); }
+        Guard() : previous(std::cout.rdbuf(buffer.rdbuf())), prev_json(is_json_mode()) {
+            set_json_mode(true);
+            begin_change_tracking();
+        }
         ~Guard() {
             if (active) {
                 std::cout.rdbuf(previous);
+                set_json_mode(prev_json);
                 (void)end_change_tracking();
             }
         }
     } guard;
     fn();
     std::cout.rdbuf(guard.previous);
+    set_json_mode(guard.prev_json);
     const auto changed = end_change_tracking();
     guard.active = false;
-    std::cout << json_text(Json{
+    Json payload{
         {"ok", true},
         {"command", command_name},
         {"dryRun", dry_run},
         {"changedFiles", changed}
-    }) << std::flush;
+    };
+    if (extra_fields && extra_fields->is_object()) {
+        for (const auto& [k, v] : extra_fields->items()) payload[k] = v;
+    }
+    std::cout << json_text(payload) << std::flush;
 }
 
 struct DependencyOptions {
@@ -142,7 +199,7 @@ class HelpFormatter final : public CLI::Formatter {
     std::string highlight_name(std::string row) const {
         const auto start = row.find_first_not_of(' ');
         if (start == std::string::npos) return row;
-        const auto end = std::min(row.find("  ", start), row.find('\n'));
+        const auto end = std::min({row.find("  ", start), row.find('\n', start), row.size()});
         row.insert(end, terminal::color(terminal::reset));
         row.insert(start, terminal::color(terminal::accent));
         return row;
@@ -325,13 +382,20 @@ Json edit_local(Json old, const LocalOptions& options) {
 }
 
 void create_project(const NewOptions& options) {
+    auto normalize_dest = [](const std::string& value) {
+        auto path = fs::absolute(fs::path(value)).lexically_normal();
+        while (path.filename().empty() && path.has_parent_path() && path != path.root_path()) {
+            path = path.parent_path();
+        }
+        return path;
+    };
     const auto directory = input_value("Destination directory", "my-project", {},
-        [](const std::string& value) {
-            const auto path = fs::absolute(fs::path(value)).lexically_normal();
+        [&](const std::string& value) {
+            const auto path = normalize_dest(value);
             if (fs::exists(path) && (!fs::is_directory(path) || !fs::is_empty(path)))
-                throw std::runtime_error("Destination must be new or empty: " + path.string());
+                throw CmintError(ErrorCode::Conflict, "Destination must be new or empty: " + path.string());
         }, false, options.directory, options.yes);
-    const auto root = fs::absolute(fs::path(directory)).lexically_normal();
+    const auto root = normalize_dest(directory);
     auto config = default_config(options.name.value_or(root.filename().string()));
     if (options.name_space) config["namespace"] = *options.name_space;
     if (options.layout) config["layout"] = *options.layout;
@@ -341,7 +405,7 @@ void create_project(const NewOptions& options) {
     if (options.header_guard) config["headerGuard"] = *options.header_guard;
     if (config.at("layout") == "library") config["apps"] = Json::array();
     if (options.apps) config["apps"] = split(*options.apps, ',');
-    if (options.standard) set_value(config, "standard", *options.standard);
+    if (options.standard) config["standard"] = std::stoi(*options.standard);
     if (options.tests) config["tests"] = true;
     if (options.vcpkg) config["vcpkg"] = true;
     if (!options.yes) config = wizard(config, false);
@@ -528,8 +592,12 @@ void print_completion(const CLI::App& app, const std::string& shell) {
                     std::cout << "                    '" << child->get_name() << ':' << escape_single_quotes(child->get_description()) << "'\n";
                 }
                 std::cout << "                )\n"
-                             "                _describe -t subcommands 'subcommand' subcommands\n"
-                             "                return\n"
+                             "                _describe -t subcommands 'subcommand' subcommands\n";
+                if (!flags.empty()) {
+                    std::cout << "                if [[ \"${words[3]}\" == -* ]]; then opts=(" << join_words(flags)
+                              << "); compadd -- $opts; fi\n";
+                }
+                std::cout << "                return\n"
                              "            fi\n"
                              "            case \"${words[3]}\" in\n";
                 for (const auto* child : children) {
@@ -555,35 +623,62 @@ void print_completion(const CLI::App& app, const std::string& shell) {
     if (shell == "fish") {
         std::cout << "# cmint fish completion (cmint completion fish | source)\n"
                      "complete -c cmint -e\n";
+        std::vector<std::string> parent_cmds;
+        for (const auto* cmd : top_cmds) {
+            if (!public_subcommands(*cmd).empty()) parent_cmds.push_back(cmd->get_name());
+        }
+        auto emit_fish_opts = [&](const CLI::App& target_cmd, const std::string& cond) {
+            for (const auto* opt : target_cmd.get_options()) {
+                const auto desc = escape_single_quotes(opt->get_description());
+                for (const auto& s : opt->get_snames()) {
+                    if (s.size() == 1) {
+                        std::cout << "complete -c cmint -n '" << cond << "' -s '" << s
+                                  << "' -d '" << desc << "'\n";
+                    }
+                }
+                for (const auto& l : opt->get_lnames()) {
+                    std::cout << "complete -c cmint -n '" << cond << "' -l '" << l
+                              << "' -d '" << desc << "'\n";
+                }
+            }
+        };
         for (const auto* cmd : top_cmds) {
             std::cout << "complete -c cmint -n '__fish_use_subcommand' -a '" << cmd->get_name()
                       << "' -d '" << escape_single_quotes(cmd->get_description()) << "'\n";
             const auto children = public_subcommands(*cmd);
             if (!children.empty()) {
-                std::vector<std::string> child_names;
-                for (const auto* child : children) child_names.push_back(child->get_name());
+                std::vector<std::string> exclusions;
+                for (const auto* child : children) exclusions.push_back(child->get_name());
+                for (const auto& p : parent_cmds) {
+                    if (p != cmd->get_name() &&
+                        std::find(exclusions.begin(), exclusions.end(), p) == exclusions.end())
+                        exclusions.push_back(p);
+                }
                 const auto no_child = "__fish_seen_subcommand_from " + cmd->get_name() +
-                                      "; and not __fish_seen_subcommand_from " + join_words(child_names);
+                                      "; and not __fish_seen_subcommand_from " + join_words(exclusions);
+                emit_fish_opts(*cmd, no_child);
+                std::string not_other_parents;
+                std::vector<std::string> other_parents;
+                for (const auto& p : parent_cmds) {
+                    if (p != cmd->get_name()) other_parents.push_back(p);
+                }
+                if (!other_parents.empty()) {
+                    not_other_parents = "; and not __fish_seen_subcommand_from " + join_words(other_parents);
+                }
                 for (const auto* child : children) {
                     std::cout << "complete -c cmint -n '" << no_child << "' -a '" << child->get_name()
                               << "' -d '" << escape_single_quotes(child->get_description()) << "'\n";
-                    for (const auto* opt : child->get_options()) {
-                        for (const auto& l : opt->get_lnames()) {
-                            std::cout << "complete -c cmint -n '__fish_seen_subcommand_from " << cmd->get_name()
-                                      << "; and __fish_seen_subcommand_from " << child->get_name()
-                                      << "' -l '" << l << "' -d '" << escape_single_quotes(opt->get_description()) << "'\n";
-                        }
-                    }
+                    const auto child_cond = "__fish_seen_subcommand_from " + cmd->get_name() +
+                                            "; and __fish_seen_subcommand_from " + child->get_name() +
+                                            (std::find(other_parents.begin(), other_parents.end(), child->get_name()) == other_parents.end()
+                                                ? not_other_parents : std::string());
+                    emit_fish_opts(*child, child_cond);
                 }
             } else if (cmd->get_name() == "completion") {
                 std::cout << "complete -c cmint -n '__fish_seen_subcommand_from completion' -a 'bash zsh fish powershell'\n";
+                emit_fish_opts(*cmd, "__fish_seen_subcommand_from completion");
             } else {
-                for (const auto* opt : cmd->get_options()) {
-                    for (const auto& l : opt->get_lnames()) {
-                        std::cout << "complete -c cmint -n '__fish_seen_subcommand_from " << cmd->get_name()
-                                  << "' -l '" << l << "' -d '" << escape_single_quotes(opt->get_description()) << "'\n";
-                    }
-                }
+                emit_fish_opts(*cmd, "__fish_seen_subcommand_from " + cmd->get_name());
             }
         }
         return;
@@ -591,9 +686,15 @@ void print_completion(const CLI::App& app, const std::string& shell) {
 
     if (shell == "powershell") {
         std::cout << "# cmint PowerShell completion (cmint completion powershell | Out-String | Invoke-Expression)\n"
-                     "Register-ArgumentCompleter -Native -CommandName cmint -ScriptBlock {\n"
+                     "Register-ArgumentCompleter -Native -CommandName cmint, cmint.exe -ScriptBlock {\n"
                      "    param($wordToComplete, $commandAst, $cursorPosition)\n"
                      "    $tokens = @($commandAst.CommandElements | ForEach-Object { $_.Extent.Text })\n"
+                     "    $rootOpts = @(";
+        for (std::size_t i = 0; i < root_flags.size(); ++i) {
+            if (i) std::cout << ", ";
+            std::cout << "'" << root_flags[i] << "'";
+        }
+        std::cout << ")\n"
                      "    $top = @(";
         for (std::size_t i = 0; i < top_names.size(); ++i) {
             if (i) std::cout << ", ";
@@ -637,7 +738,7 @@ void print_completion(const CLI::App& app, const std::string& shell) {
         std::cout << "    }\n"
                      "    $candidates = @()\n"
                      "    if ($tokens.Count -le 1 -or ($tokens.Count -eq 2 -and $wordToComplete -ne '')) {\n"
-                     "        $candidates = $top\n"
+                     "        $candidates = $top + $rootOpts\n"
                      "    } else {\n"
                      "        $cmd = $tokens[1]\n"
                      "        if ($tokens.Count -eq 2 -or ($tokens.Count -eq 3 -and $wordToComplete -ne '')) {\n"
@@ -1338,9 +1439,13 @@ int dispatch(int argc, char** argv) {
     dry_run(upgrade_cmd, upgrade_dry_run);
     upgrade_cmd.add_flag("--json", upgrade_json, "Print structured JSON summary");
     upgrade_cmd.callback([&] {
+        Json extra = Json::object();
         run_json_write("upgrade", upgrade_dry_run, upgrade_json, [&] {
-            upgrade_command(upgrade_version, upgrade_dir, upgrade_check, upgrade_yes, upgrade_dry_run);
-        });
+            const auto summary = upgrade_command(upgrade_version, upgrade_dir, upgrade_check, upgrade_yes, upgrade_dry_run);
+            extra["currentVersion"] = summary.current_version;
+            extra["targetVersion"] = summary.target_version;
+            extra["updateAvailable"] = summary.update_available;
+        }, &extra);
     });
 
     std::string ci_dir{"."}, ci_platforms, ci_output;
@@ -1504,16 +1609,35 @@ int dispatch(int argc, char** argv) {
     format.callback([&] {
         const auto root = resolve_project_root(project_directory);
         const auto config = load_project(root);
+        if (config.at("files").empty()) return;
         const auto tool = find_program("clang-format");
-        if (tool.empty()) throw std::runtime_error("clang-format not found on PATH; install LLVM first");
-        std::vector<std::string> arguments{tool.string(), "--style=file"};
-        if (format_check) { arguments.push_back("--dry-run"); arguments.push_back("--Werror"); }
-        else arguments.push_back("-i");
-        for (const auto& file : config.at("files"))
-            arguments.push_back(project_path(root, file.at("path")).string());
-        const auto result = run(arguments, root);
-        std::cout << result.output;
-        if (result.code != 0) throw std::runtime_error("clang-format failed; see diagnostics above");
+        if (tool.empty()) throw CmintError(ErrorCode::ToolFailed, "clang-format not found on PATH; install LLVM first");
+        std::vector<std::string> base_args{tool.string(), "--style=file"};
+        if (format_check) { base_args.push_back("--dry-run"); base_args.push_back("--Werror"); }
+        else base_args.push_back("-i");
+        constexpr std::size_t max_batch_chars = 16000;
+        std::vector<std::string> batch = base_args;
+        std::size_t batch_chars = 0;
+        bool failed = false;
+        auto flush_batch = [&] {
+            if (batch.size() == base_args.size()) return;
+            const auto result = run(batch, root);
+            std::cout << result.output;
+            if (result.code != 0) failed = true;
+            batch = base_args;
+            batch_chars = 0;
+        };
+        for (const auto& file : config.at("files")) {
+            const auto rel = file.at("path").get<std::string>();
+            (void)project_path(root, rel);
+            if (batch.size() > base_args.size() && batch_chars + rel.size() + 3 > max_batch_chars) {
+                flush_batch();
+            }
+            batch_chars += rel.size() + 3;
+            batch.push_back(rel);
+        }
+        flush_batch();
+        if (failed) throw CmintError(ErrorCode::ToolFailed, "clang-format failed; see diagnostics above");
     });
     auto& lint = *command("lint", "Build local targets, then analyze sources with clang-tidy", "Toolchain and build");
     directory(lint, project_directory);
@@ -1580,15 +1704,25 @@ int dispatch(int argc, char** argv) {
 
 int main(int argc, char** argv) {
 #ifdef _WIN32
-    SetConsoleOutputCP(CP_UTF8);
-    SetConsoleCP(CP_UTF8);
+    struct ConsoleCodePageGuard {
+        UINT out_cp{GetConsoleOutputCP()};
+        UINT in_cp{GetConsoleCP()};
+        ConsoleCodePageGuard() {
+            SetConsoleOutputCP(CP_UTF8);
+            SetConsoleCP(CP_UTF8);
+        }
+        ~ConsoleCodePageGuard() {
+            if (out_cp) SetConsoleOutputCP(out_cp);
+            if (in_cp) SetConsoleCP(in_cp);
+        }
+    } cp_guard;
 #endif
     const bool json_requested = has_json_flag(argc, argv);
     try {
         return dispatch(argc, argv);
     } catch (const std::exception& error) {
         if (json_requested) {
-            const auto info = classify_error(error.what());
+            const auto info = classify_error(error);
             emit_json_error(info.code, error.what(), info.hint);
             return 1;
         }

@@ -1107,9 +1107,14 @@ invoke_check --input $'ubuntu,macos\nn\ny\n\n' -- ci init -C "$PROJECT"
 [[ -f "$PROJECT/.github/workflows/ci.yml" ]] && assert_true 1 "interactive ci init generated workflow" || assert_true 0 "interactive ci init failed"
 check_unchanged --error "Workflow already exists" -- ci init -C "$PROJECT" --yes
 invoke_check -- ci init -C "$PROJECT" --platforms ubuntu,macos,windows --format-check --install-check --force --yes --json
+invoke_check -- status -C "$PROJECT" --sync --dry-run --yes --json
+assert_true "$(regex_match "$LAST_OUT" '"command":\s*"status"')" "status --sync --json output mismatch: $LAST_OUT"
 invoke_check -- doctor --check-update
+invoke_check -- upgrade --version 1.1.0 --check --json
+assert_true "$(regex_match "$LAST_OUT" '"targetVersion":\s*"1\.1\.0"')" "upgrade --check --json output mismatch: $LAST_OUT"
 invoke_check -- upgrade --version 1.1.0 --dry-run --yes --json
 check_unchanged --error "Invalid version format" -- upgrade --version invalid-ver --dry-run --yes
+sh -n "$REPOSITORY/scripts/install.sh" && assert_true 1 "install.sh POSIX syntax valid" || assert_true 0 "install.sh syntax error"
 
 # Clean up temporary assets/vendor/options on main project and verify clean build.
 write_fixture "$PROJECT/apps/sample/src/main.cpp" "$SAVED_SAMPLE_MAIN"

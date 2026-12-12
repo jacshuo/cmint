@@ -12,7 +12,7 @@ Thank you for considering contributing to **cmint**!
 ## Build and Run Tests
 
 ```sh
-# Configure and build (use macos, linux, or windows preset from CMakePresets.json)
+# Configure and build (use macos, linux, windows, or windows-arm64 preset from CMakePresets.json)
 cmake --preset macos
 cmake --build --preset macos --parallel
 

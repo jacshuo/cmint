@@ -786,12 +786,20 @@ void ergonomics_and_toolchain(const fs::path& root) {
 
 void path_probing(const fs::path& root) {
     const auto restricted = root / "restricted";
+    const auto nonexec = root / "nonexec";
     const auto valid = root / "valid";
     fs::create_directories(restricted);
+    fs::create_directories(nonexec);
     fs::create_directories(valid);
     const std::string tool_name = host_os() == "Windows" ? "cmint_probe_tool.exe" : "cmint_probe_tool";
+    const auto nonexec_tool = nonexec / tool_name;
     const auto expected_tool = valid / tool_name;
+    write(nonexec_tool, "stub\n");
     write(expected_tool, "stub\n");
+#ifndef _WIN32
+    fs::permissions(nonexec_tool, fs::perms::owner_read | fs::perms::owner_write, fs::perm_options::replace);
+    fs::permissions(expected_tool, fs::perms::owner_all, fs::perm_options::replace);
+#endif
 
     const auto old_path = environment("PATH");
     auto set_path = [](const std::string& value) {
@@ -815,12 +823,243 @@ void path_probing(const fs::path& root) {
 #ifndef _WIN32
     std::error_code perm_ec;
     fs::permissions(restricted, fs::perms::none, fs::perm_options::replace, perm_ec);
+    set_path(restricted.string() + ":" + nonexec.string() + ":" + valid.string());
+#else
+    set_path(restricted.string() + ";" + valid.string());
 #endif
-    const std::string sep = host_os() == "Windows" ? ";" : ":";
-    set_path(restricted.string() + sep + valid.string());
     const auto found = find_program("cmint_probe_tool");
     check(found == fs::absolute(expected_tool),
-          "find_program should skip unreadable PATH entries and locate subsequent matches; got: " + found.string());
+          "find_program should skip unreadable/non-executable PATH entries and locate subsequent matches; got: " + found.string());
+}
+
+void regression_hardening(const fs::path& root) {
+    // 1. Built-in catch2 mapping uses Catch2WithMain.
+    const auto catch_map = known_dependency_mapping("catch2");
+    check(catch_map.has_value() && catch_map->second == "Catch2::Catch2WithMain",
+          "catch2 mapping must default to Catch2::Catch2WithMain");
+
+    // 2. Create a layered project for security & CMake rendering regressions.
+    auto cfg = default_config("reg");
+    cfg["headerExtension"] = ".hpp";
+    cfg["sourceExtension"] = ".cpp";
+    cfg["headerGuard"] = "guard";
+    cfg["tests"] = true;
+    save_project(root, cfg, Json::object(), true, false);
+
+    // PCH injection, malformed compile/link options, and asset mid-path traversal must be rejected.
+    rejects([&] {
+        structure_command(root, "edit", "target", "reg_core",
+                          {{"pch", "\" TAG); execute_process(COMMAND id)"}}, true, false);
+    }, "Invalid or duplicate target pch header");
+    rejects([&] {
+        structure_command(root, "edit", "target", "reg_core",
+                          {{"pch", "../outside.hpp"}}, true, false);
+    }, "Invalid or duplicate target pch header");
+    rejects([&] {
+        structure_command(root, "edit", "target", "reg_core",
+                          {{"compileOptions", "msvc:"}}, true, false);
+    }, "Invalid target compileOptions entry");
+    rejects([&] {
+        structure_command(root, "edit", "target", "reg_core",
+                          {{"compileOptions", "bogus:-Wall"}}, true, false);
+    }, "Invalid target compileOptions entry");
+    rejects([&] {
+        structure_command(root, "edit", "target", "reg_core",
+                          {{"assets", "assets/../../escape"}}, true, false);
+    }, "project-relative");
+
+    // Verify -Wl,--as-needed stays intact, '$' and '>' in defines are escaped, none:FOO selector works,
+    // Assets.cmake emits RENAME when destination filename differs, and Tests.cmake handles trailing ']='.
+    structure_command(root, "edit", "target", "reg_core", {
+        {"linkOptions", "unix:-Wl,--as-needed"},
+        {"defines", "PRICE=\"$100\",debug:CMP_EXPR=\"a>b\",FOO=1,debug:FOO=2"},
+        {"assets", "configs/app.json:etc/runtime.json"}
+    }, true, false);
+    structure_command(root, "edit", "target", "reg_core", {
+        {"defineScope", "none:FOO=PUBLIC"}
+    }, true, false);
+    const auto reg_core_cmake = read_text(root / ".cmint/cmake/targets/reg_core.cmake");
+    const auto reg_assets_cmake = read_text(root / ".cmint/cmake/Assets.cmake");
+    check(reg_core_cmake.find("\"-Wl,--as-needed\"") != std::string::npos &&
+              reg_core_cmake.find("\\$100") != std::string::npos &&
+              reg_core_cmake.find("$<ANGLE-R>") != std::string::npos &&
+              reg_core_cmake.find("PUBLIC \"FOO=1\"") != std::string::npos &&
+              reg_core_cmake.find("PRIVATE \"$<$<CONFIG:Debug>:FOO=2>\"") != std::string::npos &&
+              reg_assets_cmake.find("RENAME \"runtime.json\"") != std::string::npos,
+          "CMake escaping / linkOptions / none:FOO / asset RENAME mismatch:\n" + reg_core_cmake + "\n---\n" + reg_assets_cmake);
+    structure_command(root, "edit", "target", "reg_core", {{"removeDefine", "none:FOO"}}, true, false);
+    check(read_text(root / ".cmint/cmake/targets/reg_core.cmake").find("FOO=2") != std::string::npos &&
+              read_text(root / ".cmint/cmake/targets/reg_core.cmake").find("\"FOO=1\"") == std::string::npos,
+          "--remove-define none:FOO should keep conditioned debug:FOO");
+
+    structure_command(root, "edit", "test", "smoke", {{"args", "[\"val]=\"]"}}, true, false);
+    const auto tests_cmake = read_text(root / ".cmint/cmake/Tests.cmake");
+    check(tests_cmake.find("[==[\nval]=]==]") != std::string::npos,
+          "Tests.cmake bracket argument must escape trailing ']=':\n" + tests_cmake);
+
+    // 3. Header guard migration: must NOT corrupt value-bearing #ifndef/#define or non-enclosing #ifndef,
+    // and must preserve CRLF on legitimate traditional guards.
+    structure_command(root, "add", "file", "val_macro.hpp", {{"target", "reg_core"}, {"visibility", "internal"}}, true, false);
+    structure_command(root, "add", "file", "split_pp.hpp", {{"target", "reg_core"}, {"visibility", "internal"}}, true, false);
+    structure_command(root, "add", "file", "crlf_guard.hpp", {{"target", "reg_core"}, {"visibility", "internal"}}, true, false);
+    const std::string val_macro_src = "#ifndef CUSTOM_BUF_SIZE\n#define CUSTOM_BUF_SIZE 64\nint buf_fn();\n#endif\n";
+    const std::string split_pp_src = "#ifndef PART_ONE\n#define PART_ONE\nint p1();\n#endif\nint middle();\n#ifdef PART_TWO\nint p2();\n#endif\n";
+    const std::string crlf_guard_src = "#ifndef CRLF_G_H\r\n#define CRLF_G_H\r\n\r\nint crlf_ok();\r\n\r\n#endif\r\n";
+    write(root / "src/internal/val_macro.hpp", val_macro_src);
+    write(root / "src/internal/split_pp.hpp", split_pp_src);
+    write(root / "src/internal/crlf_guard.hpp", crlf_guard_src);
+    auto migrate_cfg = project_config(root);
+    migrate_cfg["headerGuard"] = "pragma";
+    const auto [mig_changes, mig_expected] = plan_header_guard_migration(root, migrate_cfg);
+    check(!mig_changes.contains("src/internal/val_macro.hpp"),
+          "plan_header_guard_migration must not strip value-bearing #define macros");
+    check(!mig_changes.contains("src/internal/split_pp.hpp"),
+          "plan_header_guard_migration must not strip non-enclosing #ifndef blocks");
+    check(mig_changes.contains("src/internal/crlf_guard.hpp") &&
+              mig_changes.at("src/internal/crlf_guard.hpp").value() == "#pragma once\r\n\r\nint crlf_ok();\r\n",
+          "plan_header_guard_migration should convert enclosing CRLF guard while preserving CRLF");
+
+    // 4. Split template class with default parameter strips default in .tpp, supports editing templateParams,
+    // and simultaneous --no-template + --name updates #include and inserts export macro inside guard.
+    structure_command(root, "add", "class", "KvStore", {
+        {"target", "reg_core"}, {"visibility", "public"},
+        {"template", true}, {"splitTemplate", true},
+        {"templateParams", "typename K, typename V = int"}
+    }, true, false);
+    const auto kv_hpp = read_text(root / "include/reg/kv_store.hpp");
+    const auto kv_tpp = read_text(root / "include/reg/kv_store.tpp");
+    check(kv_hpp.find("template <typename K, typename V = int>") != std::string::npos &&
+              kv_tpp.find("template <typename K, typename V>\nKvStore<K, V>::KvStore()") != std::string::npos,
+          ".tpp out-of-line definition must omit default template arguments:\n" + kv_tpp);
+    structure_command(root, "edit", "class", "KvStore", {
+        {"templateParams", "typename A, typename B"}
+    }, true, false);
+    check(read_text(root / "include/reg/kv_store.hpp").find("template <typename A, typename B>") != std::string::npos &&
+              read_text(root / "include/reg/kv_store.tpp").find("KvStore<A, B>::KvStore()") != std::string::npos,
+          "Editing templateParams on existing split-template class failed");
+    structure_command(root, "edit", "class", "KvStore", {
+        {"template", false}, {"name", "PlainStore"}
+    }, true, false);
+    const auto plain_hpp = read_text(root / "include/reg/plain_store.hpp");
+    const auto plain_cpp = read_text(root / "src/plain_store.cpp");
+    const auto guard_def_pos = plain_hpp.find("#define CMINT_INCLUDE_REG_PLAIN_STORE_HPP_INCLUDED");
+    const auto exp_inc_pos = plain_hpp.find("#include <reg/export.hpp>");
+    check(guard_def_pos != std::string::npos && exp_inc_pos != std::string::npos &&
+              exp_inc_pos > guard_def_pos &&
+              plain_cpp.find("#include <reg/plain_store.hpp>") != std::string::npos &&
+              plain_cpp.find("PlainStore::PlainStore()") != std::string::npos,
+          "Simultaneous template->non-template + rename failed:\n" + plain_hpp + "\n---\n" + plain_cpp);
+
+    // 5. Cross-target namespace rename protects sibling nested target namespaces (reg::net).
+    structure_command(root, "add", "target", "net", {{"type", "STATIC"}, {"links", "reg_core"}}, true, false);
+    structure_command(root, "edit", "target", "reg", {{"links", "reg_core,net"}}, true, false);
+    write(root / "apps/reg/src/main.cpp",
+          "#include <reg/library.hpp>\n#include <reg/net/library.hpp>\n"
+          "int main() { reg::initialize(); reg::net::initialize(); return 0; }\n");
+    structure_command(root, "edit", "target", "reg_core", {{"namespace", "core_ns"}}, true, false);
+    const auto app_main = read_text(root / "apps/reg/src/main.cpp");
+    check(app_main.find("core_ns::initialize()") != std::string::npos &&
+              app_main.find("reg::net::initialize()") != std::string::npos,
+          "Renaming reg -> core_ns corrupted sibling namespace reg::net:\n" + app_main);
+
+    // 6. add file does not hijack registered substring matches, case-only rename works, and status --sync
+    // preserves public kit visibility on src/<kit>/*.cpp while ignoring stray .cpp under include/.
+    structure_command(root, "add", "file", "age.hpp", {{"target", "reg_core"}, {"visibility", "internal"}}, true, false);
+    check(fs::is_regular_file(root / "src/internal/age.hpp"), "add file age.hpp failed");
+    structure_command(root, "edit", "file", "age.hpp", {{"name", "Age.hpp"}}, true, false);
+    const auto after_rename = project_config(root);
+    check(std::any_of(after_rename.at("files").begin(), after_rename.at("files").end(),
+                      [](const Json& f) { return f.at("path") == "src/internal/Age.hpp"; }),
+          "Case-only file rename age.hpp -> Age.hpp failed");
+
+    structure_command(root, "add", "kit", "pubkit", {{"target", "reg_core"}, {"visibility", "public"}}, true, false);
+    fs::create_directories(root / "src/pubkit");
+    write(root / "src/pubkit/extra.cpp", "int pubkit_extra() { return 7; }\n");
+    write(root / "include/reg/stray.cpp", "int stray() { return 0; }\n");
+    {
+        std::ostringstream json_out;
+        auto* old_buf = std::cout.rdbuf(json_out.rdbuf());
+        status_command(root, true, true, false, true);
+        std::cout.rdbuf(old_buf);
+        const auto sync_payload = Json::parse(json_out.str());
+        check(sync_payload.at("ok") == true && sync_payload.at("synced") == true,
+              "status --sync --json did not return valid ok payload");
+    }
+    fs::remove(root / "include/reg/stray.cpp");
+    const auto after_sync = project_config(root);
+    check(std::any_of(after_sync.at("files").begin(), after_sync.at("files").end(),
+                      [](const Json& f) {
+                          return f.at("path") == "src/pubkit/extra.cpp" &&
+                                 f.at("visibility") == "public" && f.at("kit") == "pubkit";
+                      }) &&
+              std::none_of(after_sync.at("files").begin(), after_sync.at("files").end(),
+                           [](const Json& f) { return f.at("path") == "include/reg/stray.cpp"; }),
+          "status --sync public kit .cpp or stray include/*.cpp handling failed");
+
+    // 7. Vendor multi-archive STATIC + RELEASE-first IMPORTED_CONFIGURATIONS, versioned .so.1 SHARED,
+    // CMAKE ALIASED_TARGET resolution, external symlink rejection on --copy, and kit["vendors"] pruning.
+    const auto ext_dir = root.parent_path() / (root.filename().string() + "-vendor-ext");
+    fs::create_directories(ext_dir / "inc");
+    fs::create_directories(ext_dir / "lib");
+    fs::create_directories(ext_dir / "csub");
+    write(ext_dir / "inc/m.hpp", "#pragma once\n");
+    write(ext_dir / "lib/liba_d.a", "stub");
+    write(ext_dir / "lib/liba.a", "stub");
+    write(ext_dir / "lib/libb.a", "stub");
+    write(ext_dir / "lib/libver.so.1", "stub");
+    write(ext_dir / "csub/CMakeLists.txt", "add_library(csub_raw STATIC a.cpp)\nadd_library(csub::api ALIAS csub_raw)\n");
+    vendor_command(root, "add", "multilib", {
+        {"type", "STATIC"},
+        {"include", (ext_dir / "inc").generic_string()},
+        {"lib", "debug:" + (ext_dir / "lib/liba_d.a").generic_string() +
+                ",release:" + (ext_dir / "lib/liba.a").generic_string() +
+                "," + (ext_dir / "lib/libb.a").generic_string()},
+        {"target", "reg_core"},
+        {"kit", "pubkit"}
+    }, true, false);
+    vendor_command(root, "add", "vershared", {
+        {"type", "SHARED"},
+        {"lib", "linux:" + (ext_dir / "lib/libver.so.1").generic_string()},
+        {"target", "reg_core"}
+    }, true, false);
+    vendor_command(root, "add", "csub", {
+        {"type", "CMAKE"},
+        {"sourceDir", (ext_dir / "csub").generic_string()},
+        {"cmakeTarget", "csub::api"},
+        {"defines", "CSUB_ACTIVE=1"},
+        {"target", "reg_core"}
+    }, true, false);
+    const auto vcmake = read_text(root / ".cmint/cmake/Vendors.cmake");
+    check(vcmake.find("IMPORTED_CONFIGURATIONS RELEASE DEBUG") != std::string::npos &&
+              vcmake.find("MAP_IMPORTED_CONFIG_RELWITHDEBINFO RELEASE") != std::string::npos &&
+              vcmake.find("INTERFACE_LINK_LIBRARIES") != std::string::npos &&
+              vcmake.find("ALIASED_TARGET") != std::string::npos,
+          "Vendors.cmake multi-archive / RELEASE-first / ALIASED_TARGET rendering mismatch:\n" + vcmake);
+
+    // Unlinking all links from reg_core via edit target must prune kit["vendors"] on pubkit.
+    structure_command(root, "edit", "target", "reg_core", {{"links", "-"}}, true, false);
+    for (const auto& k : project_config(root).at("kits")) {
+        if (k.at("name") == "pubkit") {
+            check(!k.contains("vendors") || k.at("vendors").empty(),
+                  "select_links failed to prune kit[\"vendors\"] when unlinking vendor from target");
+        }
+    }
+
+#ifndef _WIN32
+    const auto sym_dir = ext_dir / "bad_copy";
+    fs::create_directories(sym_dir);
+    write(ext_dir / "outside_secret.txt", "secret");
+    fs::create_symlink(ext_dir / "outside_secret.txt", sym_dir / "leak.hpp");
+    rejects([&] {
+        vendor_command(root, "add", "badsym", {
+            {"type", "INTERFACE"},
+            {"include", sym_dir.generic_string()},
+            {"copy", true},
+            {"target", "reg_core"}
+        }, true, false);
+    }, "symlink");
+#endif
+    fs::remove_all(ext_dir);
 }
 }
 
@@ -836,6 +1075,7 @@ int main() {
         compile_database(root / "database");
         ergonomics_and_toolchain(root / "ergonomics");
         path_probing(root / "path-probing");
+        regression_hardening(root / "regressions");
         fs::remove_all(root);
         std::cout << "All cmint tests passed\n";
         return 0;

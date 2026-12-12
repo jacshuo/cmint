@@ -15,12 +15,16 @@ find_package(nlohmann_json CONFIG REQUIRED)
 find_package(CLI11 CONFIG REQUIRED)
 add_library(cmint_core STATIC
     src/config.cpp
+    src/cpp_rewrite.cpp
     src/deps.cpp
+    src/generator.cpp
     src/interaction.cpp
     src/platform.cpp
-    src/generator.cpp
+    src/status.cpp
     src/storage.cpp
-    src/structure.cpp
+    src/structure_cmake.cpp
+    src/structure_ops.cpp
+    src/structure_validate.cpp
     src/vendor.cpp
 )
 target_include_directories(cmint_core PUBLIC include)
@@ -36,14 +40,23 @@ endif()
 
 add_executable(cmint src/main.cpp)
 target_link_libraries(cmint PRIVATE cmint_core CLI11::CLI11)
+set_target_properties(cmint PROPERTIES CXX_EXTENSIONS OFF)
 if(MSVC)
-    target_compile_options(cmint PRIVATE /utf-8)
+    target_compile_options(cmint PRIVATE /W4 /permissive- /utf-8)
     target_sources(cmint PRIVATE src/cmint.manifest)
+else()
+    target_compile_options(cmint PRIVATE -Wall -Wextra -Wpedantic)
 endif()
 include(CTest)
 if(BUILD_TESTING)
     add_executable(cmint_tests tests/tests.cpp)
     target_link_libraries(cmint_tests PRIVATE cmint_core)
+    set_target_properties(cmint_tests PROPERTIES CXX_EXTENSIONS OFF)
+    if(MSVC)
+        target_compile_options(cmint_tests PRIVATE /W4 /permissive- /utf-8)
+    else()
+        target_compile_options(cmint_tests PRIVATE -Wall -Wextra -Wpedantic)
+    endif()
     add_test(NAME cmint_tests COMMAND cmint_tests)
     add_test(NAME cmint_cli
         COMMAND ${CMAKE_COMMAND}

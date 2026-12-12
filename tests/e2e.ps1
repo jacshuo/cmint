@@ -807,9 +807,16 @@ int main(int, char** argv) {
     Assert (Test-Path -LiteralPath (Join-Path $project '.github\workflows\ci.yml')) 'interactive ci init failed'
     Check-Unchanged @('ci', 'init', '-C', $project, '--yes') 'Workflow already exists'
     $null = Invoke-Check @('ci', 'init', '-C', $project, '--platforms', 'ubuntu,macos,windows', '--format-check', '--install-check', '--force', '--yes', '--json')
+    $syncJson = Invoke-Check @('status', '-C', $project, '--sync', '--dry-run', '--yes', '--json')
+    Assert ($syncJson.Out -match '"command":\s*"status"') "status --sync --json output mismatch: $($syncJson.Out)"
     $null = Invoke-Check @('doctor', '--check-update')
+    $upgCheck = Invoke-Check @('upgrade', '--version', '1.1.0', '--check', '--json')
+    Assert ($upgCheck.Out -match '"targetVersion":\s*"1\.1\.0"') "upgrade --check --json output mismatch: $($upgCheck.Out)"
     $null = Invoke-Check @('upgrade', '--version', '1.1.0', '--dry-run', '--yes', '--json')
     Check-Unchanged @('upgrade', '--version', 'invalid-ver', '--dry-run', '--yes') 'Invalid version format'
+    $psParseErrors = $null
+    [void][System.Management.Automation.Language.Parser]::ParseFile((Join-Path $Repository 'scripts\install.ps1'), [ref]$null, [ref]$psParseErrors)
+    Assert ($psParseErrors.Count -eq 0) "install.ps1 syntax error: $($psParseErrors | Out-String)"
 
     Write-Fixture $sampleMain $savedSampleMain
     $null = Invoke-Check @('edit', 'target', 'sample', '-C', $project, '--pch', '-', '--unity-build', 'false', '--compile-options', '-', '--assets', '-', '--yes')
