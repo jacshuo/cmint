@@ -839,6 +839,52 @@ run_cli(success completion fish)
 if(NOT cli_output MATCHES "not __fish_seen_subcommand_from")
     message(FATAL_ERROR "Fish completion missing subcommand guard:\n${cli_output}")
 endif()
+if(NOT cli_output MATCHES "complete -c cmint -n '__fish_seen_subcommand_from test; and not __fish_seen_subcommand_from edit add remove list")
+    message(FATAL_ERROR "Fish completion missing parent guard on leaf test command:\n${cli_output}")
+endif()
+run_cli(success completion zsh)
+if(NOT cli_output MATCHES "_files")
+    message(FATAL_ERROR "Zsh completion missing _files fallback:\n${cli_output}")
+endif()
+
+# Batch 1 regressions: edit --dry-run / dir propagation, --json warnings + input validation error transparency,
+# interactive remove --dry-run cancel without infinite loop, and JSON error classification.
+file(READ "${trailing_project}/.cmint/state.json" edit_before_state)
+run_cli(success edit --dry-run target "${trailing_name}" -C "${trailing_project}" --warnings-as-errors true --yes)
+file(READ "${trailing_project}/.cmint/state.json" edit_after_state)
+if(NOT edit_before_state STREQUAL edit_after_state)
+    message(FATAL_ERROR "cmint edit --dry-run target ... wrote to disk!")
+endif()
+run_cli(success edit "${trailing_project}" target "${trailing_name}" --warnings-as-errors true --yes)
+file(READ "${trailing_project}/.cmint/project.json" trailing_edited_cfg)
+if(NOT trailing_edited_cfg MATCHES "\"warningsAsErrors\": true")
+    message(FATAL_ERROR "cmint edit <dir> target ... did not edit the target project:\n${trailing_edited_cfg}")
+endif()
+
+string(REPLACE "-" "_" trailing_core "${trailing_name}_core")
+interact("Cancelled" "n\n" remove target "${trailing_core}" -C "${trailing_project}" --dry-run)
+
+run_cli(success add test catch-warn -C "${trailing_project}" --target "${trailing_name}" --type unit --framework catch2 --yes --json)
+if(NOT cli_output MATCHES "\"warnings\"" OR NOT cli_output MATCHES "catch2")
+    message(FATAL_ERROR "add test --framework catch2 --json missing catch2 warning:\n${cli_output}")
+endif()
+
+run_cli(success remove target "${trailing_core}" -C "${trailing_project}" --force --yes --json)
+if(NOT cli_output MATCHES "\"warnings\"" OR NOT cli_output MATCHES "Auto-cleaned dependency")
+    message(FATAL_ERROR "remove target --force --json missing warnings array:\n${cli_output}")
+endif()
+
+execute_process(COMMAND "${CLI}" local "${trailing_project}" --toolchain bogus-tc --json
+    RESULT_VARIABLE bogus_tc_status OUTPUT_VARIABLE bogus_tc_out ERROR_VARIABLE bogus_tc_err)
+if(bogus_tc_status EQUAL 0 OR NOT bogus_tc_out MATCHES "Unknown toolchain ID: bogus-tc")
+    message(FATAL_ERROR "local --toolchain bogus --json masked the real error:\n${bogus_tc_out}${bogus_tc_err}")
+endif()
+
+execute_process(COMMAND "${CLI}" set bogus_key 1 -C "${trailing_project}" --json
+    RESULT_VARIABLE bad_key_status OUTPUT_VARIABLE bad_key_out ERROR_VARIABLE bad_key_err)
+if(bad_key_status EQUAL 0 OR NOT bad_key_out MATCHES "\"code\": \"VALIDATION_ERROR\"")
+    message(FATAL_ERROR "set unknown key --json did not return VALIDATION_ERROR:\n${bad_key_out}${bad_key_err}")
+endif()
 
 file(REMOVE_RECURSE "${trailing_project}" "${deps_project}" "${vendor_project}" "${vendor_fixture}" "${lib_only}")
 file(REMOVE_RECURSE "${project}")

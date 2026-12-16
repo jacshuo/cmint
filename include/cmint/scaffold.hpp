@@ -150,6 +150,9 @@ Files render_seeds(const Json& config);
 void begin_change_tracking();
 std::vector<std::string> end_change_tracking();
 void record_changed_file(const std::string& path);
+void begin_warning_tracking();
+std::vector<std::string> end_warning_tracking();
+void record_warning(const std::string& message);
 
 void save_project(const fs::path& root, const Json& config, const Json& local,
                   bool creating, bool dry_run, const FileChanges& source_changes = {},

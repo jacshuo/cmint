@@ -173,3 +173,94 @@ test('push events cannot plan or publish a release', async () => {
     assert.equal(outputs.tag, '');
     await assert.rejects(publish(args), /Only manual runs on main may publish releases/);
 });
+
+test('publish does not create an orphan tag if asset upload fails, and creates tag once upload succeeds', async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'cmint-rel-orphan-'));
+    const origCwd = process.cwd();
+    const origVer = process.env.RELEASE_VERSION;
+    const origTag = process.env.RELEASE_TAG;
+    try {
+        const dist = path.join(tmp, 'dist');
+        fs.mkdirSync(dist);
+        for (const name of archiveNames('1.2.4')) {
+            fs.writeFileSync(path.join(dist, name), `payload-${name}`);
+        }
+        process.chdir(tmp);
+        process.env.RELEASE_VERSION = '1.2.4';
+        process.env.RELEASE_TAG = 'v1.2.4';
+
+        let failUpload = true;
+        const callOrder = [];
+        const uploadedAssets = [];
+        const github = {
+            paginate: async (fn, params) => fn(params),
+            rest: {
+                git: {
+                    getRef: async () => {
+                        const err = new Error('Not Found');
+                        err.status = 404;
+                        throw err;
+                    },
+                    createTag: async () => {
+                        callOrder.push('createTag');
+                        return { data: { sha: 'tag-obj-sha' } };
+                    },
+                    createRef: async () => {
+                        callOrder.push('createRef');
+                    },
+                },
+                repos: {
+                    getReleaseByTag: async () => {
+                        const err = new Error('Not Found');
+                        err.status = 404;
+                        throw err;
+                    },
+                    listReleases: async () => [],
+                    createRelease: async () => {
+                        callOrder.push('createRelease');
+                        return { data: { id: 901, draft: true } };
+                    },
+                    listReleaseAssets: async () => uploadedAssets,
+                    deleteReleaseAsset: async () => {},
+                    uploadReleaseAsset: async ({ name, data }) => {
+                        if (failUpload) throw new Error('network upload error');
+                        uploadedAssets.push({ id: uploadedAssets.length + 1, name, state: 'uploaded', size: data.length });
+                    },
+                    listTags: async () => [tag('v1.2.4', 'sha-124')],
+                    updateRelease: async (payload) => {
+                        callOrder.push('updateRelease');
+                        return { data: { html_url: `https://example.invalid/releases/${payload.release_id}` } };
+                    },
+                },
+            },
+        };
+        const summary = {
+            addHeading() { return this; },
+            addLink() { return this; },
+            async write() {},
+        };
+        const core = { info() {}, summary };
+        const context = {
+            eventName: 'workflow_dispatch',
+            ref: 'refs/heads/main',
+            sha: 'sha-124',
+            runId: 77,
+            repo: { owner: 'owner', repo: 'repo' },
+        };
+        await assert.rejects(publish({ github, context, core }), /network upload error/);
+        assert.deepEqual(callOrder, ['createRelease']);
+
+        fs.rmSync(path.join(dist, 'SHA256SUMS.txt'), { force: true });
+        failUpload = false;
+        callOrder.length = 0;
+        await publish({ github, context, core });
+        assert.deepEqual(callOrder, ['createRelease', 'createTag', 'createRef', 'updateRelease']);
+    } finally {
+        process.chdir(origCwd);
+        if (origVer === undefined) delete process.env.RELEASE_VERSION;
+        else process.env.RELEASE_VERSION = origVer;
+        if (origTag === undefined) delete process.env.RELEASE_TAG;
+        else process.env.RELEASE_TAG = origTag;
+        fs.rmSync(tmp, { recursive: true, force: true });
+    }
+});

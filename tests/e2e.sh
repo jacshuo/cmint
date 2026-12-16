@@ -474,7 +474,7 @@ check_unchanged --error "cycle" -- edit kit cache -C "$PROJECT" --depends http -
 invoke_check -- add kit client -C "$PROJECT" --target sample --depends http --yes
 check_unchanged --error "Internal kit" -- edit kit client -C "$PROJECT" --depends cache --yes
 check_unchanged --error "still linked" -- remove target net -C "$PROJECT" --yes
-check_unchanged --error "Unknown kit dependency" -- remove kit http -C "$PROJECT" --yes
+check_unchanged --error "still depended on by kit" -- remove kit http -C "$PROJECT" --yes
 check_unchanged --error "Cancelled" --input $'n\n' -- remove class Request -C "$PROJECT"
 check_unchanged --error "remove class" -- remove file libraries/net/include/sample/net/http/request.hpp -C "$PROJECT" --yes
 
@@ -944,7 +944,7 @@ invoke_check -- edit class RingBuf -C "$PROJECT" --template --template-params "t
 invoke_check -- edit target engine -C "$PROJECT" --add-define 'unix:E2E_UNIX=1,debug:E2E_DBG=1,PUBLIC:E2E_LABEL="ok"' --yes
 invoke_check -- edit target engine -C "$PROJECT" --define-scope 'unix:E2E_UNIX=PUBLIC' --yes
 check_unchanged --error "Unsupported compile macro prefix|Invalid target define" -- edit target engine -C "$PROJECT" --add-define 'bogus:BAD=1' --yes
-check_unchanged --error "Invalid target define" -- edit target engine -C "$PROJECT" --add-define 'BAD_STR="unterminated' --yes
+check_unchanged --error "Unclosed double quote|Invalid target define" -- edit target engine -C "$PROJECT" --add-define 'BAD_STR="unterminated' --yes
 check_unchanged --error "Define not found" -- edit target engine -C "$PROJECT" --define-scope 'NO_SUCH=PUBLIC' --yes
 invoke_check -- set header-guard pragma --migrate -C "$PROJECT"
 grep -q "#pragma once" "$PROJECT/include/sample/algos/ring_buf.hpp" && assert_true 1 "header-guard migrated to pragma" || assert_true 0 "migrate to pragma failed"

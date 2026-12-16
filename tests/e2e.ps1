@@ -216,7 +216,7 @@ try {
     $null = Invoke-Check @('add', 'kit', 'client', '-C', $project, '--target', 'sample', '--depends', 'http', '--yes')
     Check-Unchanged @('edit', 'kit', 'client', '-C', $project, '--depends', 'cache', '--yes') 'Internal kit'
     Check-Unchanged @('remove', 'target', 'net', '-C', $project, '--yes') 'still linked'
-    Check-Unchanged @('remove', 'kit', 'http', '-C', $project, '--yes') 'Unknown kit dependency'
+    Check-Unchanged @('remove', 'kit', 'http', '-C', $project, '--yes') 'still depended on by kit'
     Check-Unchanged @('remove', 'class', 'Request', '-C', $project) 'Cancelled' "n`n"
     Check-Unchanged @('remove', 'file', 'libraries\net\include\sample\net\http\request.hpp',
                      '-C', $project, '--yes') 'remove class'
@@ -651,7 +651,7 @@ int main(int argc, char** argv) {
     $null = Invoke-Check @('edit', 'target', 'engine', '-C', $project, '--add-define', 'win:E2E_WIN=1,debug:E2E_DBG=1,PUBLIC:E2E_LABEL="ok"', '--yes')
     $null = Invoke-Check @('edit', 'target', 'engine', '-C', $project, '--define-scope', 'win:E2E_WIN=PUBLIC', '--yes')
     Check-Unchanged @('edit', 'target', 'engine', '-C', $project, '--add-define', 'bogus:BAD=1', '--yes') 'Unsupported compile macro prefix|Invalid target define'
-    Check-Unchanged @('edit', 'target', 'engine', '-C', $project, '--add-define', 'BAD_STR="unterminated', '--yes') 'Invalid target define'
+    Check-Unchanged @('edit', 'target', 'engine', '-C', $project, '--add-define', 'BAD_STR="unterminated', '--yes') 'Unclosed double quote|Invalid target define'
     Check-Unchanged @('edit', 'target', 'engine', '-C', $project, '--define-scope', 'NO_SUCH=PUBLIC', '--yes') 'Define not found'
     $null = Invoke-Check @('set', 'header-guard', 'pragma', '--migrate', '-C', $project)
     Assert (([IO.File]::ReadAllText((Join-Path $project 'include\sample\algos\ring_buf.hpp'))) -match '#pragma once') 'migrate to pragma failed'

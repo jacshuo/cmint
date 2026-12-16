@@ -570,12 +570,14 @@ void validate_structure(const Json& c) {
                 const auto src_clean = detail::normalize_clean_relative_path(src_part);
                 require(!src_clean.empty() && !detail::has_parent_traversal_or_unsafe_segments(src_clean),
                         "Asset source path must be project-relative: " + raw);
+                std::string dedup_key = src_clean;
                 if (colon != std::string::npos) {
                     const auto dst_clean = detail::normalize_clean_relative_path(dst_part);
                     require(!dst_clean.empty() && !detail::has_parent_traversal_or_unsafe_segments(dst_clean),
                             "Asset destination path must be relative: " + raw);
+                    dedup_key = src_clean + ":" + dst_clean;
                 }
-                require(seen_assets.insert(raw).second, "Duplicate target asset entry: " + raw);
+                require(seen_assets.insert(dedup_key).second, "Duplicate target asset entry: " + raw);
             }
         }
         validate_namespace_segments(t.at("namespace").get<std::string>(), "target");
@@ -610,7 +612,7 @@ void validate_structure(const Json& c) {
     std::sort(actual_apps.begin(), actual_apps.end());
     require(expected_apps == actual_apps, "Executable list does not match the target registry");
     require(c.contains("testCases") || c.at("tests") == false || c.at("layout") == "app" ||
-                primary_library || !c.at("targets").empty(),
+                primary_library,
             "The initial core smoke test requires the primary library");
     validate_vendors(c);
 

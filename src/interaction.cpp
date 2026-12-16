@@ -92,11 +92,20 @@ std::string pick(const std::vector<std::string>& items, const std::string& title
         if (paginated) std::cout << "; n/p page";
         std::cout << "; q cancel.\n";
         if (multiple) std::cout << "  Comma-separated numbers/names replace the list; '-' clears.\n";
-        const auto typed = prompt(fallback.empty() ? "Select" : "Select [" + fallback + "]", "");
-        const auto answer = typed.empty() ? fallback : typed;
+        const std::string effective_fallback =
+            (!query.empty() && !fallback.empty() &&
+             std::find(matches.begin(), matches.end(), fallback) == matches.end())
+                ? (matches.size() == 1 ? matches.front() : std::string{})
+                : fallback;
+        const auto typed = prompt(effective_fallback.empty() ? "Select" : "Select [" + effective_fallback + "]", "");
+        const auto answer = typed.empty() ? effective_fallback : typed;
         if (paginated && typed == "n") { if (page + 1 < pages) ++page; continue; }
         if (paginated && typed == "p") { if (page > 0) --page; continue; }
         if (typed.starts_with('/')) { query = typed.substr(1); page = 0; continue; }
+        if (answer.empty()) {
+            input_error(multiple ? "Enter a selection or '-' to clear." : "Enter a number or name to select.");
+            continue;
+        }
         std::string result, problem;
         const auto tokens = multiple ? split(answer, ',') : std::vector<std::string>{answer};
         for (const auto& token : tokens) {
@@ -170,6 +179,7 @@ std::string input_value(const std::string& title, const std::string& fallback,
         } catch (const InputCancelled&) {
             throw;
         } catch (const std::runtime_error& error) {
+            if (is_json_mode()) throw;
             input_error(error.what());
         }
     }

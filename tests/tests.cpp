@@ -272,7 +272,7 @@ void structure(const fs::path& root) {
     rejects([&] { command("edit", "kit", "storage", {{"depends", "http"}}); }, "cycle");
     command("add", "kit", "client", {{"target", "demo"}, {"depends", "http"}});
     rejects([&] { command("edit", "kit", "client", {{"depends", "storage"}}); }, "Internal kit");
-    rejects([&] { command("remove", "kit", "http"); }, "Unknown kit dependency");
+    rejects([&] { command("remove", "kit", "http"); }, "still depended on by kit");
     command("remove", "kit", "client");
     const auto header = root / "libraries/net/include/demo/net/http/cache.hpp";
     check(read_text(header).find("template <typename T>") != std::string::npos &&
@@ -850,6 +850,10 @@ void regression_hardening(const fs::path& root) {
     rejects([&] {
         structure_command(root, "edit", "target", "reg_core",
                           {{"pch", "\" TAG); execute_process(COMMAND id)"}}, true, false);
+    }, "Unclosed double quote");
+    rejects([&] {
+        structure_command(root, "edit", "target", "reg_core",
+                          {{"pch", "\"bad;pch.hpp\""}}, true, false);
     }, "Invalid or duplicate target pch header");
     rejects([&] {
         structure_command(root, "edit", "target", "reg_core",
@@ -1130,7 +1134,7 @@ void force_remove_and_target_rename(const fs::path& root) {
     // 3. Force-removing a depended-on kit auto-unlinks dependent kits.
     rejects([&] {
         structure_command(rename_proj, "remove", "kit", "utils", Json::object(), true, false);
-    }, "Unknown kit dependency");
+    }, "still depended on by kit");
     structure_command(rename_proj, "remove", "kit", "utils", {{"force", true}}, true, false);
     check(!fs::exists(rename_proj / "include/engine/utils/widget.hxx"),
           "remove kit --force must delete kit files and unlink dependent kits");
@@ -1164,6 +1168,117 @@ void force_remove_and_target_rename(const fs::path& root) {
               after_rm.at("testCases").at(0).at("target") == "plain",
           "Enabling tests after removing primary core library must fall back to executable smoke test");
 }
+
+void batch1_audit_regressions(const fs::path& root) {
+    auto cfg = default_config("b1app");
+    cfg["tests"] = true;
+    save_project(root, cfg, Json::object(), true, false);
+
+    // 1. edit target --add-link --scope / --remove-link --scope must not clobber defineScopes or other linkScopes.
+    structure_command(root, "add", "target", "util", {{"type", "STATIC"}}, true, false);
+    structure_command(root, "edit", "target", "b1app_core",
+                      {{"addDefine", "PUB_DEF=1"}, {"scope", "PUBLIC"}}, true, false);
+    structure_command(root, "edit", "target", "b1app_core",
+                      {{"addLink", "util"}, {"scope", "PRIVATE"}}, true, false);
+    {
+        const auto cur = project_config(root);
+        const auto& core = [&]() -> const Json& {
+            for (const auto& t : cur.at("targets"))
+                if (t.at("name") == "b1app_core") return t;
+            throw std::runtime_error("missing b1app_core");
+        }();
+        check(core.at("defineScopes").at("PUB_DEF=1") == "PUBLIC" &&
+                  core.at("linkScopes").at("util") == "PRIVATE",
+              "--add-link --scope must not overwrite existing defineScopes");
+    }
+    structure_command(root, "edit", "target", "b1app",
+                      {{"addLink", "util"}, {"scope", "PRIVATE"}}, true, false);
+    structure_command(root, "edit", "target", "b1app",
+                      {{"removeLink", "util"}, {"scope", "PUBLIC"}}, true, false);
+    {
+        const auto cur = project_config(root);
+        const auto& app = [&]() -> const Json& {
+            for (const auto& t : cur.at("targets"))
+                if (t.at("name") == "b1app") return t;
+            throw std::runtime_error("missing b1app");
+        }();
+        check(app.at("linkScopes").value("b1app_core", std::string("PRIVATE")) == "PRIVATE",
+              "--remove-link --scope must not overwrite remaining linkScopes");
+    }
+
+    // 2. edit class --template without --yes/templateParams/splitTemplate uses edit_yes (non-interactive).
+    structure_command(root, "add", "class", "Widget", {{"target", "b1app_core"}, {"visibility", "public"}}, true, false);
+    structure_command(root, "edit", "class", "Widget", {{"template", true}}, false, false);
+    {
+        const auto cur = project_config(root);
+        const auto& cls = cur.at("classes").at(0);
+        check(cls.at("template") == true && !cls.value("splitTemplate", false),
+              "edit class --template without --yes must not prompt and must default to non-split template");
+    }
+
+    // 3. remove file --force detaches split .tpp and removes owning class for non-template / header files.
+    structure_command(root, "edit", "class", "Widget", {{"splitTemplate", true}}, true, false);
+    structure_command(root, "remove", "file", "widget.tpp", {{"force", true}}, true, false);
+    {
+        const auto cur = project_config(root);
+        check(cur.at("classes").size() == 1 && cur.at("classes").at(0).at("source") == "" &&
+                  !cur.at("classes").at(0).contains("splitTemplate") &&
+                  !fs::exists(root / "include/b1app/widget.tpp"),
+              "remove file <tpp> --force must detach split template from class");
+    }
+    structure_command(root, "remove", "file", "widget.hxx", {{"force", true}}, true, false);
+    check(project_config(root).at("classes").empty() && !fs::exists(root / "include/b1app/widget.hxx"),
+          "remove file <class_header> --force must remove owning class");
+
+    // 4. Unrelated missing file on disk must not block rename; move() syncs pch & assets.
+    structure_command(root, "add", "file", "pch.hxx", {{"target", "b1app_core"}, {"visibility", "internal"}}, true, false);
+    structure_command(root, "add", "file", "stray.cxx", {{"target", "b1app_core"}, {"visibility", "internal"}}, true, false);
+    structure_command(root, "edit", "target", "b1app_core",
+                      {{"pch", "src/internal/pch.hxx"}, {"assets", "src/internal/pch.hxx:data/pch.hxx"}}, true, false);
+    fs::remove(root / "src/stray.cxx");
+    rejects([&] {
+        structure_command(root, "edit", "file", "pch.hxx", {{"name", "sub/precompiled.hxx"}}, false, false);
+    }, "Registered source missing");
+    structure_command(root, "remove", "file", "stray.cxx", Json::object(), true, false);
+    structure_command(root, "edit", "file", "pch.hxx", {{"name", "sub/precompiled.hxx"}}, true, false);
+    {
+        const auto cur = project_config(root);
+        const auto& core = [&]() -> const Json& {
+            for (const auto& t : cur.at("targets"))
+                if (t.at("name") == "b1app_core") return t;
+            throw std::runtime_error("missing b1app_core");
+        }();
+        check(fs::exists(root / "src/internal/sub/precompiled.hxx") &&
+                  core.at("pch").at(0) == "src/internal/sub/precompiled.hxx" &&
+                  core.at("assets").at(0) == "src/internal/sub/precompiled.hxx:data/pch.hxx",
+              "Relative file move sub/precompiled.hxx did not update pch/assets:\n" + core.dump(2));
+    }
+
+    // 5. Runner target build flags allowed via edit target while structural runner edits remain blocked;
+    //    test name collision & retarget kit pruning work.
+    structure_command(root, "add", "test", "unit-one", {{"target", "util"}, {"type", "unit"}}, true, false);
+    rejects([&] {
+        structure_command(root, "add", "test", "util", {{"target", "util"}, {"type", "unit"}}, true, false);
+    }, "collides with existing target");
+    structure_command(root, "edit", "target", "unit-one", {{"addDefine", "UNIT_FAST=1"}}, true, false);
+    rejects([&] {
+        structure_command(root, "edit", "target", "unit-one", {{"name", "unit-bad"}}, true, false);
+    }, "manage a test runner");
+
+    // 6. split_csv_quoted rejects unclosed quotes; path helpers collapse // and /./ and reject trailing '.'/' '.
+    rejects([&] {
+        structure_command(root, "edit", "target", "b1app_core", {{"addDefine", "\"unclosed"}}, true, false);
+    }, "Unclosed double quote");
+    rejects([&] {
+        structure_command(root, "edit", "target", "b1app_core", {{"assets", "a//b/./c,a/b/c"}}, true, false);
+    }, "Duplicate target asset entry");
+    rejects([&] {
+        structure_command(root, "edit", "target", "b1app_core", {{"assets", "dir/foo."}}, true, false);
+    }, "Asset source path must be project-relative");
+    rejects([&] {
+        structure_command(root, "edit", "target", "b1app_core", {{"pch", "dir /foo.hpp"}}, true, false);
+    }, "Invalid or duplicate target pch header");
+}
 }
 
 int main() {
@@ -1180,6 +1295,7 @@ int main() {
         path_probing(root / "path-probing");
         regression_hardening(root / "regressions");
         force_remove_and_target_rename(root / "force-and-rename");
+        batch1_audit_regressions(root / "batch1-regressions");
         fs::remove_all(root);
         std::cout << "All cmint tests passed\n";
         return 0;

@@ -23,7 +23,10 @@ add_library(cmint_core STATIC
     src/status.cpp
     src/storage.cpp
     src/structure_cmake.cpp
-    src/structure_ops.cpp
+    src/structure_common.cpp
+    src/structure_file_test.cpp
+    src/structure_kit_class.cpp
+    src/structure_target.cpp
     src/structure_validate.cpp
     src/vendor.cpp
 )
@@ -38,7 +41,11 @@ else()
     target_compile_options(cmint_core PRIVATE -Wall -Wextra -Wpedantic)
 endif()
 
-add_executable(cmint src/main.cpp)
+add_executable(cmint
+    src/main.cpp
+    src/cli_helpers.cpp
+    src/completions.cpp
+)
 target_link_libraries(cmint PRIVATE cmint_core CLI11::CLI11)
 set_target_properties(cmint PROPERTIES CXX_EXTENSIONS OFF)
 if(MSVC)

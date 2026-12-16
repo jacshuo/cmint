@@ -156,14 +156,6 @@ async function publish({ github, context, core }) {
         if (commit.data.sha !== context.sha) {
             throw new Error(`${tag} points to a different commit; refusing to overwrite it`);
         }
-    } else {
-        const annotated = await github.rest.git.createTag({
-            ...repo, tag, object: context.sha, type: 'commit',
-            message: `cmint ${tag}\nGitHub Actions run: ${context.runId}\n`,
-        });
-        await github.rest.git.createRef({
-            ...repo, ref: `refs/tags/${tag}`, sha: annotated.data.sha,
-        });
     }
 
     let release = await findRelease(github, repo, tag);
@@ -196,6 +188,15 @@ async function publish({ github, context, core }) {
         uploaded.some(asset => asset.state !== 'uploaded' ||
             asset.size !== fs.statSync(path.join(directory, asset.name)).size)) {
         throw new Error('Release assets are incomplete; leaving the release as a draft');
+    }
+    if (!ref) {
+        const annotated = await github.rest.git.createTag({
+            ...repo, tag, object: context.sha, type: 'commit',
+            message: `cmint ${tag}\nGitHub Actions run: ${context.runId}\n`,
+        });
+        await github.rest.git.createRef({
+            ...repo, ref: `refs/tags/${tag}`, sha: annotated.data.sha,
+        });
     }
     let makeLatest = 'true';
     if (github.paginate && github.rest?.repos?.listTags) {

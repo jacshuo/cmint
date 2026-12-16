@@ -47,8 +47,9 @@ inline std::string join_json_csv(const Json& array) {
     return out;
 }
 
-inline bool is_unescaped_quote(std::string_view text, std::size_t index) {
+inline bool is_unescaped_quote(std::string_view text, std::size_t index, bool backslash_escapes = true) {
     if (index >= text.size() || text[index] != '"') return false;
+    if (!backslash_escapes) return true;
     std::size_t backslashes = 0;
     while (index > backslashes && text[index - 1 - backslashes] == '\\') {
         ++backslashes;
@@ -56,13 +57,13 @@ inline bool is_unescaped_quote(std::string_view text, std::size_t index) {
     return (backslashes % 2) == 0;
 }
 
-inline std::vector<std::string> split_csv_quoted(const std::string& text) {
+inline std::vector<std::string> split_csv_quoted(const std::string& text, bool backslash_escapes_quote = true) {
     std::vector<std::string> out;
     std::string current;
     bool in_quotes = false;
     for (std::size_t i = 0; i < text.size(); ++i) {
         const char ch = text[i];
-        if (ch == '"' && is_unescaped_quote(text, i)) {
+        if (ch == '"' && is_unescaped_quote(text, i, backslash_escapes_quote)) {
             in_quotes = !in_quotes;
             current += ch;
         } else if (ch == ',' && !in_quotes) {
@@ -73,6 +74,7 @@ inline std::vector<std::string> split_csv_quoted(const std::string& text) {
             current += ch;
         }
     }
+    require(!in_quotes, "Unclosed double quote in comma-separated list: " + text);
     auto part = trim(current);
     if (!part.empty()) out.push_back(std::move(part));
     return out;
@@ -99,7 +101,8 @@ inline bool has_parent_traversal_or_unsafe_segments(std::string_view raw, bool a
     while (start <= normalized.size()) {
         const auto slash = normalized.find('/', start);
         const auto seg = normalized.substr(start, slash == std::string::npos ? std::string::npos : slash - start);
-        if (seg == ".." || (!allow_dot && seg == ".") || seg.find(':') != std::string::npos) {
+        if (seg == ".." || (!allow_dot && seg == ".") || seg.find(':') != std::string::npos ||
+            (!seg.empty() && !(allow_dot && seg == ".") && (seg.back() == '.' || seg.back() == ' '))) {
             return true;
         }
         if (slash == std::string::npos) break;
@@ -111,9 +114,21 @@ inline bool has_parent_traversal_or_unsafe_segments(std::string_view raw, bool a
 inline std::string normalize_clean_relative_path(std::string raw) {
     raw = trim(std::move(raw));
     std::replace(raw.begin(), raw.end(), '\\', '/');
-    while (raw.size() > 1 && raw.back() == '/') raw.pop_back();
-    while (raw.starts_with("./")) raw.erase(0, 2);
-    return raw;
+    std::string collapsed;
+    collapsed.reserve(raw.size());
+    std::size_t start = 0;
+    while (start <= raw.size()) {
+        const auto slash = raw.find('/', start);
+        const auto seg = raw.substr(start, slash == std::string::npos ? std::string::npos : slash - start);
+        if (!seg.empty() && seg != ".") {
+            if (!collapsed.empty()) collapsed += '/';
+            collapsed += seg;
+        }
+        if (slash == std::string::npos) break;
+        start = slash + 1;
+    }
+    if (collapsed.empty() && !raw.empty()) return ".";
+    return collapsed;
 }
 
 // Escape backslashes, double quotes, and $ so CMake quoted arguments treat text literally.

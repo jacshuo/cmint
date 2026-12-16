@@ -265,6 +265,8 @@ Json local_config(const fs::path& root) {
 namespace {
 thread_local bool g_tracking_changes = false;
 thread_local std::vector<std::string> g_tracked_changes;
+thread_local bool g_tracking_warnings = false;
+thread_local std::vector<std::string> g_tracked_warnings;
 }
 
 void begin_change_tracking() {
@@ -283,6 +285,24 @@ void record_changed_file(const std::string& path) {
     if (!g_tracking_changes) return;
     if (std::find(g_tracked_changes.begin(), g_tracked_changes.end(), path) == g_tracked_changes.end())
         g_tracked_changes.push_back(path);
+}
+
+void begin_warning_tracking() {
+    g_tracking_warnings = true;
+    g_tracked_warnings.clear();
+}
+
+std::vector<std::string> end_warning_tracking() {
+    g_tracking_warnings = false;
+    auto result = std::move(g_tracked_warnings);
+    g_tracked_warnings.clear();
+    return result;
+}
+
+void record_warning(const std::string& message) {
+    if (!g_tracking_warnings || message.empty()) return;
+    if (std::find(g_tracked_warnings.begin(), g_tracked_warnings.end(), message) == g_tracked_warnings.end())
+        g_tracked_warnings.push_back(message);
 }
 
 void save_project(const fs::path& destination, const Json& input, const Json& local,

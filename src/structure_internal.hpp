@@ -84,4 +84,67 @@ std::string rewrite_includes(const Json& old, const Json& current, const Json& f
                              const std::string& new_path, const std::string& text,
                              const std::map<std::string, std::string>& moves);
 
+struct StructurePlan {
+    Json config;
+    FileChanges changes, expected_sources;
+};
+
+struct StructureContext {
+    const fs::path& root;
+    const Json& old;
+    Json c;
+    const Json& opts;
+    bool yes{};
+    bool dry_run{};
+    FileChanges changes;
+    FileChanges expected_sources;
+    std::map<std::string, std::string> moves;
+    std::string old_class, new_class;
+    bool is_namespace_rename{false};
+    std::vector<std::string> protected_ns_prefixes;
+    std::vector<std::pair<std::string, std::string>> macro_renames;
+    std::vector<std::pair<std::string, std::string>> generated_include_renames;
+    std::vector<std::string> structural_remove_warnings;
+
+    bool edit_yes(const char* key) const;
+    void reserve(const std::string& p, const std::string& text);
+    void move(const std::string& from, const std::string& to);
+    void erase_files(const std::function<bool(const Json&)>& selected, bool force = false);
+    void rename_target(const std::string& before, const std::string& after);
+};
+
+std::string choose(const Json& opts, const std::string& key, const std::string& label,
+                   const std::string& fallback, bool yes,
+                   const std::vector<std::string>& choices = {}, const InputValidator& validate = {},
+                   bool multiple = false);
+bool template_choice(const Json& opts, bool yes, bool fallback = false);
+std::string default_target(const Json& c);
+std::vector<std::string> expand_batch_names(const std::vector<std::string>& raw);
+void reject_clear_selection(const std::string& value);
+std::vector<std::string> split_option_list(const std::string& raw);
+std::string joined(const Json& entries);
+std::string joined_options(const Json& entries);
+std::string resolve_file(const Json& c, const std::string& query, bool yes);
+std::vector<std::string> resolve_files(const Json& c, const std::vector<std::string>& queries, bool yes);
+std::string select_target(const Json& c, const Json& opts, bool yes);
+std::string select_visibility(const Json& c, const std::string& name, const Json& opts, bool yes,
+                              const std::string& fallback = "internal");
+std::string select_kit(const Json& c, const Json& opts, bool yes);
+std::string derive_include_prefix(const std::string& ns);
+std::string derive_macro_stem(const std::string& inc_prefix);
+std::string derive_export_macro(const std::string& inc_prefix);
+std::set<std::string> valid_link_targets_for(const Json& c, const std::string& name,
+                                             std::vector<std::string>* ordered_choices = nullptr);
+void prune_target_kit_links(Json& next, const std::string& name);
+void select_links(Json& c, const std::string& name, const Json& opts, bool yes);
+void list_entries(const Json& c, const std::string& entity, const Json& opts);
+bool has_only_runner_build_flags(const Json& opts);
+
+void apply_target_entity(StructureContext& ctx, const std::string& action, const std::string& entity,
+                         const std::vector<std::string>& names);
+void apply_kit_entity(StructureContext& ctx, const std::string& action, const std::vector<std::string>& names);
+void apply_class_entity(StructureContext& ctx, const std::string& action, const std::vector<std::string>& names);
+void apply_file_entity(StructureContext& ctx, const std::string& action, const std::vector<std::string>& names);
+void apply_test_entity(StructureContext& ctx, const std::string& action, const std::vector<std::string>& names);
+
 } // namespace cmint::structure_detail

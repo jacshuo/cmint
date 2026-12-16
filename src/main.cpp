@@ -1,767 +1,12 @@
-#include "cmint/scaffold.hpp"
-#include "internal.hpp"
-#include "terminal.hpp"
+#include "cli_internal.hpp"
 
-#include <CLI/CLI.hpp>
-
-#include <algorithm>
 #include <iostream>
 #include <memory>
-#include <optional>
-#include <sstream>
-#include <stdexcept>
-#include <string_view>
 #include <utility>
 
 namespace {
 using namespace cmint;
-
-struct NewOptions {
-    std::optional<std::string> directory, name, name_space, layout, apps, standard, library_type;
-    std::optional<std::string> header_extension, source_extension, header_guard;
-    bool yes{}, tests{}, vcpkg{}, no_local{}, no_agents{}, git{}, dry_run{}, json{};
-};
-
-struct LocalOptions {
-    std::string directory{"."};
-    std::optional<std::string> toolchain, vcpkg_root, triplet, build_type, sanitizer, lto, launcher;
-    bool yes{}, dry_run{}, json{};
-};
-
-struct JsonErrorInfo {
-    std::string code;
-    std::string hint;
-};
-
-bool has_json_flag(int argc, char** argv) {
-    for (int i = 1; i < argc; ++i) {
-        const std::string_view arg(argv[i]);
-        if (arg == "--") break;
-        if (arg == "--json") return true;
-    }
-    return false;
-}
-
-std::string error_code_name(ErrorCode code) {
-    switch (code) {
-        case ErrorCode::ValidationError: return "VALIDATION_ERROR";
-        case ErrorCode::NotFound:        return "NOT_FOUND";
-        case ErrorCode::Conflict:        return "CONFLICT";
-        case ErrorCode::ToolFailed:      return "TOOL_FAILED";
-        case ErrorCode::IoError:         return "IO_ERROR";
-        case ErrorCode::InternalError:   return "INTERNAL_ERROR";
-    }
-    return "INTERNAL_ERROR";
-}
-
-std::string default_error_hint(ErrorCode code) {
-    switch (code) {
-        case ErrorCode::ValidationError:
-            return "Check command arguments and project settings with 'cmint show'.";
-        case ErrorCode::NotFound:
-            return "Inspect available items with 'cmint tree --json' or 'cmint list <entity> --json'.";
-        case ErrorCode::Conflict:
-            return "Use a different name/path, or inspect current state with 'cmint status --json'.";
-        case ErrorCode::ToolFailed:
-            return "Inspect toolchain setup with 'cmint doctor' or rerun without --json for build logs.";
-        case ErrorCode::IoError:
-            return "Check file permissions and paths, then retry.";
-        case ErrorCode::InternalError:
-            return "Rerun without --json for full details.";
-    }
-    return "Rerun without --json for full details.";
-}
-
-JsonErrorInfo classify_error_message(const std::string& message) {
-    const auto lower = detail::to_lower_copy(message);
-    const auto has = [&](const char* needle) {
-        return lower.find(detail::to_lower_copy(needle)) != std::string::npos;
-    };
-    if (has("not a managed cmint project"))
-        return {"NOT_FOUND", "Run inside a cmint project directory or pass -C <path>."};
-    if (has("project is locked"))
-        return {"CONFLICT", "Wait for any active cmint process to finish, or remove .cmint/lock if stale."};
-    if (has("source still includes a file being removed"))
-        return {"CONFLICT", "Update the referencing #include directives, or re-run with --force to remove anyway."};
-    if (has("still linked by") || has("still has test") || has("still depended on by kit"))
-        return {"CONFLICT", "Unlink or remove dependents first, or re-run with --force to clean them up automatically."};
-    if (has("already exists") || has("refusing to overwrite") || has("must be new or empty") ||
-        has("changed during this operation") || has("collision"))
-        return {"CONFLICT", "Use a different name/path, or inspect current state with 'cmint status --json'."};
-    if (has("failed with exit code") || has("git init failed") ||
-        has("clang-format failed") || has("clang-tidy failed"))
-        return {"TOOL_FAILED", "Inspect toolchain setup with 'cmint doctor' or rerun without --json for build logs."};
-    if (has("cannot read") || has("cannot write") || has("cannot replace") || has("cannot remove") ||
-        has("read failed") || has("write failed") || has("unsafe managed path") || has("symlink/reparse point"))
-        return {"IO_ERROR", "Check file permissions and paths, then retry."};
-    if (has("run cmint local") || has("another os"))
-        return {"VALIDATION_ERROR", "Run 'cmint local --yes --json' to configure this machine."};
-    if (has("enable vcpkg") || has("vcpkg root") || has("vcpkg_root"))
-        return {"VALIDATION_ERROR", "Configure vcpkg with 'cmint local --yes --vcpkg-root <path>' or enable vcpkg first."};
-    if (has("invalid ") || has("must be") || has("fixed after creation") ||
-        has("unsupported ") || has("tests are disabled") || has("cancelled") || has("input ended") ||
-        has("interactive input"))
-        return {"VALIDATION_ERROR", "Check command arguments and project settings with 'cmint show'."};
-    if (has("not found") || has("unknown ") || has("no executable") || has("no enabled tests") ||
-        has("no unique") || has("missing"))
-        return {"NOT_FOUND", "Inspect available items with 'cmint tree --json' or 'cmint list <entity> --json'."};
-    return {"INTERNAL_ERROR", "Rerun without --json for full details."};
-}
-
-JsonErrorInfo classify_error(const std::exception& error) {
-    if (const auto* typed = dynamic_cast<const CmintError*>(&error)) {
-        auto info = classify_error_message(error.what());
-        const auto code = error_code_name(typed->code());
-        if (!typed->hint().empty()) return {code, typed->hint()};
-        if (info.code == code) return info;
-        return {code, default_error_hint(typed->code())};
-    }
-    return classify_error_message(error.what());
-}
-
-void emit_json_error(const std::string& code, const std::string& message, const std::string& hint) {
-    std::cout << json_text(Json{
-        {"ok", false},
-        {"error", {{"code", code}, {"message", message}, {"hint", hint}}}
-    }) << std::flush;
-}
-
-template <typename Fn>
-void run_json_write(const std::string& command_name, bool dry_run, bool as_json, Fn&& fn,
-                    Json* extra_fields = nullptr) {
-    if (!as_json) {
-        fn();
-        return;
-    }
-    struct Guard {
-        std::ostringstream buffer;
-        std::streambuf* previous;
-        bool prev_json;
-        bool active{true};
-        Guard() : previous(std::cout.rdbuf(buffer.rdbuf())), prev_json(is_json_mode()) {
-            set_json_mode(true);
-            begin_change_tracking();
-        }
-        ~Guard() {
-            if (active) {
-                std::cout.rdbuf(previous);
-                set_json_mode(prev_json);
-                (void)end_change_tracking();
-            }
-        }
-    } guard;
-    fn();
-    std::cout.rdbuf(guard.previous);
-    set_json_mode(guard.prev_json);
-    const auto changed = end_change_tracking();
-    guard.active = false;
-    Json payload{
-        {"ok", true},
-        {"command", command_name},
-        {"dryRun", dry_run},
-        {"changedFiles", changed}
-    };
-    if (extra_fields && extra_fields->is_object()) {
-        for (const auto& [k, v] : extra_fields->items()) payload[k] = v;
-    }
-    std::cout << json_text(payload) << std::flush;
-}
-
-struct DependencyOptions {
-    std::string directory{"."}, port, package, targets, target, kit, scope, mode{"CONFIG"};
-    std::vector<std::string> ports;
-    std::string add_target, add_kit, remove_target, remove_kit, features, default_features;
-    std::string filter;
-    int page{1}, page_size{20};
-    bool no_default_features{}, no_install{}, yes{}, dry_run{}, json{}, all{};
-};
-
-struct VendorOptions {
-    std::string directory{"."}, name, type, cmake_target, include, lib, dll, source_dir, prefix_dir, package, mode, defines;
-    std::vector<std::string> names;
-    std::string target, kit, scope, add_target, add_kit, remove_target, remove_kit;
-    std::string filter;
-    int page{1}, page_size{20};
-    bool copy{}, delete_files{}, yes{}, dry_run{}, json{}, all{};
-};
-
-struct StructureOptions {
-    std::string directory{"."}, name, renamed, target, kit, visibility, type, links, add_link, remove_link;
-    std::string name_space, include_prefix, export_macro, depends, scope;
-    std::vector<std::string> names;
-    std::string defines, add_define, remove_define, define_scope, system_libs, warnings_as_errors;
-    std::string pch, unity_build, gui, exceptions, rtti, compile_options, link_options;
-    std::string assets, add_asset, remove_asset, framework;
-    std::string template_params;
-    std::string filter, enabled, timeout, arguments;
-    int page{1}, page_size{20};
-    bool yes{}, dry_run{}, force{}, templated{}, split_template{}, json{}, all{};
-};
-
-class HelpFormatter final : public CLI::Formatter {
-    std::string highlight_name(std::string row) const {
-        const auto start = row.find_first_not_of(' ');
-        if (start == std::string::npos) return row;
-        const auto end = std::min({row.find("  ", start), row.find('\n', start), row.size()});
-        row.insert(end, terminal::color(terminal::reset));
-        row.insert(start, terminal::color(terminal::accent));
-        return row;
-    }
-
-public:
-    std::string make_group(std::string group, bool positional,
-                           std::vector<const CLI::Option*> options) const override {
-        if (group == "OPTIONS") group = "Options";
-        return Formatter::make_group(std::move(group), positional, std::move(options));
-    }
-
-    std::string make_usage(const CLI::App* app, std::string name) const override {
-        auto usage = Formatter::make_usage(app, std::move(name));
-        if (usage.starts_with('\n')) usage.replace(0, 1, "Usage: ");
-        if (usage.ends_with("\n\n")) usage.pop_back();
-        return usage;
-    }
-
-    std::string make_option_usage(const CLI::Option* option) const override {
-        auto name = make_option_name(option, true);
-        if (option->get_expected_max() > 1) name += "...";
-        return option->get_required() ? "<" + name + ">" : "[" + name + "]";
-    }
-
-    std::string make_option(const CLI::Option* option, bool positional) const override {
-        return highlight_name(Formatter::make_option(option, positional));
-    }
-
-    std::string make_subcommand(const CLI::App* command) const override {
-        return highlight_name(Formatter::make_subcommand(command));
-    }
-
-    std::string make_help(const CLI::App* app, std::string name, CLI::AppFormatMode mode) const override {
-        const auto text = Formatter::make_help(app, std::move(name), mode);
-        std::string result;
-        std::size_t start = 0;
-        while (start < text.size()) {
-            const auto end = text.find('\n', start);
-            const auto line = std::string_view(text).substr(start, end - start);
-            const auto heading_size = line.starts_with("Usage:") ? 6 :
-                (!line.empty() && line.front() != ' ' && line.back() == ':' ? line.size() : 0);
-            if (heading_size) {
-                result += terminal::color(terminal::heading);
-                result += line.substr(0, heading_size);
-                result += terminal::color(terminal::reset);
-            }
-            result += line.substr(heading_size);
-            if (end == std::string::npos) break;
-            result += '\n';
-            start = end + 1;
-        }
-        return result;
-    }
-};
-
-std::string option_value(const std::string& value) {
-    return value.starts_with("--") || value == "-h" ? "Missing value before " + value : "";
-}
-
-bool boolean(const std::string& value) {
-    if (value == "true" || value == "on") return true;
-    if (value == "false" || value == "off") return false;
-    throw std::runtime_error("Expected true/false or on/off");
-}
-
-void set_value(Json& config, std::string key, const std::string& value) {
-    if (key == "library-type") key = "libraryType";
-    if (key == "header-guard") key = "headerGuard";
-    if (key == "standard") {
-        if (value != "17" && value != "20" && value != "23")
-            throw std::runtime_error("Standard must be 17, 20 or 23");
-        config[key] = std::stoi(value);
-    } else if (key == "tests" || key == "vcpkg") {
-        config[key] = boolean(value);
-    } else if (key == "apps") {
-        config[key] = value == "-" ? std::vector<std::string>{} : split(value, ',');
-    } else if (key == "name" || key == "version" || key == "libraryType" || key == "baseline" ||
-               key == "headerGuard") {
-        config[key] = key == "baseline" && value == "-" ? "" : value;
-    } else {
-        throw std::runtime_error("Unknown/immutable setting: " + key + ". See cmint help.");
-    }
-    reconcile_structure(config);
-    validate_config(config);
-}
-
-Json load_local(const fs::path& root) {
-    return local_config(root);
-}
-
-Json auto_local() {
-    const auto tools = discover_toolchains();
-    if (tools.empty()) {
-        std::cerr << "Warning: no compiler detected; generating shared presets only.\n"
-                     "Install a compiler and run cmint local <directory> before building.\n";
-        return Json::object();
-    }
-    std::cout << "Recommended: " << tools.front().version << "\n" << tools.front().compiler << '\n';
-    return select_local(tools);
-}
-
-Json edit_local(Json old, const LocalOptions& options) {
-    const bool interactive = !options.yes && !options.toolchain && !options.vcpkg_root &&
-        !options.triplet && !options.build_type && !options.sanitizer && !options.lto && !options.launcher;
-    Json local = old;
-    if (interactive || options.toolchain || local.empty()) {
-        const auto tools = discover_toolchains();
-        if (tools.empty()) throw std::runtime_error("No compiler detected; install a compiler and retry local");
-        if (interactive || options.toolchain) {
-            std::vector<std::string> ids;
-            std::map<std::string, std::string> details;
-            std::string suggested = tools.front().id;
-            for (const auto& tool : tools) {
-                ids.push_back(tool.id);
-                details[tool.id] = tool.family + " " + tool.architecture + " " + tool.version +
-                                   "\n      " + tool.compiler;
-            }
-            for (const auto& tool : tools)
-                if (old.value("compiler", "") == tool.compiler) suggested = tool.id;
-            input_value("Local toolchain", suggested, ids,
-                [&](const std::string& id) { local = select_local(tools, id); },
-                false, options.toolchain, options.yes, details);
-        } else local = select_local(tools);
-        for (const auto& key : {"vcpkgRoot", "triplet", "buildType", "sanitizer", "lto", "launcher"})
-            if (old.contains(key)) local[key] = old.at(key);
-    }
-    const auto apply = [&](const char* key, const std::optional<std::string>& value) {
-        if (value) local[key] = *value == "-" ? "" : *value;
-    };
-    apply("vcpkgRoot", options.vcpkg_root);
-    apply("triplet", options.triplet);
-    apply("buildType", options.build_type);
-    if (options.lto) local["lto"] = boolean(*options.lto);
-    if (options.launcher)
-        local["launcher"] = (*options.launcher == "off" || *options.launcher == "none" || *options.launcher == "-")
-            ? "" : *options.launcher;
-    const auto sanitizer = [&] {
-        return input_value("Sanitizer", local.at("sanitizer"),
-            host_os() == "Windows" ? std::vector<std::string>{"none"} :
-                                    std::vector<std::string>{"none", "address", "thread"},
-            [](const std::string& value) {
-                if (host_os() == "Windows" && value != "none")
-                    throw std::runtime_error("Windows sanitizer presets are intentionally unsupported; choose none");
-            }, false, options.sanitizer, options.yes);
-    };
-    if (options.sanitizer) local["sanitizer"] = sanitizer();
-    if (interactive) {
-        local["buildType"] = input_value("Build type", local.at("buildType"),
-                                         {"Debug", "Release", "RelWithDebInfo", "MinSizeRel"});
-        local["sanitizer"] = sanitizer();
-        local["lto"] = confirm("Enable checked LTO", local.at("lto"));
-        auto root = input_value("vcpkg root (optional; '-' clears)", local.at("vcpkgRoot"), {},
-            [](const std::string& value) {
-                if (!value.empty() && value != "-" &&
-                    !fs::exists(fs::path(value) / "scripts/buildsystems/vcpkg.cmake"))
-                    throw std::runtime_error("vcpkg root must contain scripts/buildsystems/vcpkg.cmake");
-            });
-        local["vcpkgRoot"] = root == "-" ? "" : root;
-        std::vector<std::string> triplets{"-"};
-        const auto vcpkg = local.at("vcpkgRoot").get<std::string>();
-        if (!vcpkg.empty()) {
-            for (const auto* folder : {"triplets", "triplets/community"}) {
-                const auto directory = fs::path(vcpkg) / folder;
-                if (!fs::is_directory(directory)) continue;
-                for (const auto& entry : fs::directory_iterator(directory))
-                    if (entry.is_regular_file() && entry.path().extension() == ".cmake")
-                        triplets.push_back(entry.path().stem().string());
-            }
-        }
-        std::sort(triplets.begin(), triplets.end());
-        triplets.erase(std::unique(triplets.begin(), triplets.end()), triplets.end());
-        const auto current = local.at("triplet").get<std::string>();
-        if (!current.empty() && std::find(triplets.begin(), triplets.end(), current) == triplets.end())
-            triplets.push_back(current);
-        auto triplet = input_value("vcpkg triplet ('-' = native)", current.empty() ? "-" : current, triplets);
-        local["triplet"] = triplet == "-" ? "" : triplet;
-    }
-    return local;
-}
-
-void create_project(const NewOptions& options) {
-    auto normalize_dest = [](const std::string& value) {
-        auto path = fs::absolute(fs::path(value)).lexically_normal();
-        while (path.filename().empty() && path.has_parent_path() && path != path.root_path()) {
-            path = path.parent_path();
-        }
-        return path;
-    };
-    const auto directory = input_value("Destination directory", "my-project", {},
-        [&](const std::string& value) {
-            const auto path = normalize_dest(value);
-            if (fs::exists(path) && (!fs::is_directory(path) || !fs::is_empty(path)))
-                throw CmintError(ErrorCode::Conflict, "Destination must be new or empty: " + path.string());
-        }, false, options.directory, options.yes);
-    const auto root = normalize_dest(directory);
-    auto config = default_config(options.name.value_or(root.filename().string()));
-    if (options.name_space) config["namespace"] = *options.name_space;
-    if (options.layout) config["layout"] = *options.layout;
-    if (options.library_type) config["libraryType"] = *options.library_type;
-    if (options.header_extension) config["headerExtension"] = *options.header_extension;
-    if (options.source_extension) config["sourceExtension"] = *options.source_extension;
-    if (options.header_guard) config["headerGuard"] = *options.header_guard;
-    if (config.at("layout") == "library") config["apps"] = Json::array();
-    if (options.apps) config["apps"] = split(*options.apps, ',');
-    if (options.standard) config["standard"] = std::stoi(*options.standard);
-    if (options.tests) config["tests"] = true;
-    if (options.vcpkg) config["vcpkg"] = true;
-    if (!options.yes) config = wizard(config, false);
-    initialize_structure(config);
-    validate_config(config);
-    const auto local = options.no_local ? Json::object() : auto_local();
-    if (options.yes) {
-        std::cout << "\nProject configuration:\n" << json_text(config);
-    } else {
-        std::cout << '\n' << terminal::color(terminal::heading) << "Review project"
-                  << terminal::color(terminal::reset)
-                  << "\n  Destination   " << root.string()
-                  << "\n  Name          " << config.at("name").get<std::string>()
-                  << "\n  Namespace     " << config.at("namespace").get<std::string>()
-                  << "\n  Version       " << config.at("version").get<std::string>()
-                  << "\n  Layout        " << config.at("layout").get<std::string>()
-                  << "\n  Standard      C++" << config.at("standard").get<int>()
-                  << "\n  Extensions    " << header_extension(config) << " / " << source_extension(config)
-                  << "\n  Header guard  " << (header_guard(config) == "pragma" ? "#pragma once" : "include guard")
-                  << "\n  Core library  " << (config.at("layout") == "app" ? "none" :
-                                                config.at("libraryType").get<std::string>())
-                  << "\n  Smoke test    " << (config.at("tests").get<bool>() ? "on" : "off")
-                  << "\n  vcpkg         " << (config.at("vcpkg").get<bool>() ? "on" : "off") << '\n';
-        for (const auto& app : config.at("apps"))
-            std::cout << "  Executable    " << app.get<std::string>() << '\n';
-        for (const auto& dep : config.at("dependencies"))
-            std::cout << "  vcpkg port    " << dep.at("port").get<std::string>() << '\n';
-        if (!confirm(options.dry_run ? "Preview this project" : "Generate this project", true))
-            throw std::runtime_error("Cancelled; destination unchanged");
-    }
-    save_project(root, config, local, true, options.dry_run, {}, {}, Json::object(), options.no_agents);
-    if (options.git && !options.dry_run) {
-        const auto git = run({"git", "init", "-q"}, root);
-        if (git.code != 0) throw std::runtime_error("Project generated, but git init failed:\n" + git.output);
-    }
-    if (!options.dry_run) {
-        std::cout << '\n' << terminal::color(terminal::success) << "Next:"
-                  << terminal::color(terminal::reset) << " cmint "
-                  << (local.empty() ? "local" : "build") << " \"" << root.string() << "\"\n";
-    }
-}
-
-Json load_project(const fs::path& root) {
-    return project_config(root);
-}
-
-void pin_baseline(const fs::path& root, bool dry_run) {
-    auto config = load_project(root);
-    const auto local = load_local(root);
-    if (!config.at("vcpkg").get<bool>()) throw std::runtime_error("Enable vcpkg first");
-    auto vcpkg = local.value("vcpkgRoot", "");
-    if (vcpkg.empty()) vcpkg = environment("VCPKG_ROOT");
-    if (vcpkg.empty() || !fs::exists(fs::path(vcpkg) / "scripts/buildsystems/vcpkg.cmake"))
-        throw std::runtime_error("Set a valid VCPKG_ROOT or use cmint local --vcpkg-root");
-    const auto result = run({"git", "-C", vcpkg, "rev-parse", "HEAD"});
-    if (result.code != 0) throw std::runtime_error(result.output);
-    config["baseline"] = trim(result.output);
-    save_project(root, config, local, false, dry_run);
-}
-
-void show_help(const CLI::App& app, const std::vector<std::string>& topic) {
-    const auto* command = &app;
-    std::string name = app.get_name();
-    for (const auto& part : topic) {
-        const auto matches = command->get_subcommands([&](const CLI::App* child) {
-            return child->get_name() == part && !child->get_group().empty();
-        });
-        if (matches.empty()) throw CLI::ValidationError("command", "Unknown help topic: " + name + " " + part);
-        command = matches.front();
-        name += ' ' + part;
-    }
-    std::cout << command->get_formatter()->make_help(command, name, CLI::AppFormatMode::Normal);
-}
-
-std::vector<const CLI::App*> public_subcommands(const CLI::App& cmd) {
-    return cmd.get_subcommands([](const CLI::App* child) { return !child->get_group().empty(); });
-}
-
-std::vector<std::string> option_flags(const CLI::App& cmd) {
-    std::vector<std::string> flags;
-    for (const auto* opt : cmd.get_options()) {
-        for (const auto& s : opt->get_snames()) flags.push_back("-" + s);
-        for (const auto& l : opt->get_lnames()) flags.push_back("--" + l);
-    }
-    return flags;
-}
-
-std::string join_words(const std::vector<std::string>& words) {
-    std::string out;
-    for (const auto& w : words) {
-        if (!out.empty()) out += ' ';
-        out += w;
-    }
-    return out;
-}
-
-std::string escape_single_quotes(const std::string& text) {
-    std::string out;
-    out.reserve(text.size());
-    for (char ch : text) {
-        if (ch == '\'') out += "'\\''";
-        else if (ch == '\n' || ch == '\r') out += ' ';
-        else out += ch;
-    }
-    return out;
-}
-
-void print_completion(const CLI::App& app, const std::string& shell) {
-    const auto top_cmds = public_subcommands(app);
-    std::vector<std::string> top_names;
-    for (const auto* cmd : top_cmds) top_names.push_back(cmd->get_name());
-    const auto root_flags = option_flags(app);
-
-    if (shell == "bash") {
-        std::cout << "# cmint bash completion (eval \"$(cmint completion bash)\")\n"
-                     "_cmint_completions() {\n"
-                     "    local cur=\"${COMP_WORDS[COMP_CWORD]}\"\n"
-                     "    local cmd=\"${COMP_WORDS[1]:-}\"\n"
-                     "    local sub=\"${COMP_WORDS[2]:-}\"\n"
-                     "    if [[ $COMP_CWORD -eq 1 ]]; then\n"
-                     "        COMPREPLY=( $(compgen -W \"" << join_words(top_names) << ' ' << join_words(root_flags) << "\" -- \"$cur\") )\n"
-                     "        return 0\n"
-                     "    fi\n"
-                     "    case \"$cmd\" in\n";
-        for (const auto* cmd : top_cmds) {
-            const auto children = public_subcommands(*cmd);
-            const auto flags = option_flags(*cmd);
-            std::cout << "        " << cmd->get_name() << ")\n";
-            if (!children.empty()) {
-                std::vector<std::string> child_names;
-                for (const auto* child : children) child_names.push_back(child->get_name());
-                std::cout << "            if [[ $COMP_CWORD -eq 2 ]]; then\n"
-                             "                COMPREPLY=( $(compgen -W \"" << join_words(child_names) << ' ' << join_words(flags) << "\" -- \"$cur\") )\n"
-                             "                return 0\n"
-                             "            fi\n"
-                             "            case \"$sub\" in\n";
-                for (const auto* child : children) {
-                    std::cout << "                " << child->get_name() << ") COMPREPLY=( $(compgen -W \""
-                              << join_words(option_flags(*child)) << "\" -- \"$cur\") ) ;;\n";
-                }
-                std::cout << "            esac\n";
-            } else if (cmd->get_name() == "completion") {
-                std::cout << "            if [[ $COMP_CWORD -eq 2 ]]; then\n"
-                             "                COMPREPLY=( $(compgen -W \"bash zsh fish powershell\" -- \"$cur\") )\n"
-                             "            else\n"
-                             "                COMPREPLY=( $(compgen -W \"" << join_words(flags) << "\" -- \"$cur\") )\n"
-                             "            fi\n";
-            } else if (cmd->get_name() == "help") {
-                std::cout << "            COMPREPLY=( $(compgen -W \"" << join_words(top_names) << "\" -- \"$cur\") )\n";
-            } else {
-                std::cout << "            COMPREPLY=( $(compgen -W \"" << join_words(flags) << "\" -- \"$cur\") )\n";
-            }
-            std::cout << "            ;;\n";
-        }
-        std::cout << "    esac\n"
-                     "}\n"
-                     "complete -o default -F _cmint_completions cmint\n";
-        return;
-    }
-
-    if (shell == "zsh") {
-        std::cout << "#compdef cmint\n"
-                     "# cmint zsh completion (eval \"$(cmint completion zsh)\")\n"
-                     "_cmint() {\n"
-                     "    local -a commands subcommands opts\n"
-                     "    if (( CURRENT == 2 )); then\n"
-                     "        commands=(\n";
-        for (const auto* cmd : top_cmds) {
-            std::cout << "            '" << cmd->get_name() << ':' << escape_single_quotes(cmd->get_description()) << "'\n";
-        }
-        std::cout << "        )\n"
-                     "        _describe -t commands 'cmint command' commands\n"
-                     "        return\n"
-                     "    fi\n"
-                     "    case \"${words[2]}\" in\n";
-        for (const auto* cmd : top_cmds) {
-            const auto children = public_subcommands(*cmd);
-            const auto flags = option_flags(*cmd);
-            std::cout << "        " << cmd->get_name() << ")\n";
-            if (!children.empty()) {
-                std::cout << "            if (( CURRENT == 3 )); then\n"
-                             "                subcommands=(\n";
-                for (const auto* child : children) {
-                    std::cout << "                    '" << child->get_name() << ':' << escape_single_quotes(child->get_description()) << "'\n";
-                }
-                std::cout << "                )\n"
-                             "                _describe -t subcommands 'subcommand' subcommands\n";
-                if (!flags.empty()) {
-                    std::cout << "                if [[ \"${words[3]}\" == -* ]]; then opts=(" << join_words(flags)
-                              << "); compadd -- $opts; fi\n";
-                }
-                std::cout << "                return\n"
-                             "            fi\n"
-                             "            case \"${words[3]}\" in\n";
-                for (const auto* child : children) {
-                    std::cout << "                " << child->get_name() << ") opts=(" << join_words(option_flags(*child))
-                              << "); compadd -- $opts ;;\n";
-                }
-                std::cout << "            esac\n";
-            } else if (cmd->get_name() == "completion") {
-                std::cout << "            if (( CURRENT == 3 )); then compadd -- bash zsh fish powershell; return; fi\n";
-            } else if (cmd->get_name() == "help") {
-                std::cout << "            compadd -- " << join_words(top_names) << "\n";
-            } else {
-                std::cout << "            opts=(" << join_words(flags) << "); compadd -- $opts\n";
-            }
-            std::cout << "            ;;\n";
-        }
-        std::cout << "    esac\n"
-                     "}\n"
-                     "if (( $+functions[compdef] )); then compdef _cmint cmint; fi\n";
-        return;
-    }
-
-    if (shell == "fish") {
-        std::cout << "# cmint fish completion (cmint completion fish | source)\n"
-                     "complete -c cmint -e\n";
-        std::vector<std::string> parent_cmds;
-        for (const auto* cmd : top_cmds) {
-            if (!public_subcommands(*cmd).empty()) parent_cmds.push_back(cmd->get_name());
-        }
-        auto emit_fish_opts = [&](const CLI::App& target_cmd, const std::string& cond) {
-            for (const auto* opt : target_cmd.get_options()) {
-                const auto desc = escape_single_quotes(opt->get_description());
-                for (const auto& s : opt->get_snames()) {
-                    if (s.size() == 1) {
-                        std::cout << "complete -c cmint -n '" << cond << "' -s '" << s
-                                  << "' -d '" << desc << "'\n";
-                    }
-                }
-                for (const auto& l : opt->get_lnames()) {
-                    std::cout << "complete -c cmint -n '" << cond << "' -l '" << l
-                              << "' -d '" << desc << "'\n";
-                }
-            }
-        };
-        for (const auto* cmd : top_cmds) {
-            std::cout << "complete -c cmint -n '__fish_use_subcommand' -a '" << cmd->get_name()
-                      << "' -d '" << escape_single_quotes(cmd->get_description()) << "'\n";
-            const auto children = public_subcommands(*cmd);
-            if (!children.empty()) {
-                std::vector<std::string> exclusions;
-                for (const auto* child : children) exclusions.push_back(child->get_name());
-                for (const auto& p : parent_cmds) {
-                    if (p != cmd->get_name() &&
-                        std::find(exclusions.begin(), exclusions.end(), p) == exclusions.end())
-                        exclusions.push_back(p);
-                }
-                const auto no_child = "__fish_seen_subcommand_from " + cmd->get_name() +
-                                      "; and not __fish_seen_subcommand_from " + join_words(exclusions);
-                emit_fish_opts(*cmd, no_child);
-                std::string not_other_parents;
-                std::vector<std::string> other_parents;
-                for (const auto& p : parent_cmds) {
-                    if (p != cmd->get_name()) other_parents.push_back(p);
-                }
-                if (!other_parents.empty()) {
-                    not_other_parents = "; and not __fish_seen_subcommand_from " + join_words(other_parents);
-                }
-                for (const auto* child : children) {
-                    std::cout << "complete -c cmint -n '" << no_child << "' -a '" << child->get_name()
-                              << "' -d '" << escape_single_quotes(child->get_description()) << "'\n";
-                    const auto child_cond = "__fish_seen_subcommand_from " + cmd->get_name() +
-                                            "; and __fish_seen_subcommand_from " + child->get_name() +
-                                            (std::find(other_parents.begin(), other_parents.end(), child->get_name()) == other_parents.end()
-                                                ? not_other_parents : std::string());
-                    emit_fish_opts(*child, child_cond);
-                }
-            } else if (cmd->get_name() == "completion") {
-                std::cout << "complete -c cmint -n '__fish_seen_subcommand_from completion' -a 'bash zsh fish powershell'\n";
-                emit_fish_opts(*cmd, "__fish_seen_subcommand_from completion");
-            } else {
-                emit_fish_opts(*cmd, "__fish_seen_subcommand_from " + cmd->get_name());
-            }
-        }
-        return;
-    }
-
-    if (shell == "powershell") {
-        std::cout << "# cmint PowerShell completion (cmint completion powershell | Out-String | Invoke-Expression)\n"
-                     "Register-ArgumentCompleter -Native -CommandName cmint, cmint.exe -ScriptBlock {\n"
-                     "    param($wordToComplete, $commandAst, $cursorPosition)\n"
-                     "    $tokens = @($commandAst.CommandElements | ForEach-Object { $_.Extent.Text })\n"
-                     "    $rootOpts = @(";
-        for (std::size_t i = 0; i < root_flags.size(); ++i) {
-            if (i) std::cout << ", ";
-            std::cout << "'" << root_flags[i] << "'";
-        }
-        std::cout << ")\n"
-                     "    $top = @(";
-        for (std::size_t i = 0; i < top_names.size(); ++i) {
-            if (i) std::cout << ", ";
-            std::cout << "'" << top_names[i] << "'";
-        }
-        std::cout << ")\n"
-                     "    $subs = @{\n";
-        for (const auto* cmd : top_cmds) {
-            const auto children = public_subcommands(*cmd);
-            if (!children.empty()) {
-                std::cout << "        '" << cmd->get_name() << "' = @(";
-                for (std::size_t i = 0; i < children.size(); ++i) {
-                    if (i) std::cout << ", ";
-                    std::cout << "'" << children[i]->get_name() << "'";
-                }
-                std::cout << ")\n";
-            }
-        }
-        std::cout << "        'completion' = @('bash', 'zsh', 'fish', 'powershell')\n"
-                     "        'help' = $top\n"
-                     "    }\n"
-                     "    $opts = @{\n";
-        for (const auto* cmd : top_cmds) {
-            const auto flags = option_flags(*cmd);
-            std::cout << "        '" << cmd->get_name() << "' = @(";
-            for (std::size_t i = 0; i < flags.size(); ++i) {
-                if (i) std::cout << ", ";
-                std::cout << "'" << flags[i] << "'";
-            }
-            std::cout << ")\n";
-            for (const auto* child : public_subcommands(*cmd)) {
-                const auto cflags = option_flags(*child);
-                std::cout << "        '" << cmd->get_name() << ' ' << child->get_name() << "' = @(";
-                for (std::size_t i = 0; i < cflags.size(); ++i) {
-                    if (i) std::cout << ", ";
-                    std::cout << "'" << cflags[i] << "'";
-                }
-                std::cout << ")\n";
-            }
-        }
-        std::cout << "    }\n"
-                     "    $candidates = @()\n"
-                     "    if ($tokens.Count -le 1 -or ($tokens.Count -eq 2 -and $wordToComplete -ne '')) {\n"
-                     "        $candidates = $top + $rootOpts\n"
-                     "    } else {\n"
-                     "        $cmd = $tokens[1]\n"
-                     "        if ($tokens.Count -eq 2 -or ($tokens.Count -eq 3 -and $wordToComplete -ne '')) {\n"
-                     "            if ($subs.ContainsKey($cmd)) { $candidates += $subs[$cmd] }\n"
-                     "            if ($opts.ContainsKey($cmd)) { $candidates += $opts[$cmd] }\n"
-                     "        } else {\n"
-                     "            $key = \"$cmd $($tokens[2])\"\n"
-                     "            if ($opts.ContainsKey($key)) { $candidates = $opts[$key] }\n"
-                     "            elseif ($opts.ContainsKey($cmd)) { $candidates = $opts[$cmd] }\n"
-                     "        }\n"
-                     "    }\n"
-                     "    $candidates | Where-Object { $_ -like \"$wordToComplete*\" } | ForEach-Object {\n"
-                     "        [System.Management.Automation.CompletionResult]::new($_, $_, 'ParameterValue', $_)\n"
-                     "    }\n"
-                     "}\n";
-        return;
-    }
-
-    throw std::runtime_error("Unsupported shell: " + shell + " (expected bash, zsh, fish, or powershell)");
-}
+using namespace cmint::cli_detail;
 
 int dispatch(int argc, char** argv) {
     // Split pass-through arguments after '--' for `cmint run ... -- <args...>`.
@@ -859,7 +104,7 @@ int dispatch(int argc, char** argv) {
     });
 
     auto& edit = *command("edit", "Change project settings in the wizard", "Project commands");
-    directory(edit, project_directory);
+    auto* edit_dir_opt = directory(edit, project_directory);
     dry_run(edit, edit_dry_run);
     edit.callback([&] {
         if (!edit.get_subcommands().empty()) return;
@@ -906,7 +151,9 @@ int dispatch(int argc, char** argv) {
             }
             if (action == "add" || action == "edit") {
                 const std::string kind(entity);
-                if (action == "edit") cmd->add_option("--name", options->renamed, "New name or path");
+                if (action == "edit")
+                    cmd->add_option("--name", options->renamed,
+                                    "New name or path (pass --namespace to also rename target/kit namespace with --yes)");
                 if (kind == "target") {
                     cmd->add_option("--type", options->type, "STATIC, SHARED, INTERFACE (header-only) or EXECUTABLE")
                         ->check(CLI::IsMember({"STATIC", "SHARED", "INTERFACE", "EXECUTABLE"}));
@@ -1001,7 +248,16 @@ int dispatch(int argc, char** argv) {
                                       : "Mark or unmark this kit as a template kit");
                 }
             }
-            cmd->callback([options, cmd, action, entity] {
+            cmd->callback([options, cmd, action, entity, edit_dir_opt, &project_directory, &edit_dry_run] {
+                const bool effective_dry_run = options->dry_run || (action == "edit" && edit_dry_run);
+                std::string effective_dir = options->directory;
+                if (action == "edit" && edit_dir_opt && edit_dir_opt->count() > 0) {
+                    if (cmd->count("--directory") > 0) {
+                        throw CmintError(ErrorCode::ValidationError,
+                                         "Specify project directory only once (use '-C <path>')");
+                    }
+                    effective_dir = project_directory;
+                }
                 Json values = Json::object();
                 for (const auto& pair : std::vector<std::pair<std::string, std::string>>{
                     {"name", options->renamed}, {"target", options->target}, {"kit", options->kit},
@@ -1034,17 +290,17 @@ int dispatch(int argc, char** argv) {
                     values["json"] = options->json;
                 }
                 if (action == "list") {
-                    structure_command(options->directory, action, entity, options->name,
-                        values, options->yes, options->dry_run);
+                    structure_command(effective_dir, action, entity, options->name,
+                        values, options->yes, effective_dry_run);
                 } else if (action == "add" || action == "remove") {
-                    run_json_write(action + " " + entity, options->dry_run, options->json, [&] {
-                        structure_command(options->directory, action, entity, options->names,
-                            values, options->yes, options->dry_run);
+                    run_json_write(action + " " + entity, effective_dry_run, options->json, [&] {
+                        structure_command(effective_dir, action, entity, options->names,
+                            values, options->yes, effective_dry_run);
                     });
                 } else {
-                    run_json_write(action + " " + entity, options->dry_run, options->json, [&] {
-                        structure_command(options->directory, action, entity, options->name,
-                            values, options->yes, options->dry_run);
+                    run_json_write(action + " " + entity, effective_dry_run, options->json, [&] {
+                        structure_command(effective_dir, action, entity, options->name,
+                            values, options->yes, effective_dry_run);
                     });
                 }
             });
@@ -1490,6 +746,7 @@ int dispatch(int argc, char** argv) {
             ci_init_command(ci_dir, opts, ci_yes, ci_dry_run);
         });
     });
+
     auto& local_cmd = *command("local", "Set up this machine's toolchain and presets", "Toolchain and build");
     directory(local_cmd, local.directory);
     local_cmd.add_flag("--yes", local.yes, "Skip prompts and keep existing settings where possible");
@@ -1621,62 +878,11 @@ int dispatch(int argc, char** argv) {
     auto& format = *command("format", "Format registered business sources with clang-format", "Toolchain and build");
     directory(format, project_directory);
     format.add_flag("--check", format_check, "Check formatting without modifying source files");
-    format.callback([&] {
-        const auto root = resolve_project_root(project_directory);
-        const auto config = load_project(root);
-        if (config.at("files").empty()) return;
-        const auto tool = find_program("clang-format");
-        if (tool.empty()) throw CmintError(ErrorCode::ToolFailed, "clang-format not found on PATH; install LLVM first");
-        std::vector<std::string> base_args{tool.string(), "--style=file"};
-        if (format_check) { base_args.push_back("--dry-run"); base_args.push_back("--Werror"); }
-        else base_args.push_back("-i");
-        constexpr std::size_t max_batch_chars = 16000;
-        std::vector<std::string> batch = base_args;
-        std::size_t batch_chars = 0;
-        bool failed = false;
-        auto flush_batch = [&] {
-            if (batch.size() == base_args.size()) return;
-            const auto result = run(batch, root);
-            std::cout << result.output;
-            if (result.code != 0) failed = true;
-            batch = base_args;
-            batch_chars = 0;
-        };
-        for (const auto& file : config.at("files")) {
-            const auto rel = file.at("path").get<std::string>();
-            (void)project_path(root, rel);
-            if (batch.size() > base_args.size() && batch_chars + rel.size() + 3 > max_batch_chars) {
-                flush_batch();
-            }
-            batch_chars += rel.size() + 3;
-            batch.push_back(rel);
-        }
-        flush_batch();
-        if (failed) throw CmintError(ErrorCode::ToolFailed, "clang-format failed; see diagnostics above");
-    });
+    format.callback([&] { format_command(project_directory, format_check); });
+
     auto& lint = *command("lint", "Build local targets, then analyze sources with clang-tidy", "Toolchain and build");
     directory(lint, project_directory);
-    lint.callback([&] {
-        const auto root = resolve_project_root(project_directory);
-        const auto config = load_project(root);
-        const auto tool = find_program("clang-tidy");
-        if (tool.empty()) throw std::runtime_error("clang-tidy not found on PATH; install LLVM first");
-        configure_project(root, true, false);
-        bool failed = false;
-        for (const auto& file : config.at("files")) {
-            if (config.at("tests") == false &&
-                std::any_of(config.at("targets").begin(), config.at("targets").end(), [&](const Json& t) {
-                    return t.at("name") == file.at("target") && t.value("test", false);
-                })) continue;
-            const auto path = project_path(root, file.at("path"));
-            const auto ext = path.extension();
-            if (ext != ".cpp" && ext != ".cc" && ext != ".cxx") continue;
-            const auto result = run({tool.string(), "-p", root.string(), path.string()}, root);
-            std::cout << result.output;
-            if (result.code != 0) failed = true;
-        }
-        if (failed) throw std::runtime_error("clang-tidy failed; see diagnostics above");
-    });
+    lint.callback([&] { lint_command(project_directory); });
 
     std::string completion_shell;
     auto& completion = *command("completion", "Generate shell completion script (bash, zsh, fish, powershell)", "Help");
@@ -1715,7 +921,7 @@ int dispatch(int argc, char** argv) {
     }
     return exit_code;
 }
-}
+} // namespace
 
 int main(int argc, char** argv) {
 #ifdef _WIN32
