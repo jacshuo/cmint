@@ -886,5 +886,18 @@ if(bad_key_status EQUAL 0 OR NOT bad_key_out MATCHES "\"code\": \"VALIDATION_ERR
     message(FATAL_ERROR "set unknown key --json did not return VALIDATION_ERROR:\n${bad_key_out}${bad_key_err}")
 endif()
 
+# Batch 2 CLI regressions: explicit deps edit flags without --yes, preserved PUBLIC, explicit --targets/--mode,
+# --dry-run JSON extra & removed prompts, and vendor add/edit type guards.
+run_cli(success deps add fmt -C "${deps_project}" --target depsdemo_core --scope PUBLIC --yes --no-install)
+run_cli(success deps edit fmt -C "${deps_project}" --add-target depsdemo_core --no-install --json)
+file(READ "${deps_project}/.cmint/project.json" deps_after_readd)
+if(NOT deps_after_readd MATCHES "\"fmt::fmt\": \"PUBLIC\"")
+    message(FATAL_ERROR "deps edit --add-target without --scope/yes downgraded PUBLIC to PRIVATE:\n${deps_after_readd}")
+endif()
+interact(success "CustomPkg\n-\n" deps add unknown-custom-p2 -C "${deps_project}" --targets Custom::p2 --mode MODULE --no-install)
+run_cli(success deps remove fmt,unknown-custom-p2 -C "${deps_project}" --dry-run --json)
+run_cli(success deps remove fmt,unknown-custom-p2 -C "${deps_project}" --yes --no-install)
+run_cli(success vendor add v_cli_iface -C "${deps_project}" --type INTERFACE --include third_party/sub --target depsdemo_core --json)
+
 file(REMOVE_RECURSE "${trailing_project}" "${deps_project}" "${vendor_project}" "${vendor_fixture}" "${lib_only}")
 file(REMOVE_RECURSE "${project}")

@@ -39,13 +39,19 @@ Json read_json(const fs::path& path) {
     }
 }
 
-namespace {
-fs::path normalize_root(const fs::path& input) {
+namespace detail {
+fs::path normalize_root_path(const fs::path& input) {
     auto p = fs::absolute(input).lexically_normal();
     while (p.filename().empty() && p.has_parent_path() && p != p.root_path()) {
         p = p.parent_path();
     }
     return p;
+}
+} // namespace detail
+
+namespace {
+fs::path normalize_root(const fs::path& input) {
+    return detail::normalize_root_path(input);
 }
 
 bool is_redirect(const fs::path& path) {
@@ -87,7 +93,7 @@ std::string random_hex_128() {
     return out.str();
 }
 
-void atomic_write(const fs::path& path, const std::string& content) {
+void atomic_write_impl(const fs::path& path, const std::string& content) {
     fs::create_directories(path.parent_path());
     fs::path temporary;
 #ifdef _WIN32
@@ -187,6 +193,19 @@ void atomic_write(const fs::path& path, const std::string& content) {
 #endif
 }
 
+void atomic_write(const fs::path& path, const std::string& content) {
+    atomic_write_impl(path, content);
+}
+} // namespace
+
+namespace detail {
+void atomic_write_file(const fs::path& path, const std::string& content) {
+    atomic_write_impl(path, content);
+}
+} // namespace detail
+
+namespace {
+
 Files load_state(const fs::path& path) {
     if (!fs::exists(path)) return {};
     const auto state = read_json(path);
@@ -267,6 +286,8 @@ thread_local bool g_tracking_changes = false;
 thread_local std::vector<std::string> g_tracked_changes;
 thread_local bool g_tracking_warnings = false;
 thread_local std::vector<std::string> g_tracked_warnings;
+thread_local bool g_tracking_json_extra = false;
+thread_local Json g_tracked_json_extra = Json::object();
 }
 
 void begin_change_tracking() {
@@ -303,6 +324,23 @@ void record_warning(const std::string& message) {
     if (!g_tracking_warnings || message.empty()) return;
     if (std::find(g_tracked_warnings.begin(), g_tracked_warnings.end(), message) == g_tracked_warnings.end())
         g_tracked_warnings.push_back(message);
+}
+
+void begin_json_extra_tracking() {
+    g_tracking_json_extra = true;
+    g_tracked_json_extra = Json::object();
+}
+
+Json end_json_extra_tracking() {
+    g_tracking_json_extra = false;
+    auto result = std::move(g_tracked_json_extra);
+    g_tracked_json_extra = Json::object();
+    return result;
+}
+
+void record_json_extra(const std::string& key, const Json& value) {
+    if (!g_tracking_json_extra || key.empty()) return;
+    g_tracked_json_extra[key] = value;
 }
 
 void save_project(const fs::path& destination, const Json& input, const Json& local,
@@ -549,238 +587,6 @@ void save_project(const fs::path& destination, const Json& input, const Json& lo
     }
     std::cout << (changes.empty() ? "Already up to date.\n" : "Project saved: " + root.string() + "\n");
     if (overwritten) std::cerr << "Warning: manually changed/missing managed files were overwritten or regenerated.\n";
-}
-
-void sync_compile_commands(const fs::path& root) {
-    const auto source = checked_path(root, "build/local/compile_commands.json");
-    const auto commands = read_json(source);
-    if (!commands.is_array() || commands.empty())
-        throw CmintError(ErrorCode::ValidationError, "Empty or invalid compile database");
-    for (const auto& entry : commands) {
-        const auto text_field = [&](const char* name) {
-            return entry.contains(name) && entry.at(name).is_string() &&
-                   !entry.at(name).get_ref<const std::string&>().empty();
-        };
-        bool valid = entry.is_object() && text_field("directory") && text_field("file") &&
-                     (entry.contains("command") || entry.contains("arguments"));
-        if (entry.contains("command")) valid = valid && text_field("command");
-        if (entry.contains("arguments")) {
-            const auto& arguments = entry.at("arguments");
-            valid = valid && arguments.is_array() && !arguments.empty() &&
-                    std::all_of(arguments.begin(), arguments.end(), [](const Json& argument) {
-                        return argument.is_string();
-                    }) && !arguments.front().get_ref<const std::string&>().empty();
-        }
-        if (!valid)
-            throw CmintError(ErrorCode::ValidationError,
-                             "Empty or invalid compile database entry in " + source.string());
-    }
-    atomic_write(checked_path(root, "compile_commands.json"), json_text(commands));
-}
-
-void configure_project(const fs::path& input_root, bool build, bool test, const std::string& test_name) {
-    const auto root = resolve_project_root(input_root);
-    const auto config = project_config(root);
-    validate_config(config);
-    if (test && !config.at("tests").get<bool>())
-        throw CmintError(ErrorCode::ValidationError,
-                         "Tests are disabled. Run: cmint set <directory> tests true");
-    std::string test_target;
-    if (test) {
-        bool available = false;
-        for (const auto& entry : config.value("testCases", Json::array())) {
-            if (!test_name.empty() && entry.at("name") != test_name) continue;
-            if (entry.at("enabled") == false) continue;
-            available = true;
-            if (!test_name.empty())
-                test_target = entry.at("type") == "unit" ? entry.at("runner") : entry.at("target");
-        }
-        if (!available)
-            throw CmintError(ErrorCode::NotFound,
-                             "No enabled tests match; use list test and edit test --enabled true");
-    }
-    const auto local = local_config(root);
-    if (local.empty())
-        throw CmintError(ErrorCode::ValidationError, "Run cmint local before configuring this machine");
-    if (local.at("host") != host_os())
-        throw CmintError(ErrorCode::ValidationError,
-                         "Local configuration belongs to another OS. Run cmint local <directory>");
-    if (config.at("vcpkg").get<bool>()) {
-        const auto vcpkg = local.value("vcpkgRoot", environment("VCPKG_ROOT"));
-        const auto effective = vcpkg.empty() ? environment("VCPKG_ROOT") : vcpkg;
-        if (effective.empty() || !fs::exists(fs::path(effective) / "scripts/buildsystems/vcpkg.cmake"))
-            throw CmintError(ErrorCode::ValidationError,
-                             "Set a valid vcpkg root: cmint local <directory> --vcpkg-root <path>");
-    }
-    auto execute = [&](const std::vector<std::string>& arguments) {
-        std::cout << "Running:";
-        for (const auto& argument : arguments) std::cout << ' ' << argument;
-        std::cout << "\n(Build output follows when the command finishes.)\n" << std::flush;
-        const auto result = run(arguments, root);
-        std::cout << result.output;
-        if (result.code != 0)
-            throw CmintError(ErrorCode::ToolFailed,
-                             arguments.front() + " failed with exit code " + std::to_string(result.code));
-    };
-    save_project(root, config, local, false, false);
-    // A changed compiler/triplet must not reuse a cache for a different ABI.
-    execute({"cmake", "--fresh", "--preset", "local"});
-    sync_compile_commands(root);
-    if (build || test) {
-        std::vector<std::string> arguments{"cmake", "--build", "--preset", "local"};
-        if (!test_target.empty()) arguments.insert(arguments.end(), {"--target", test_target});
-        execute(arguments);
-    }
-    if (test) {
-        std::vector<std::string> arguments{"ctest", "--preset", "local", "--no-tests=error"};
-        if (!test_name.empty()) arguments.insert(arguments.end(), {"-R", "^" + test_name + "$"});
-        execute(arguments);
-    }
-}
-
-int run_project(const fs::path& input_root, const std::string& target_query,
-                const std::vector<std::string>& args, bool no_build, bool yes) {
-    const auto root = resolve_project_root(input_root);
-    const auto config = project_config(root);
-    validate_config(config);
-    std::vector<std::string> executables;
-    for (const auto& t : config.at("targets")) {
-        if (t.at("kind") == "EXECUTABLE" && !t.value("test", false))
-            executables.push_back(t.at("name").get<std::string>());
-    }
-    if (executables.empty())
-        throw CmintError(ErrorCode::NotFound, "No executable targets in this project.");
-
-    std::string selected;
-    if (target_query.empty()) {
-        if (executables.size() == 1) {
-            selected = executables.front();
-        } else {
-            if (yes)
-                throw CmintError(ErrorCode::ValidationError,
-                                 "Multiple executables exist; specify a target name with --yes, or omit --yes to select interactively.");
-            selected = pick(executables, "Select executable to run");
-        }
-    } else {
-        const auto exact = std::find(executables.begin(), executables.end(), target_query);
-        if (exact != executables.end()) {
-            selected = *exact;
-        } else {
-            const auto matches = matching(executables, target_query, true);
-            if (matches.size() == 1) {
-                selected = matches.front();
-            } else {
-                if (yes)
-                    throw CmintError(matches.empty() ? ErrorCode::NotFound : ErrorCode::ValidationError,
-                                     matches.empty()
-                                         ? "Unknown executable target: " + target_query
-                                         : "Ambiguous executable target: " + target_query);
-                selected = pick(executables, "Select executable to run", target_query);
-            }
-        }
-    }
-
-    if (!no_build) {
-        const auto local = local_config(root);
-        if (local.empty())
-            throw CmintError(ErrorCode::ValidationError, "Run cmint local before building this machine");
-        if (local.at("host") != host_os())
-            throw CmintError(ErrorCode::ValidationError,
-                             "Local configuration belongs to another OS. Run cmint local");
-        if (!fs::is_regular_file(checked_path(root, "build/local/CMakeCache.txt"))) {
-            configure_project(root, false, false);
-        } else {
-            save_project(root, config, local, false, false);
-        }
-        const std::vector<std::string> build_cmd{"cmake", "--build", "--preset", "local", "--target", selected};
-        std::cout << "Running:";
-        for (const auto& arg : build_cmd) std::cout << ' ' << arg;
-        std::cout << '\n' << std::flush;
-        const auto build_result = run(build_cmd, root);
-        if (!build_result.output.empty()) std::cout << build_result.output;
-        if (build_result.code != 0)
-            throw CmintError(ErrorCode::ToolFailed,
-                             "cmake failed with exit code " + std::to_string(build_result.code));
-    }
-
-    const std::string ext = host_os() == "Windows" ? ".exe" : "";
-    const auto binary = checked_path(root, "build/local/bin/" + selected + ext);
-    if (!fs::is_regular_file(binary))
-        throw CmintError(ErrorCode::NotFound,
-                         "Executable not built yet: " + binary.string() +
-                         ". Run 'cmint build' or omit --no-build.");
-
-    std::vector<std::string> cmd{binary.string()};
-    cmd.insert(cmd.end(), args.begin(), args.end());
-    return run_passthrough(cmd, root);
-}
-
-void clean_project(const fs::path& input_root, bool all, bool dry_run) {
-    const auto root = resolve_project_root(input_root);
-    (void)project_config(root);
-    std::vector<std::string> targets{"build", "compile_commands.json"};
-    if (all) targets.push_back("vcpkg_installed");
-    bool found_any = false;
-    for (const auto& relative : targets) {
-        const auto path = checked_path(root, relative);
-        std::error_code ec;
-        if (!fs::exists(path, ec)) continue;
-        found_any = true;
-        record_changed_file(relative);
-        std::cout << (dry_run ? "[dry-run] " : "") << "remove " << relative << '\n';
-        if (!dry_run) {
-            fs::remove_all(path, ec);
-            if (ec) throw CmintError(ErrorCode::IoError, "Cannot remove " + path.string() + ": " + ec.message());
-        }
-    }
-    if (!found_any) std::cout << "Already clean.\n";
-}
-
-void install_project(const fs::path& input_root, const std::string& prefix_arg, bool no_build) {
-    const auto root = resolve_project_root(input_root);
-    const auto config = project_config(root);
-    validate_config(config);
-    const auto local = local_config(root);
-    if (local.empty())
-        throw CmintError(ErrorCode::ValidationError, "Run cmint local before installing this machine");
-    if (local.at("host") != host_os())
-        throw CmintError(ErrorCode::ValidationError,
-                         "Local configuration belongs to another OS. Run cmint local");
-
-    const auto build_dir = checked_path(root, "build/local");
-    if (!no_build) {
-        if (!fs::is_regular_file(build_dir / "CMakeCache.txt")) {
-            configure_project(root, true, false);
-        } else {
-            save_project(root, config, local, false, false);
-            const std::vector<std::string> build_cmd{"cmake", "--build", "--preset", "local"};
-            std::cout << "Running:";
-            for (const auto& arg : build_cmd) std::cout << ' ' << arg;
-            std::cout << '\n' << std::flush;
-            const auto build_result = run(build_cmd, root);
-            if (!build_result.output.empty()) std::cout << build_result.output;
-            if (build_result.code != 0)
-                throw CmintError(ErrorCode::ToolFailed,
-                                 "cmake build failed with exit code " + std::to_string(build_result.code));
-        }
-    } else if (!fs::is_regular_file(build_dir / "CMakeCache.txt")) {
-        throw CmintError(ErrorCode::ValidationError,
-                         "Project is not configured/built yet. Run 'cmint build' or omit --no-build.");
-    }
-
-    const auto destination = prefix_arg.empty()
-        ? (root / "dist" / config.at("name").get<std::string>()).lexically_normal()
-        : normalize_root(fs::path(prefix_arg));
-    const std::vector<std::string> install_cmd{"cmake", "--install", build_dir.string(), "--prefix", destination.string()};
-    std::cout << "Running:";
-    for (const auto& arg : install_cmd) std::cout << ' ' << arg;
-    std::cout << '\n' << std::flush;
-    const auto result = run(install_cmd, root);
-    if (!result.output.empty()) std::cout << result.output;
-    if (result.code != 0)
-        throw CmintError(ErrorCode::ToolFailed,
-                         "cmake install failed with exit code " + std::to_string(result.code));
-    std::cout << "Installed to: " << destination.string() << '\n';
 }
 
 namespace {

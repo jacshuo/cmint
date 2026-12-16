@@ -198,4 +198,51 @@ foreach(pair hxx-cxx h-cc hh-cpp)
         message(FATAL_ERROR "Custom extension headers were not installed")
     endif()
 endforeach()
+
+# Incremental & affected-module cmint build + --json auto-install failure resilience verification.
+set(inc_proj "${WORK}/incremental-build")
+execute_checked("${CLI}" new "${inc_proj}" --name incproj --layout library --yes --no-local --tests)
+execute_checked("${CLI}" add target util_a -C "${inc_proj}" --type STATIC --yes)
+execute_checked("${CLI}" add target util_b -C "${inc_proj}" --type STATIC --yes)
+execute_checked("${CLI}" add target worker_a -C "${inc_proj}" --type EXECUTABLE --links util_a --yes)
+execute_checked("${CLI}" local "${inc_proj}" --yes)
+
+execute_checked("${CLI}" build "${inc_proj}")
+execute_checked("${CLI}" test "${inc_proj}")
+
+execute_process(COMMAND "${CLI}" build "${inc_proj}"
+    RESULT_VARIABLE noop_status OUTPUT_VARIABLE noop_out ERROR_VARIABLE noop_err)
+if(NOT noop_status EQUAL 0 OR NOT noop_out MATCHES "Everything up to date")
+    message(FATAL_ERROR "Expected 'Everything up to date' on clean second build:\n${noop_out}${noop_err}")
+endif()
+
+# Modify ONLY util_a; util_b and incproj_core must NOT be passed as dirty targets.
+file(READ "${inc_proj}/libraries/util_a/src/library.cxx" util_a_src)
+file(WRITE "${inc_proj}/libraries/util_a/src/library.cxx" "${util_a_src}\nint util_a_bump() { return 42; }\n")
+execute_process(COMMAND "${CLI}" build "${inc_proj}"
+    RESULT_VARIABLE aff_status OUTPUT_VARIABLE aff_out ERROR_VARIABLE aff_err)
+if(NOT aff_status EQUAL 0)
+    message(FATAL_ERROR "Affected build after editing util_a failed:\n${aff_out}${aff_err}")
+endif()
+if(NOT aff_out MATCHES "--target util_a worker_a" OR aff_out MATCHES "util_b" OR aff_out MATCHES "incproj_core")
+    message(FATAL_ERROR "cmint build rebuilt unaffected modules! Output:\n${aff_out}${aff_err}")
+endif()
+
+execute_checked("${CLI}" build "${inc_proj}" --target util_b)
+execute_checked("${CLI}" build "${inc_proj}" --fresh)
+
+# Verify deps add --json returns ok=true with installed=false when build/vcpkg fails after save.
+file(MAKE_DIRECTORY "${WORK}/fake-vcpkg/scripts/buildsystems")
+file(WRITE "${WORK}/fake-vcpkg/scripts/buildsystems/vcpkg.cmake" "message(FATAL_ERROR \"mock vcpkg failure\")\n")
+execute_checked("${CLI}" local "${inc_proj}" --vcpkg-root "${WORK}/fake-vcpkg" --yes)
+execute_process(COMMAND "${CLI}" deps add fmt -C "${inc_proj}" --target util_a --yes --json
+    RESULT_VARIABLE dep_fail_status OUTPUT_VARIABLE dep_fail_out ERROR_VARIABLE dep_fail_err)
+if(NOT dep_fail_status EQUAL 0)
+    message(FATAL_ERROR "deps add --json should exit 0 when config saves even if auto-install fails:\n${dep_fail_out}${dep_fail_err}")
+endif()
+if(NOT dep_fail_out MATCHES "\"ok\": true" OR NOT dep_fail_out MATCHES "\"installed\": false" OR
+   NOT dep_fail_out MATCHES "\"installError\"" OR NOT dep_fail_out MATCHES "\"changedFiles\"")
+    message(FATAL_ERROR "deps add --json missing installed/installError/changedFiles fields:\n${dep_fail_out}${dep_fail_err}")
+endif()
+
 file(REMOVE_RECURSE "${WORK}")

@@ -1,4 +1,5 @@
 #include "structure_internal.hpp"
+#include "vendor_internal.hpp"
 
 #include <algorithm>
 #include <set>
@@ -59,6 +60,39 @@ Files render_structure(const Json& c) {
         if (exported && !p.empty() && packages.insert(p).second)
             package += "find_dependency(" + p + " " + dep.value("mode", "CONFIG") + ")\n";
     }
+    std::set<std::string> cmake_vendor_targets;
+    std::set<std::string> exported_vendor_pkgs;
+    std::set<std::string> exported_vendor_imported;
+    for (const auto& v : c.value("vendors", Json::array())) {
+        const auto vtype = v.at("type").get<std::string>();
+        const auto ctarget = v.at("cmakeTarget").get<std::string>();
+        if (vtype == "CMAKE") cmake_vendor_targets.insert(ctarget);
+        const bool exported = std::any_of(c.at("targets").begin(), c.at("targets").end(), [&](const Json& t) {
+            if (t.at("kind") == "EXECUTABLE" || t.value("test", false)) return false;
+            if (std::find(t.at("links").begin(), t.at("links").end(), ctarget) == t.at("links").end()) return false;
+            return t.at("kind") == "STATIC" || t.at("kind") == "INTERFACE" ||
+                   t.at("linkScopes").value(ctarget, "PUBLIC") == "PUBLIC";
+        });
+        if (!exported) continue;
+        if (vtype == "PREFIX") {
+            const auto p = v.value("package", std::string());
+            if (!p.empty() && exported_vendor_pkgs.insert(p).second) {
+                const auto cp = vendor_detail::parse_conditioned_path(v.value("prefixDir", std::string()));
+                std::ostringstream guard;
+                if (!cp.platform.empty()) vendor_detail::emit_platform_guard_begin(guard, cp.platform);
+                guard << (cp.platform.empty() ? "" : "    ")
+                      << "find_dependency(" << p << " " << v.value("mode", "CONFIG") << ")\n";
+                if (!cp.platform.empty()) guard << "endif()\n";
+                package += guard.str();
+            }
+        } else if (vtype == "SHARED" || vtype == "STATIC" || vtype == "INTERFACE") {
+            if (exported_vendor_imported.insert(ctarget).second) {
+                package += "if(NOT TARGET " + ctarget + ")\n"
+                           "    add_library(" + ctarget + " INTERFACE IMPORTED)\n"
+                           "endif()\n";
+            }
+        }
+    }
 
     bool libraries = false;
     std::string test_targets;
@@ -94,10 +128,14 @@ Files render_structure(const Json& c) {
         }
 
         for (const auto& link : t.at("links")) {
+            const auto link_str = link.get<std::string>();
             const auto scope = header_only
                 ? std::string("INTERFACE")
-                : t.at("linkScopes").value(link.get<std::string>(), library ? "PUBLIC" : "PRIVATE");
-            out << "target_link_libraries(" << n << " " << scope << " " << link.get<std::string>() << ")\n";
+                : t.at("linkScopes").value(link_str, library ? "PUBLIC" : "PRIVATE");
+            const std::string link_expr = (library && !t.value("test", false) && cmake_vendor_targets.contains(link_str))
+                ? ("$<BUILD_INTERFACE:" + link_str + ">")
+                : link_str;
+            out << "target_link_libraries(" << n << " " << scope << " " << link_expr << ")\n";
         }
 
         const auto def_scopes = t.value("defineScopes", Json::object());
@@ -450,7 +488,7 @@ Files render_structure(const Json& c) {
                         ? (" RENAME \"" + detail::escape_cmake_literal(dst_fname) + "\"")
                         : std::string();
                     assets_cmake
-                        << "if(EXISTS \"" << src_expr << "\")\n"
+                        << "if(PROJECT_IS_TOP_LEVEL AND EXISTS \"" << src_expr << "\")\n"
                         << "    if(IS_DIRECTORY \"" << src_expr << "\")\n"
                         << "        install(DIRECTORY \"" << src_expr << "/\" DESTINATION \"${CMAKE_INSTALL_BINDIR}/"
                         << dst_esc << "\")\n"

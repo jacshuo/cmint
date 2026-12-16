@@ -14,9 +14,10 @@ endif()
 find_package(nlohmann_json CONFIG REQUIRED)
 find_package(CLI11 CONFIG REQUIRED)
 add_library(cmint_core STATIC
+    src/build_runner.cpp
     src/config.cpp
     src/cpp_rewrite.cpp
-    src/deps.cpp
+    src/deps_ops.cpp
     src/generator.cpp
     src/interaction.cpp
     src/platform.cpp
@@ -28,7 +29,10 @@ add_library(cmint_core STATIC
     src/structure_kit_class.cpp
     src/structure_target.cpp
     src/structure_validate.cpp
-    src/vendor.cpp
+    src/tree.cpp
+    src/vendor_cmake.cpp
+    src/vendor_copy.cpp
+    src/vendor_ops.cpp
 )
 target_include_directories(cmint_core PUBLIC include)
 target_compile_features(cmint_core PUBLIC cxx_std_20)

@@ -180,6 +180,7 @@ void validate_config(const Json& c) {
     require(c.at("dependencies").is_array(), "dependencies must be an array");
     require(c.at("vcpkg").get<bool>() || c.at("dependencies").empty(), "Dependencies require vcpkg=true");
     std::set<std::string> ports;
+    std::set<std::string> all_imported_targets;
     std::map<std::string, std::string> package_modes;
     for (const auto& dep : c.at("dependencies")) {
         const auto port = dep.at("port").get<std::string>();
@@ -212,6 +213,9 @@ void validate_config(const Json& c) {
                     "Invalid CMake imported target: " + t);
             require(seen_targets.insert(t).second,
                     "Duplicate CMake imported target: " + t);
+            if (!all_imported_targets.insert(t).second)
+                throw CmintError(ErrorCode::Conflict,
+                                 "Duplicate CMake imported target across dependencies: " + t);
         }
         const auto scope = dep.at("scope").get<std::string>();
         require(scope == "PUBLIC" || scope == "PRIVATE", "Dependency scope must be PUBLIC or PRIVATE");

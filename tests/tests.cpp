@@ -1279,6 +1279,162 @@ void batch1_audit_regressions(const fs::path& root) {
         structure_command(root, "edit", "target", "b1app_core", {{"pch", "dir /foo.hpp"}}, true, false);
     }, "Invalid or duplicate target pch header");
 }
+
+void batch2_audit_regressions(const fs::path& root) {
+    fs::create_directories(root);
+    auto cfg = default_config("b2demo");
+    cfg["tests"] = true;
+    save_project(root, cfg, Json::object(), true, false);
+    structure_command(root, "add", "kit", "pubkit", {{"target", "b2demo_core"}, {"visibility", "public"}}, true, false);
+    structure_command(root, "add", "target", "helper", {{"type", "STATIC"}}, true, false);
+
+    // 1. Deps --kit honours public kit default PUBLIC; --add-target preserves existing PUBLIC.
+    deps_command(root, "add", "fmt", {
+        {"kit", "pubkit"},
+        {"noInstall", true}
+    }, true, false);
+    {
+        const auto cur = project_config(root);
+        check(cur.at("targets").at(0).at("linkScopes").at("fmt::fmt") == "PUBLIC",
+              "deps add --kit on public kit must default to PUBLIC");
+    }
+    deps_command(root, "edit", "fmt", {
+        {"addTarget", "b2demo_core"},
+        {"noInstall", true}
+    }, true, false);
+    {
+        const auto cur = project_config(root);
+        check(cur.at("targets").at(0).at("linkScopes").at("fmt::fmt") == "PUBLIC",
+              "deps edit --add-target without --scope must preserve existing PUBLIC scope");
+    }
+    // Feature-only mapping edit without target list change preserves partial per-target links/scopes.
+    deps_command(root, "edit", "fmt", {
+        {"features", "unicode"},
+        {"noInstall", true}
+    }, true, false);
+    check(project_config(root).at("targets").at(0).at("linkScopes").at("fmt::fmt") == "PUBLIC",
+          "update_dep_mapping must preserve scope when targets are unchanged");
+
+    // 2. Duplicate imported target across deps and dep-vs-project-target collisions are rejected.
+    rejects([&] {
+        deps_command(root, "add", "fmtlib", {
+            {"package", "OtherFmt"},
+            {"targets", "fmt::fmt"},
+            {"noInstall", true}
+        }, true, false);
+    }, "Duplicate CMake imported target across dependencies");
+    rejects([&] {
+        deps_command(root, "add", "fakeport", {
+            {"package", "FakePort"},
+            {"targets", "helper"},
+            {"noInstall", true}
+        }, true, false);
+    }, "collides with project target");
+
+    // 3. Vendor duplicate prefix rejection, irrelevant type-flag rejection, platform-guarded PREFIX & CMAKE export.
+    const auto ext = root.parent_path() / "b2_ext";
+    fs::create_directories(ext / "inc");
+    fs::create_directories(ext / "sub");
+    write(ext / "inc/h.hpp", "#pragma once\n");
+    write(ext / "sub/CMakeLists.txt", "add_library(sub_lib STATIC empty.cpp)\nadd_library(sub::lib ALIAS sub_lib)\n");
+    write(ext / "sub/empty.cpp", "int sub_fn() { return 1; }\n");
+
+    rejects([&] {
+        vendor_command(root, "add", "baddup", {
+            {"type", "INTERFACE"},
+            {"include", "win:macos:" + (ext / "inc").generic_string()},
+            {"target", "b2demo_core"}
+        }, true, false);
+    }, "Duplicate platform prefix");
+
+    rejects([&] {
+        vendor_command(root, "add", "badpkg", {
+            {"type", "INTERFACE"},
+            {"include", (ext / "inc").generic_string()},
+            {"package", "WrongPkg"},
+            {"target", "b2demo_core"}
+        }, true, false);
+    }, "cannot specify --package");
+
+    // Platform-prefixed PREFIX & CMAKE vendors emit guards and $<BUILD_INTERFACE:...> for exported libraries.
+    vendor_command(root, "add", "win_sdk", {
+        {"type", "PREFIX"},
+        {"prefixDir", "win:C:/WinSDK"},
+        {"package", "WinSdk"},
+        {"cmakeTarget", "WinSdk::core"},
+        {"target", "b2demo_core"},
+        {"scope", "PUBLIC"}
+    }, true, false);
+    vendor_command(root, "add", "local_sub", {
+        {"type", "CMAKE"},
+        {"sourceDir", (ext / "sub").generic_string()},
+        {"cmakeTarget", "sub::lib"},
+        {"copy", true},
+        {"target", "helper"},
+        {"scope", "PUBLIC"}
+    }, true, false);
+    const auto vcmake = read_text(root / ".cmint/cmake/Vendors.cmake");
+    check(vcmake.find("if(WIN32)\n    list(PREPEND CMAKE_PREFIX_PATH") != std::string::npos,
+          "Platform-prefixed PREFIX vendor must emit if(WIN32) guard in Vendors.cmake:\n" + vcmake);
+    const auto pkg_in = read_text(root / ".cmint/cmake/PackageConfig.cmake.in");
+    check(pkg_in.find("find_dependency(WinSdk CONFIG)") != std::string::npos,
+          "PackageConfig.cmake.in must propagate PREFIX vendor find_dependency:\n" + pkg_in);
+    const auto helper_cmake = read_text(root / ".cmint/cmake/targets/helper.cmake");
+    check(helper_cmake.find("$<BUILD_INTERFACE:sub::lib>") != std::string::npos,
+          "Exported library linking CMAKE vendor must use $<BUILD_INTERFACE:...:\n" + helper_cmake);
+
+    // 4. Unmanaged directory in third_party/ is NOT deleted by remove --delete-files; copied dir shared by another vendor is protected;
+    //    and non-host foreign --copy path is skipped cleanly instead of crashing.
+    fs::create_directories(root / "third_party/unmanaged_hdr/include");
+    write(root / "third_party/unmanaged_hdr/include/u.hpp", "#pragma once\n");
+    vendor_command(root, "add", "unmanaged_hdr", {
+        {"type", "INTERFACE"},
+        {"include", "third_party/unmanaged_hdr/include"},
+        {"target", "helper"}
+    }, true, false);
+    vendor_command(root, "remove", "unmanaged_hdr", {{"deleteFiles", true}}, true, false);
+    check(fs::exists(root / "third_party/unmanaged_hdr/include/u.hpp"),
+          "vendor remove --delete-files must NOT delete unmanaged directories not created by --copy");
+
+    // Mixed internal + external --copy works, and non-host win:C:/... is skipped instead of throwing NotFound on non-Windows.
+#ifndef _WIN32
+    vendor_command(root, "add", "mixed_if", {
+        {"type", "STATIC"},
+        {"include", "third_party/local_sub"},
+        {"lib", "win:C:/SDK/missing.lib"},
+        {"copy", true},
+        {"target", "b2demo_core"}
+    }, true, false);
+    vendor_command(root, "remove", "local_sub", {{"deleteFiles", true}}, true, false);
+    check(fs::exists(root / "third_party/local_sub/empty.cpp"),
+          "vendor remove --delete-files must protect directory still referenced by mixed_if");
+#endif
+
+    // 5. Assets.cmake wraps install() inside if(PROJECT_IS_TOP_LEVEL).
+    write(root / "assets_data.txt", "hello\n");
+    structure_command(root, "edit", "target", "b2demo_core", {{"assets", "assets_data.txt"}}, true, false);
+    const auto assets_cmake = read_text(root / ".cmint/cmake/Assets.cmake");
+    check(assets_cmake.find("if(PROJECT_IS_TOP_LEVEL AND EXISTS") != std::string::npos,
+          "Assets.cmake install() must be guarded by PROJECT_IS_TOP_LEVEL:\n" + assets_cmake);
+
+#ifndef _WIN32
+    // Relative symlink rewrite when copying vendor directory containing an internal absolute symlink.
+    const auto sym_src = ext / "sym_pkg";
+    fs::create_directories(sym_src / "include");
+    write(sym_src / "include/real.hpp", "#pragma once\n");
+    fs::create_symlink(sym_src / "include/real.hpp", sym_src / "include/alias.hpp");
+    vendor_command(root, "add", "sym_ok", {
+        {"type", "INTERFACE"},
+        {"include", (sym_src / "include").generic_string()},
+        {"copy", true},
+        {"target", "b2demo_core"}
+    }, true, false);
+    const auto copied_link = root / "third_party/sym_ok/include/alias.hpp";
+    check(fs::is_symlink(fs::symlink_status(copied_link)) && !fs::read_symlink(copied_link).is_absolute(),
+          "Copied internal absolute symlink must be rewritten as relative");
+#endif
+    fs::remove_all(ext);
+}
 }
 
 int main() {
@@ -1296,6 +1452,7 @@ int main() {
         regression_hardening(root / "regressions");
         force_remove_and_target_rename(root / "force-and-rename");
         batch1_audit_regressions(root / "batch1-regressions");
+        batch2_audit_regressions(root / "batch2-regressions");
         fs::remove_all(root);
         std::cout << "All cmint tests passed\n";
         return 0;

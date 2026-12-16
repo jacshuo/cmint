@@ -618,8 +618,15 @@ void validate_structure(const Json& c) {
 
     std::set<std::string> visiting, visited;
     std::set<std::string> external;
-    for (const auto& dep : c.at("dependencies"))
-        for (const auto& imported : dep.at("targets")) external.insert(imported);
+    for (const auto& dep : c.at("dependencies")) {
+        for (const auto& imported : dep.at("targets")) {
+            const auto imported_name = imported.get<std::string>();
+            if (names.contains(imported_name))
+                throw CmintError(ErrorCode::Conflict,
+                                 "Dependency imported target collides with project target: " + imported_name);
+            external.insert(imported_name);
+        }
+    }
     for (const auto& v : c.value("vendors", Json::array()))
         external.insert(v.at("cmakeTarget").get<std::string>());
 

@@ -439,7 +439,7 @@ int dispatch(int argc, char** argv) {
         if (!deps_add.target.empty()) opts["target"] = deps_add.target;
         if (!deps_add.kit.empty()) opts["kit"] = deps_add.kit;
         if (!deps_add.scope.empty()) opts["scope"] = deps_add.scope;
-        opts["mode"] = deps_add.mode;
+        if (add_cmd.count("--mode")) opts["mode"] = deps_add.mode;
         opts["noDefaultFeatures"] = deps_add.no_default_features;
         opts["noInstall"] = deps_add.no_install;
         run_json_write("deps add", deps_add.dry_run, deps_add.json, [&] {
@@ -775,37 +775,68 @@ int dispatch(int argc, char** argv) {
         });
     });
 
-    std::string test_name;
-    bool test_select{}, test_yes{};
-    const auto build_command = [&](const char* name, const char* description, bool build, bool test) {
-        auto& cmd = *command(name, description, "Toolchain and build");
-        directory(cmd, project_directory);
-        if (test) {
-            cmd.add_option("--name", test_name, "Run a named test; partial names use the searchable list");
-            cmd.add_flag("--select", test_select, "Browse and select one test to run");
-            cmd.add_flag("--yes", test_yes, "Do not prompt; reject ambiguous names");
-        }
-        cmd.callback([&, build, test] {
-            const auto root = resolve_project_root(project_directory);
-            const auto config = load_project(root);
-            auto selected = test_name;
-            if (test && (test_select || !test_name.empty())) {
-                std::vector<std::string> choices;
-                for (const auto& entry : config.value("testCases", Json::array()))
-                    if (entry.at("enabled") == true) choices.push_back(entry.at("name"));
-                const auto matches = matching(choices, test_name, true);
-                if (!test_name.empty() && matches.size() == 1) selected = matches.front();
-                else {
-                    if (test_yes) throw std::runtime_error("No unique enabled test matches; use list test or --select without --yes");
-                    selected = pick(choices, "Select a test to run", test_name);
-                }
+    std::string cfg_dir{"."};
+    bool cfg_fresh{};
+    auto& configure_cmd = *command("configure", "Configure and export the compilation database", "Toolchain and build");
+    directory(configure_cmd, cfg_dir);
+    configure_cmd.add_flag("--fresh", cfg_fresh, "Force a fresh CMake configure clearing cached variables");
+    configure_cmd.callback([&] {
+        BuildOptions opts;
+        opts.fresh = cfg_fresh;
+        build_lifecycle(cfg_dir, opts);
+    });
+
+    std::string build_dir{"."};
+    std::vector<std::string> build_targets;
+    bool build_all{}, build_fresh{};
+    auto& build_cmd = *command("build", "Analyze affected modules and build incrementally", "Toolchain and build");
+    directory(build_cmd, build_dir);
+    build_cmd.add_option("-t,--target", build_targets, "Build only specific target(s) (repeatable or comma-separated)")
+        ->type_name("TARGETS")->check(option_value);
+    build_cmd.add_flag("--all", build_all, "Also build affected unit test runners");
+    build_cmd.add_flag("--fresh", build_fresh, "Force a fresh CMake configure and clean rebuild");
+    build_cmd.callback([&] {
+        BuildOptions opts;
+        opts.build = true;
+        opts.build_all = build_all;
+        opts.fresh = build_fresh;
+        for (const auto& raw : build_targets) {
+            for (const auto& t : split(raw, ',')) {
+                if (!t.empty()) opts.explicit_targets.push_back(t);
             }
-            configure_project(root, build, test, selected);
-        });
-    };
-    build_command("configure", "Configure and export the compilation database", false, false);
-    build_command("build", "Configure and build the project", true, false);
-    build_command("test", "Configure, build, and run CTest", false, true);
+        }
+        build_lifecycle(build_dir, opts);
+    });
+
+    std::string test_dir{"."}, test_name;
+    bool test_select{}, test_yes{}, test_fresh{};
+    auto& test_cmd = *command("test", "Build affected test targets and run CTest", "Toolchain and build");
+    directory(test_cmd, test_dir);
+    test_cmd.add_option("--name", test_name, "Run a named test; partial names use the searchable list");
+    test_cmd.add_flag("--select", test_select, "Browse and select one test to run");
+    test_cmd.add_flag("--yes", test_yes, "Do not prompt; reject ambiguous names");
+    test_cmd.add_flag("--fresh", test_fresh, "Force a fresh CMake configure before building and testing");
+    test_cmd.callback([&] {
+        const auto root = resolve_project_root(test_dir);
+        const auto config = load_project(root);
+        auto selected = test_name;
+        if (test_select || !test_name.empty()) {
+            std::vector<std::string> choices;
+            for (const auto& entry : config.value("testCases", Json::array()))
+                if (entry.at("enabled") == true) choices.push_back(entry.at("name"));
+            const auto matches = matching(choices, test_name, true);
+            if (!test_name.empty() && matches.size() == 1) selected = matches.front();
+            else {
+                if (test_yes) throw std::runtime_error("No unique enabled test matches; use list test or --select without --yes");
+                selected = pick(choices, "Select a test to run", test_name);
+            }
+        }
+        BuildOptions opts;
+        opts.test = true;
+        opts.fresh = test_fresh;
+        opts.test_name = selected;
+        build_lifecycle(root, opts);
+    });
 
     std::string run_target, run_directory{"."};
     bool run_no_build{}, run_yes{};

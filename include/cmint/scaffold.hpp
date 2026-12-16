@@ -153,12 +153,25 @@ void record_changed_file(const std::string& path);
 void begin_warning_tracking();
 std::vector<std::string> end_warning_tracking();
 void record_warning(const std::string& message);
+void begin_json_extra_tracking();
+Json end_json_extra_tracking();
+void record_json_extra(const std::string& key, const Json& value);
+
+struct BuildOptions {
+    bool build{};
+    bool test{};
+    bool fresh{};
+    bool build_all{};
+    std::string test_name;
+    std::vector<std::string> explicit_targets;
+};
 
 void save_project(const fs::path& root, const Json& config, const Json& local,
                   bool creating, bool dry_run, const FileChanges& source_changes = {},
                   const FileChanges& expected_sources = {}, const Json& expected_config = Json::object(),
                   bool skip_agents_seed = false);
 void sync_compile_commands(const fs::path& root);
+void build_lifecycle(const fs::path& root, const BuildOptions& options);
 void configure_project(const fs::path& root, bool build, bool test, const std::string& test_name = "");
 int run_project(const fs::path& root, const std::string& target_query,
                 const std::vector<std::string>& args, bool no_build, bool yes);

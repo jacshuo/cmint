@@ -139,6 +139,7 @@ void run_json_write(const std::string& command_name, bool dry_run, bool as_json,
             set_json_mode(true);
             begin_change_tracking();
             begin_warning_tracking();
+            begin_json_extra_tracking();
         }
         ~Guard() {
             if (active) {
@@ -146,6 +147,7 @@ void run_json_write(const std::string& command_name, bool dry_run, bool as_json,
                 set_json_mode(prev_json);
                 (void)end_change_tracking();
                 (void)end_warning_tracking();
+                (void)end_json_extra_tracking();
             }
         }
     } guard;
@@ -154,6 +156,7 @@ void run_json_write(const std::string& command_name, bool dry_run, bool as_json,
     set_json_mode(guard.prev_json);
     const auto changed = end_change_tracking();
     const auto warnings = end_warning_tracking();
+    const auto tracked_extra = end_json_extra_tracking();
     guard.active = false;
     Json payload{
         {"ok", true},
@@ -163,6 +166,9 @@ void run_json_write(const std::string& command_name, bool dry_run, bool as_json,
     };
     if (!warnings.empty()) {
         payload["warnings"] = warnings;
+    }
+    if (tracked_extra.is_object()) {
+        for (const auto& [k, v] : tracked_extra.items()) payload[k] = v;
     }
     if (extra_fields && extra_fields->is_object()) {
         for (const auto& [k, v] : extra_fields->items()) payload[k] = v;

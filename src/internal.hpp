@@ -199,6 +199,21 @@ inline std::string cmake_config_name(const std::string& config_lower) {
     return "";
 }
 
+inline std::string strip_platform_and_config_prefixes(const std::string& raw) {
+    std::string rest = trim(raw);
+    for (int step = 0; step < 2; ++step) {
+        const auto colon = rest.find(':');
+        if (colon == std::string::npos || colon == 0) break;
+        const auto tok = rest.substr(0, colon);
+        if (!normalize_platform_prefix(tok).empty() || !normalize_config_prefix(tok).empty()) {
+            rest = rest.substr(colon + 1);
+            continue;
+        }
+        break;
+    }
+    return rest;
+}
+
 inline const std::set<std::string>& reserved_target_and_device_names() {
     static const std::set<std::string> names{
         "all", "clean", "help", "test", "install", "package",
@@ -291,5 +306,8 @@ inline const Json* find_kit(const Json& config, const std::string& name) {
         if (k.at("name") == name) return &k;
     return nullptr;
 }
+
+void atomic_write_file(const fs::path& path, const std::string& content);
+fs::path normalize_root_path(const fs::path& input);
 
 } // namespace cmint::detail
