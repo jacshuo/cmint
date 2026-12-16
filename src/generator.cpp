@@ -487,13 +487,15 @@ cmint remove class Client --dry-run
 cmint remove file old_a)" + h + " old_b" + s + R"( --yes --force
 ```
 
-For scripted or AI agent use, pass `--yes`, `--dry-run`, `--force` (on `remove`, bypasses
-dangling `#include` checks after printing referencing `file:line` locations), and `--json`
+For scripted or AI agent use, pass `--yes`, `--dry-run`, `--force` (on `remove`, auto-unlinks
+dependent targets/kits, removes dependent tests, and bypasses dangling `#include` checks after
+printing diagnostics), and `--json`
 (structured success/error JSON). Both `add` and `remove` accept multiple space- or
 comma-separated names in one atomic transaction (`target`, `kit`, `class`, `file`, `test`,
 plus `deps remove` and `vendor remove`). Options include `--type STATIC|SHARED|INTERFACE|EXECUTABLE`, `--target`, `--kit`,
 `--visibility public|internal`, `--template`, `--split-template`, `--template-params`,
-`--links`, `--scope`, `--defines`, `--add-define`, `--remove-define`, `--define-scope`,
+`--links`, `--add-link`, `--remove-link`, `--include-prefix`, `--export-macro`,
+`--scope`, `--defines`, `--add-define`, `--remove-define`, `--define-scope`,
 `--assets`, `--add-asset`, `--remove-asset`, `--pch`, `--unity-build`, `--gui`,
 `--exceptions`, `--rtti`, `--compile-options`, `--link-options`, `--system-libs`,
 `--warnings-as-errors`, or `add test --framework plain|catch2|gtest`. Macros support

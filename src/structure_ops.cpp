@@ -211,18 +211,118 @@ std::string select_kit(const Json& c, const Json& opts, bool yes) {
                   });
 }
 
-void select_links(Json& c, const std::string& name, const Json& opts, bool yes) {
-    std::vector<std::string> choices{"-"};
-    std::set<std::string> seen_choices{"-"};
+std::string derive_include_prefix(const std::string& ns) {
+    auto result = ns;
+    for (std::size_t pos = 0; (pos = result.find("::", pos)) != std::string::npos;)
+        result.replace(pos, 2, "/");
+    return result;
+}
+
+std::string derive_macro_stem(const std::string& inc_prefix) {
+    auto stem = inc_prefix;
+    std::replace(stem.begin(), stem.end(), '/', '_');
+    return upper_copy(stem);
+}
+
+std::string derive_export_macro(const std::string& inc_prefix) {
+    return derive_macro_stem(inc_prefix) + "_EXPORT";
+}
+
+std::string rewrite_generated_includes(
+    const std::string& text,
+    const std::vector<std::pair<std::string, std::string>>& renames) {
+    if (renames.empty()) return text;
+    static const std::regex visible_inc_re("^[ \t]*#[ \t]*include\\b");
+    static const std::regex dir_re(R"(^([ \t]*#[ \t]*include[ \t]*)([<"])([^">]+)([">])(.*)$)");
+    std::istringstream input(text);
+    std::istringstream mask(rename_identifier(text, "", "", true));
+    std::string line, result;
+    while (std::getline(input, line)) {
+        std::string visible;
+        std::getline(mask, visible);
+        const bool had_cr = !line.empty() && line.back() == '\r';
+        if (had_cr) line.pop_back();
+        if (!visible.empty() && visible.back() == '\r') visible.pop_back();
+        std::smatch match;
+        if (std::regex_search(visible, visible_inc_re) && std::regex_match(line, match, dir_re)) {
+            const auto target_inc = match[3].str();
+            for (const auto& [from_inc, to_inc] : renames) {
+                if (target_inc == from_inc) {
+                    line = match[1].str() + match[2].str() + to_inc + match[4].str() + match[5].str();
+                    break;
+                }
+            }
+        }
+        result += line;
+        if (had_cr) result += '\r';
+        if (!input.eof() || (!text.empty() && text.back() == '\n')) result += '\n';
+    }
+    return result;
+}
+
+std::set<std::string> valid_link_targets_for(const Json& c, const std::string& name,
+                                             std::vector<std::string>* ordered_choices = nullptr) {
+    std::set<std::string> seen;
     auto add_choice = [&](const std::string& item) {
-        if (seen_choices.insert(item).second) choices.push_back(item);
+        if (seen.insert(item).second && ordered_choices) ordered_choices->push_back(item);
     };
+    if (ordered_choices) add_choice("-");
     for (const auto& t : c.at("targets"))
         if (t.at("name") != name && t.at("kind") != "EXECUTABLE") add_choice(t.at("name"));
     for (const auto& dep : c.at("dependencies"))
         for (const auto& imported : dep.at("targets")) add_choice(imported);
     for (const auto& v : c.value("vendors", Json::array()))
         add_choice(v.at("cmakeTarget").get<std::string>());
+    seen.erase("-");
+    return seen;
+}
+
+void prune_target_kit_links(Json& next, const std::string& name) {
+    auto& t = find_entry(next["targets"], "name", name);
+    const auto all_vendors = next.value("vendors", Json::array());
+    for (auto& kit : next["kits"]) {
+        if (kit.at("target") != name) continue;
+        if (kit.contains("packages")) {
+            auto& pkgs = kit["packages"];
+            pkgs.erase(std::remove_if(pkgs.begin(), pkgs.end(), [&](const Json& port) {
+                const auto dep = std::find_if(next.at("dependencies").begin(), next.at("dependencies").end(),
+                                              [&](const Json& d) { return d.at("port") == port; });
+                if (dep == next.at("dependencies").end()) return true;
+                for (const auto& imported : dep->at("targets"))
+                    if (std::find(t.at("links").begin(), t.at("links").end(), imported) == t.at("links").end())
+                        return true;
+                return false;
+            }), pkgs.end());
+            if (pkgs.empty()) kit.erase("packages");
+        }
+        if (kit.contains("vendors")) {
+            auto& vends = kit["vendors"];
+            vends.erase(std::remove_if(vends.begin(), vends.end(), [&](const Json& vitem) {
+                const auto found = std::find_if(all_vendors.begin(), all_vendors.end(),
+                                                [&](const Json& v) { return v.at("name") == vitem; });
+                if (found == all_vendors.end()) return true;
+                const auto ctarget = found->at("cmakeTarget").get<std::string>();
+                return std::find(t.at("links").begin(), t.at("links").end(), ctarget) == t.at("links").end();
+            }), vends.end());
+            if (vends.empty()) kit.erase("vendors");
+        }
+        if (kit.contains("depends") && kit["depends"].is_array()) {
+            auto& deps = kit["depends"];
+            deps.erase(std::remove_if(deps.begin(), deps.end(), [&](const Json& dep_kname) {
+                const auto other = std::find_if(next.at("kits").begin(), next.at("kits").end(),
+                                                [&](const Json& ok) { return ok.at("name") == dep_kname; });
+                if (other == next.at("kits").end()) return true;
+                if (other->at("target") == name) return false;
+                return std::find(t.at("links").begin(), t.at("links").end(), other->at("target")) ==
+                       t.at("links").end();
+            }), deps.end());
+        }
+    }
+}
+
+void select_links(Json& c, const std::string& name, const Json& opts, bool yes) {
+    std::vector<std::string> choices;
+    (void)valid_link_targets_for(c, name, &choices);
 
     auto apply = [&](Json& next, const std::string& text) {
         auto& t = find_entry(next["targets"], "name", name);
@@ -234,34 +334,7 @@ void select_links(Json& c, const std::string& name, const Json& opts, bool yes) 
                     scopes[link.get<std::string>()] = t.at("linkScopes").at(link.get<std::string>());
         }
         t["linkScopes"] = scopes;
-        const auto all_vendors = next.value("vendors", Json::array());
-        for (auto& kit : next["kits"]) {
-            if (kit.at("target") != name) continue;
-            if (kit.contains("packages")) {
-                auto& pkgs = kit["packages"];
-                pkgs.erase(std::remove_if(pkgs.begin(), pkgs.end(), [&](const Json& port) {
-                    const auto dep = std::find_if(next.at("dependencies").begin(), next.at("dependencies").end(),
-                                                  [&](const Json& d) { return d.at("port") == port; });
-                    if (dep == next.at("dependencies").end()) return true;
-                    for (const auto& imported : dep->at("targets"))
-                        if (std::find(t.at("links").begin(), t.at("links").end(), imported) == t.at("links").end())
-                            return true;
-                    return false;
-                }), pkgs.end());
-                if (pkgs.empty()) kit.erase("packages");
-            }
-            if (kit.contains("vendors")) {
-                auto& vends = kit["vendors"];
-                vends.erase(std::remove_if(vends.begin(), vends.end(), [&](const Json& vitem) {
-                    const auto found = std::find_if(all_vendors.begin(), all_vendors.end(),
-                                                    [&](const Json& v) { return v.at("name") == vitem; });
-                    if (found == all_vendors.end()) return true;
-                    const auto ctarget = found->at("cmakeTarget").get<std::string>();
-                    return std::find(t.at("links").begin(), t.at("links").end(), ctarget) == t.at("links").end();
-                }), vends.end());
-                if (vends.empty()) kit.erase("vendors");
-            }
-        }
+        prune_target_kit_links(next, name);
     };
     const auto chosen = choose(opts, "links", "Library links", joined(target_ref(c, name).at("links")),
                                yes, choices, [&](const std::string& text) {
@@ -353,6 +426,12 @@ StructurePlan prepare_structure(const fs::path& root, const Json& old, const std
     std::string old_class, new_class;
     bool is_namespace_rename = false;
     std::vector<std::string> protected_ns_prefixes;
+    std::vector<std::pair<std::string, std::string>> macro_renames;
+    std::vector<std::pair<std::string, std::string>> generated_include_renames;
+    std::vector<std::string> structural_remove_warnings;
+    const auto edit_yes = [&](const char* key) {
+        return yes || (!opts.empty() && !opts.contains(key));
+    };
 
     auto reserve = [&](const std::string& p, const std::string& text) {
         require(!fs::exists(project_path(root, p)), "Destination already exists: " + p, ErrorCode::Conflict);
@@ -574,7 +653,7 @@ StructurePlan prepare_structure(const fs::path& root, const Json& old, const std
                 if (!t.value("test", false) &&
                     (test.at("type") == "unit" || t.at("kind") == "EXECUTABLE"))
                     subjects.push_back(t.at("name"));
-            const auto owner = choose(opts, "target", "Tested target", test.at("target"), yes, subjects);
+            const auto owner = choose(opts, "target", "Tested target", test.at("target"), edit_yes("target"), subjects);
             const auto before = test.at("target").get<std::string>();
             test["target"] = owner;
             if (!runner.empty() && before != owner) {
@@ -586,7 +665,7 @@ StructurePlan prepare_structure(const fs::path& root, const Json& old, const std
                     std::find(t["links"].begin(), t["links"].end(), owner) == t["links"].end())
                     t["links"].push_back(owner);
             }
-            const auto renamed = choose(opts, "name", "Test name", name, yes);
+            const auto renamed = choose(opts, "name", "Test name", name, edit_yes("name"));
             if (renamed != name) {
                 test["name"] = renamed;
                 if (!runner.empty()) {
@@ -606,12 +685,12 @@ StructurePlan prepare_structure(const fs::path& root, const Json& old, const std
                 }
             }
             const auto enabled = choose(opts, "enabled", "Enable test",
-                                        test.at("enabled") == true ? "true" : "false", yes, {"true", "false"});
+                                        test.at("enabled") == true ? "true" : "false", edit_yes("enabled"), {"true", "false"});
             require(enabled == "true" || enabled == "false", "Enabled must be true or false");
             test["enabled"] = enabled == "true";
             static const std::regex timeout_re("[0-9]{1,5}");
             const auto timeout = choose(opts, "timeout", "Timeout in seconds",
-                                        std::to_string(test.at("timeout").get<int>()), yes, {},
+                                        std::to_string(test.at("timeout").get<int>()), edit_yes("timeout"), {},
                                         [](const std::string& value) {
                                             require(std::regex_match(value, timeout_re) &&
                                                         std::stoi(value) >= 1 && std::stoi(value) <= 86400,
@@ -619,7 +698,7 @@ StructurePlan prepare_structure(const fs::path& root, const Json& old, const std
                                         });
             test["timeout"] = std::stoi(timeout);
             const auto arguments = choose(opts, "args", "Arguments (JSON string array)",
-                                          test.at("arguments").dump(), yes, {}, [](const std::string& value) {
+                                          test.at("arguments").dump(), edit_yes("args"), {}, [](const std::string& value) {
                                               const auto parsed = Json::parse(value, nullptr, false);
                                               require(parsed.is_array() && std::all_of(parsed.begin(), parsed.end(),
                                                           [](const Json& item) { return item.is_string(); }),
@@ -627,7 +706,7 @@ StructurePlan prepare_structure(const fs::path& root, const Json& old, const std
                                           });
             test["arguments"] = Json::parse(arguments);
             if (!runner.empty()) {
-                if (opts.contains("links") || !yes) select_links(c, runner, opts, yes);
+                if (opts.contains("links") || (!yes && opts.empty())) select_links(c, runner, opts, yes);
             } else {
                 require(!opts.contains("links"), "Command tests use their executable's dependencies; no --links");
             }
@@ -1038,18 +1117,31 @@ StructurePlan prepare_structure(const fs::path& root, const Json& old, const std
         };
 
         if (action == "add") {
-            require(!batch || !opts.contains("namespace"),
-                    "Cannot use --namespace when adding multiple targets; each target uses its own default namespace");
+            require(!batch || (!opts.contains("namespace") && !opts.contains("includePrefix") && !opts.contains("exportMacro")),
+                    "Cannot use --namespace, --include-prefix, or --export-macro when adding multiple targets");
             const auto kind = choose(opts, "type", "Target type",
                                      entity == "exe" ? "EXECUTABLE" : "STATIC", yes,
                                      {"STATIC", "SHARED", "INTERFACE", "EXECUTABLE"});
             const bool library = kind != "EXECUTABLE";
             const bool header_only = kind == "INTERFACE";
+            require(library || (!opts.contains("includePrefix") && !opts.contains("exportMacro")),
+                    "--include-prefix and --export-macro are only supported on library targets");
             for (const auto& tname : names) {
                 const auto default_ns = c.at("namespace").get<std::string>() + "::" + identifier(tname);
                 const auto ns = batch ? default_ns : choose(opts, "namespace", "C++ namespace", default_ns, yes);
                 const auto dir = std::string(library ? "libraries/" : "apps/") + tname;
-                c["targets"].push_back(make_target(tname, kind, ns, dir));
+                auto new_target = make_target(tname, kind, ns, dir);
+                if (library && !batch) {
+                    if (opts.contains("includePrefix")) {
+                        new_target["includePrefix"] = opts.at("includePrefix").get<std::string>();
+                        if (!opts.contains("exportMacro"))
+                            new_target["exportMacro"] = derive_export_macro(new_target.at("includePrefix"));
+                    }
+                    if (opts.contains("exportMacro")) {
+                        new_target["exportMacro"] = opts.at("exportMacro").get<std::string>();
+                    }
+                }
+                c["targets"].push_back(std::move(new_target));
                 if (header_only) {
                     const auto& t = c["targets"].back();
                     const auto header = dir + "/include/" + include_prefix(t) + "/library" + header_extension(c);
@@ -1100,25 +1192,123 @@ StructurePlan prepare_structure(const fs::path& root, const Json& old, const std
                 }
             }
         } else if (action == "remove") {
+            const bool force = opts.value("force", false);
             std::set<std::string> removing(names.begin(), names.end());
             for (const auto& tname : names) {
                 auto& t = find_entry(c["targets"], "name", tname);
                 require(!t.value("test", false), "Use edit/remove test to manage a test runner");
-                for (const auto& test : c.value("testCases", Json::array()))
-                    require(test.at("target") != tname,
-                            "Target still has test " + test.at("name").get<std::string>() +
-                                "; remove or retarget the test first",
-                            ErrorCode::Conflict);
-                for (const auto& other : c.at("targets")) {
-                    if (removing.contains(other.at("name").get<std::string>())) continue;
-                    for (const auto& link : other.at("links"))
-                        require(link != tname,
-                                "Library is still linked by " + other.at("name").get<std::string>() +
-                                    "; edit its --links first",
-                                ErrorCode::Conflict);
+            }
+
+            struct DependentTest {
+                std::string name;
+                std::string target;
+                std::string runner;
+            };
+            std::vector<DependentTest> dep_tests;
+            std::set<std::string> runners_to_remove;
+            for (const auto& test : c.value("testCases", Json::array())) {
+                const auto subj = test.at("target").get<std::string>();
+                if (removing.contains(subj)) {
+                    const auto r = test.at("runner").get<std::string>();
+                    dep_tests.push_back({test.at("name").get<std::string>(), subj, r});
+                    if (!r.empty()) runners_to_remove.insert(r);
                 }
             }
-            for (const auto& tname : names) {
+
+            std::set<std::string> all_removed_targets = removing;
+            all_removed_targets.insert(runners_to_remove.begin(), runners_to_remove.end());
+
+            std::vector<std::pair<std::string, std::string>> dep_target_links;
+            for (const auto& other : c.at("targets")) {
+                const auto oname = other.at("name").get<std::string>();
+                if (all_removed_targets.contains(oname)) continue;
+                for (const auto& link : other.at("links")) {
+                    const auto lname = link.get<std::string>();
+                    if (all_removed_targets.contains(lname))
+                        dep_target_links.emplace_back(oname, lname);
+                }
+            }
+
+            std::set<std::string> removed_kits;
+            for (const auto& k : c.at("kits")) {
+                if (all_removed_targets.contains(k.at("target").get<std::string>()))
+                    removed_kits.insert(k.at("name").get<std::string>());
+            }
+            std::vector<std::pair<std::string, std::string>> dep_kit_links;
+            for (const auto& k : c.at("kits")) {
+                if (all_removed_targets.contains(k.at("target").get<std::string>())) continue;
+                for (const auto& dk : k.at("depends")) {
+                    const auto dk_name = dk.get<std::string>();
+                    if (removed_kits.contains(dk_name))
+                        dep_kit_links.emplace_back(k.at("name").get<std::string>(), dk_name);
+                }
+            }
+
+            if (!dep_tests.empty() || !dep_target_links.empty() || !dep_kit_links.empty()) {
+                if (!force && (yes || dry_run)) {
+                    if (!dep_tests.empty()) {
+                        throw CmintError(
+                            ErrorCode::Conflict,
+                            "Target still has test " + dep_tests.front().name +
+                                "; remove or retarget the test first, or pass --force to remove dependent tests and links");
+                    }
+                    if (!dep_target_links.empty()) {
+                        throw CmintError(
+                            ErrorCode::Conflict,
+                            "Library is still linked by " + dep_target_links.front().first +
+                                "; edit its --links first, or pass --force to unlink and remove anyway");
+                    }
+                    throw CmintError(
+                        ErrorCode::Conflict,
+                        "Unknown kit dependency: kit '" + dep_kit_links.front().second +
+                            "' is still depended on by kit '" + dep_kit_links.front().first +
+                            "'; edit its --depends first, or pass --force to unlink and remove anyway");
+                }
+                for (const auto& [other_t, linked_t] : dep_target_links) {
+                    structural_remove_warnings.push_back(
+                        "target '" + other_t + "' links '" + linked_t + "' (unlink '" + linked_t + "')");
+                }
+                for (const auto& dt : dep_tests) {
+                    structural_remove_warnings.push_back(
+                        "test '" + dt.name + "' targets '" + dt.target + "'" +
+                        (dt.runner.empty() ? std::string(" (remove test)")
+                                           : " (remove test and runner '" + dt.runner + "')"));
+                }
+                for (const auto& [other_k, dep_k] : dep_kit_links) {
+                    structural_remove_warnings.push_back(
+                        "kit '" + other_k + "' depends on kit '" + dep_k + "' (unlink '" + dep_k + "')");
+                }
+            }
+
+            if (!dep_target_links.empty()) {
+                for (auto& other : c["targets"]) {
+                    const auto oname = other.at("name").get<std::string>();
+                    if (all_removed_targets.contains(oname)) continue;
+                    auto& links = other["links"];
+                    links.erase(std::remove_if(links.begin(), links.end(), [&](const Json& l) {
+                        return all_removed_targets.contains(l.get<std::string>());
+                    }), links.end());
+                    if (other.contains("linkScopes") && other["linkScopes"].is_object()) {
+                        for (const auto& rt : all_removed_targets) other["linkScopes"].erase(rt);
+                    }
+                }
+            }
+            if (!dep_kit_links.empty()) {
+                for (auto& k : c["kits"]) {
+                    if (all_removed_targets.contains(k.at("target").get<std::string>())) continue;
+                    auto& deps = k["depends"];
+                    deps.erase(std::remove_if(deps.begin(), deps.end(), [&](const Json& dk) {
+                        return removed_kits.contains(dk.get<std::string>());
+                    }), deps.end());
+                }
+            }
+            if (!dep_tests.empty() && c.contains("testCases")) {
+                auto& cases = c["testCases"];
+                cases.erase(std::remove_if(cases.begin(), cases.end(), [&](const Json& tc) {
+                    return removing.contains(tc.at("target").get<std::string>());
+                }), cases.end());
+            }
+            for (const auto& tname : all_removed_targets) {
                 erase_files([&](const Json& f) { return f.at("target") == tname; });
                 for (const auto* group : {"targets", "kits", "classes"}) {
                     auto& entries = c[group];
@@ -1132,10 +1322,160 @@ StructurePlan prepare_structure(const fs::path& root, const Json& old, const std
             auto& t = find_entry(c["targets"], "name", name);
             require(!t.value("test", false), "Use edit/remove test to manage a test runner");
             const bool library = t.at("kind") != "EXECUTABLE";
-            const auto renamed = choose(opts, "name", "Target name", name, yes);
-            const auto next_ns = choose(opts, "namespace", "C++ namespace", t.at("namespace"), yes);
-            if (next_ns != t.at("namespace").get<std::string>()) {
-                old_class = t.at("namespace");
+            require(library || (!opts.contains("includePrefix") && !opts.contains("exportMacro")),
+                    "--include-prefix and --export-macro are only supported on library targets");
+            require(!opts.contains("links") || (!opts.contains("addLink") && !opts.contains("removeLink")),
+                    "Cannot combine --links with --add-link or --remove-link");
+
+            const auto old_ns = t.at("namespace").get<std::string>();
+            const auto old_root = t.at("root").get<std::string>();
+            const auto before_root = prefix(t);
+            const auto old_inc_prefix = include_prefix(t);
+            const auto old_export = export_macro(t);
+
+            const auto renamed = choose(opts, "name", "Target name", name, edit_yes("name"));
+            std::string default_ns = old_ns;
+            if (library && renamed != name && !yes) {
+                const auto proj_ns = c.at("namespace").get<std::string>();
+                if (old_root.empty() && old_ns == proj_ns) {
+                    std::string cand = identifier(renamed);
+                    if (name == proj_ns + "_core" && renamed.size() > 5 && renamed.ends_with("_core")) {
+                        cand = identifier(renamed.substr(0, renamed.size() - 5));
+                    }
+                    if (detail::is_valid_namespace_segment(cand)) default_ns = cand;
+                } else if (old_ns == proj_ns + "::" + identifier(name)) {
+                    const auto cand = identifier(renamed);
+                    if (detail::is_valid_namespace_segment(cand)) default_ns = proj_ns + "::" + cand;
+                }
+            }
+            const bool ns_yes = yes || (!opts.empty() && !opts.contains("namespace") && !(library && renamed != name));
+            const auto next_ns = choose(opts, "namespace", "C++ namespace", default_ns, ns_yes);
+
+            if (library) {
+                if (t.at("kind") == "INTERFACE") {
+                    require(!opts.contains("type") || opts.at("type") == "INTERFACE",
+                            "INTERFACE library conversion requires a new target");
+                } else {
+                    t["kind"] = choose(opts, "type", "Library type", t.at("kind"), edit_yes("type"), {"STATIC", "SHARED"});
+                    require(t.at("kind") != "EXECUTABLE",
+                            "Library/executable conversion requires moving business entry code; create a new target");
+                }
+            } else {
+                require(!opts.contains("type") || opts.at("type") == "EXECUTABLE",
+                        "Executable/library conversion requires a new target");
+            }
+            if (opts.contains("addLink") || opts.contains("removeLink")) {
+                if (opts.contains("removeLink")) {
+                    auto& links = t["links"];
+                    for (const auto& entry : split(opts.at("removeLink").get<std::string>(), ',')) {
+                        const auto it = std::find(links.begin(), links.end(), entry);
+                        require(it != links.end(),
+                                "Link not found on target " + name + ": " + entry,
+                                ErrorCode::NotFound);
+                        links.erase(it);
+                        if (t.contains("linkScopes") && t["linkScopes"].is_object())
+                            t["linkScopes"].erase(entry);
+                    }
+                }
+                if (opts.contains("addLink")) {
+                    const auto valid_links = valid_link_targets_for(c, name);
+                    const bool is_iface = t.at("kind") == "INTERFACE";
+                    const std::string link_scope = is_iface ? std::string("INTERFACE")
+                        : (opts.contains("scope") ? opts.at("scope").get<std::string>()
+                                                  : (library ? std::string("PUBLIC") : std::string("PRIVATE")));
+                    auto& links = t["links"];
+                    for (const auto& entry : split(opts.at("addLink").get<std::string>(), ',')) {
+                        require(valid_links.contains(entry),
+                                "Unknown or non-linkable target for " + name + ": " + entry);
+                        if (std::find(links.begin(), links.end(), entry) == links.end())
+                            links.push_back(entry);
+                        if (!is_iface && (opts.contains("scope") || !t["linkScopes"].contains(entry)))
+                            t["linkScopes"][entry] = link_scope;
+                    }
+                }
+                prune_target_kit_links(c, name);
+            } else if (opts.contains("links") || (!yes && opts.empty())) {
+                select_links(c, name, opts, yes);
+            }
+            if (opts.contains("scope") && t.at("kind") != "INTERFACE" &&
+                !opts.contains("defines") && !opts.contains("addDefine") &&
+                !opts.contains("defineScope") && !opts.contains("addLink"))
+                for (const auto& link : t.at("links"))
+                    t["linkScopes"][link.get<std::string>()] = opts.at("scope");
+            apply_target_flags(t);
+            if (!yes && opts.empty() && confirm("Manage compile macros (defines)", false))
+                manage_defines_interactive(t);
+            if (!yes && opts.empty() &&
+                confirm("Configure advanced build options (assets, PCH, Unity Build, GUI, compile/link flags)", false))
+                manage_advanced_target_options_interactive(t);
+
+            std::string next_inc_prefix = old_inc_prefix;
+            std::string next_export = old_export;
+            if (library) {
+                if (opts.contains("includePrefix")) {
+                    next_inc_prefix = opts.at("includePrefix").get<std::string>();
+                } else if (next_ns != old_ns && old_inc_prefix == derive_include_prefix(old_ns)) {
+                    next_inc_prefix = derive_include_prefix(next_ns);
+                }
+                if (opts.contains("exportMacro")) {
+                    next_export = opts.at("exportMacro").get<std::string>();
+                } else if (next_inc_prefix != old_inc_prefix && old_export == derive_export_macro(old_inc_prefix)) {
+                    next_export = derive_export_macro(next_inc_prefix);
+                }
+            } else if (next_ns != old_ns) {
+                next_inc_prefix = derive_include_prefix(next_ns);
+                next_export = derive_export_macro(next_inc_prefix);
+            }
+
+            std::string next_root = old_root;
+            if (renamed != name && !old_root.empty()) {
+                if (old_root == "libraries/" + name) next_root = "libraries/" + renamed;
+                else if (old_root == "apps/" + name) next_root = "apps/" + renamed;
+            }
+            const std::string after_root = next_root.empty() ? std::string{} : next_root + "/";
+
+            const auto before_pub_dir = before_root + "include/" + old_inc_prefix + "/";
+            const auto after_pub_dir = after_root + "include/" + next_inc_prefix + "/";
+            for (const auto& f : old.at("files")) {
+                if (f.at("target") != name) continue;
+                const auto path = f.at("path").get<std::string>();
+                std::string dest = path;
+                if (library && (next_inc_prefix != old_inc_prefix || after_root != before_root) &&
+                    path.starts_with(before_pub_dir)) {
+                    dest = after_pub_dir + path.substr(before_pub_dir.size());
+                } else if (after_root != before_root && !before_root.empty() && path.starts_with(before_root)) {
+                    dest = after_root + path.substr(before_root.size());
+                }
+                if (dest != path) move(path, dest);
+            }
+
+            if (library) {
+                if (next_inc_prefix != old_inc_prefix) {
+                    for (const char* stem : {"export", "version"}) {
+                        const auto leaf = std::string(stem) + header_extension(c);
+                        generated_include_renames.emplace_back(old_inc_prefix + "/" + leaf,
+                                                               next_inc_prefix + "/" + leaf);
+                    }
+                    const auto old_stem = derive_macro_stem(old_inc_prefix);
+                    const auto new_stem = derive_macro_stem(next_inc_prefix);
+                    if (old_stem != new_stem) {
+                        for (const char* suffix : {"_VERSION_MAJOR", "_VERSION_MINOR",
+                                                   "_VERSION_PATCH", "_VERSION_STRING"}) {
+                            macro_renames.emplace_back(old_stem + suffix, new_stem + suffix);
+                        }
+                    }
+                }
+                if (next_export != old_export) {
+                    macro_renames.emplace_back(old_export, next_export);
+                    macro_renames.emplace_back(old_export + "_STATIC", next_export + "_STATIC");
+                }
+            }
+
+            t["root"] = next_root;
+            t["includePrefix"] = next_inc_prefix;
+            t["exportMacro"] = next_export;
+            if (next_ns != old_ns) {
+                old_class = old_ns;
                 new_class = next_ns;
                 is_namespace_rename = true;
                 t["namespace"] = next_ns;
@@ -1155,37 +1495,11 @@ StructurePlan prepare_structure(const fs::path& root, const Json& old, const std
                     if (kns.starts_with(old_class + "::")) protected_ns_prefixes.push_back(kns);
                 }
             }
-            if (library) {
-                if (t.at("kind") == "INTERFACE") {
-                    require(!opts.contains("type") || opts.at("type") == "INTERFACE",
-                            "INTERFACE library conversion requires a new target");
-                } else {
-                    t["kind"] = choose(opts, "type", "Library type", t.at("kind"), yes, {"STATIC", "SHARED"});
-                    require(t.at("kind") != "EXECUTABLE",
-                            "Library/executable conversion requires moving business entry code; create a new target");
-                }
-            } else {
-                require(!opts.contains("type") || opts.at("type") == "EXECUTABLE",
-                        "Executable/library conversion requires a new target");
-            }
-            if (opts.contains("links") || !yes) {
-                select_links(c, name, opts, yes);
-            }
-            if (opts.contains("scope") && t.at("kind") != "INTERFACE" &&
-                !opts.contains("defines") && !opts.contains("addDefine") &&
-                !opts.contains("defineScope"))
-                for (const auto& link : t.at("links"))
-                    t["linkScopes"][link.get<std::string>()] = opts.at("scope");
-            apply_target_flags(t);
-            if (!yes && opts.empty() && confirm("Manage compile macros (defines)", false))
-                manage_defines_interactive(t);
-            if (!yes && opts.empty() &&
-                confirm("Configure advanced build options (assets, PCH, Unity Build, GUI, compile/link flags)", false))
-                manage_advanced_target_options_interactive(t);
+            const auto final_kind = t.at("kind").get<std::string>();
             if (renamed != name) {
                 rename_target(name, renamed);
             }
-            if (t.at("root") == "" && library && t.at("kind") != "INTERFACE") c["libraryType"] = t.at("kind");
+            if (next_root.empty() && library && final_kind != "INTERFACE") c["libraryType"] = final_kind;
         }
         update_apps(c);
     } else if (entity == "kit") {
@@ -1226,8 +1540,42 @@ StructurePlan prepare_structure(const fs::path& root, const Json& old, const std
                 kit_targets.push_back(kname);
             }
         } else if (action == "remove") {
+            const bool force = opts.value("force", false);
+            std::set<std::string> removing_kits(names.begin(), names.end());
             for (const auto& kname : names) {
                 (void)find_entry(c["kits"], "name", kname);
+            }
+            std::vector<std::pair<std::string, std::string>> dep_kit_links;
+            for (const auto& k : c.at("kits")) {
+                const auto oname = k.at("name").get<std::string>();
+                if (removing_kits.contains(oname)) continue;
+                for (const auto& dk : k.at("depends")) {
+                    const auto dk_name = dk.get<std::string>();
+                    if (removing_kits.contains(dk_name))
+                        dep_kit_links.emplace_back(oname, dk_name);
+                }
+            }
+            if (!dep_kit_links.empty()) {
+                if (!force && (yes || dry_run)) {
+                    throw CmintError(
+                        ErrorCode::Conflict,
+                        "Unknown kit dependency: kit '" + dep_kit_links.front().second +
+                            "' is still depended on by kit '" + dep_kit_links.front().first +
+                            "'; edit its --depends first, or pass --force to unlink and remove anyway");
+                }
+                for (const auto& [other_k, dep_k] : dep_kit_links) {
+                    structural_remove_warnings.push_back(
+                        "kit '" + other_k + "' depends on kit '" + dep_k + "' (unlink '" + dep_k + "')");
+                }
+                for (auto& k : c["kits"]) {
+                    if (removing_kits.contains(k.at("name").get<std::string>())) continue;
+                    auto& deps = k["depends"];
+                    deps.erase(std::remove_if(deps.begin(), deps.end(), [&](const Json& dk) {
+                        return removing_kits.contains(dk.get<std::string>());
+                    }), deps.end());
+                }
+            }
+            for (const auto& kname : names) {
                 erase_files([&](const Json& f) { return f.at("kit") == kname; });
                 for (const auto* group : {"kits", "classes"}) {
                     auto& entries = c[group];
@@ -1239,11 +1587,23 @@ StructurePlan prepare_structure(const fs::path& root, const Json& old, const std
             }
         } else {
             auto& kit = find_entry(c["kits"], "name", name);
-            const auto renamed = choose(opts, "name", "Kit name", name, yes);
+            const auto owner = kit.at("target").get<std::string>();
+            const auto& t = target_ref(c, owner);
+            const auto old_kit_ns = kit.at("namespace").get<std::string>();
+            const auto renamed = choose(opts, "name", "Kit name", name, edit_yes("name"));
             kit_targets.push_back(renamed);
-            const auto next_ns = choose(opts, "namespace", "Kit C++ namespace", kit.at("namespace"), yes);
-            if (next_ns != kit.at("namespace").get<std::string>()) {
-                old_class = kit.at("namespace");
+            std::string default_kit_ns = old_kit_ns;
+            if (renamed != name && !yes) {
+                const auto owner_ns = t.at("namespace").get<std::string>();
+                if (old_kit_ns == owner_ns + "::" + identifier(name)) {
+                    const auto cand = identifier(renamed);
+                    if (detail::is_valid_namespace_segment(cand)) default_kit_ns = owner_ns + "::" + cand;
+                }
+            }
+            const bool kit_ns_yes = yes || (!opts.empty() && !opts.contains("namespace") && renamed == name);
+            const auto next_ns = choose(opts, "namespace", "Kit C++ namespace", default_kit_ns, kit_ns_yes);
+            if (next_ns != old_kit_ns) {
+                old_class = old_kit_ns;
                 new_class = next_ns;
                 is_namespace_rename = true;
                 kit["namespace"] = next_ns;
@@ -1257,9 +1617,7 @@ StructurePlan prepare_structure(const fs::path& root, const Json& old, const std
                     if (kns.starts_with(old_class + "::")) protected_ns_prefixes.push_back(kns);
                 }
             }
-            const auto owner = kit.at("target").get<std::string>();
-            const auto visibility = select_visibility(c, owner, opts, yes, kit.at("visibility"));
-            const auto& t = target_ref(c, owner);
+            const auto visibility = select_visibility(c, owner, opts, edit_yes("visibility"), kit.at("visibility"));
             const auto before = file_base(t, kit.at("visibility"), name);
             const auto after = file_base(t, visibility, renamed);
             kit["name"] = renamed;
@@ -1297,7 +1655,9 @@ StructurePlan prepare_structure(const fs::path& root, const Json& old, const std
         if (action != "remove") {
             const auto& first_kit_name = kit_targets.front();
             auto& kit = find_entry(c["kits"], "name", first_kit_name);
-            if (opts.contains("depends") || !yes) {
+            const bool want_depends = (action == "add") ? (opts.contains("depends") || !yes)
+                                                        : (opts.contains("depends") || (!yes && opts.empty()));
+            if (want_depends) {
                 validate_config(c);
                 std::set<std::string> self_kits(kit_targets.begin(), kit_targets.end());
                 std::vector<std::string> choices{"-"};
@@ -1440,7 +1800,7 @@ StructurePlan prepare_structure(const fs::path& root, const Json& old, const std
             }
         } else {
             auto& cls = find_entry(c["classes"], "name", name);
-            const auto renamed = choose(opts, "name", "New class name", name, yes);
+            const auto renamed = choose(opts, "name", "New class name", name, edit_yes("name"));
             const auto owner = cls.at("target").get<std::string>();
             const auto kit = cls.at("kit").get<std::string>();
             const auto visibility = cls.at("visibility").get<std::string>();
@@ -1751,33 +2111,51 @@ StructurePlan prepare_structure(const fs::path& root, const Json& old, const std
             auto file_refs = find_removed_include_references(old, f, path, content, deleted);
             refs.insert(refs.end(), file_refs.begin(), file_refs.end());
         }
-        if (!refs.empty()) {
+        if (!structural_remove_warnings.empty() || !refs.empty()) {
             if (force) {
-                std::cout << "Warning: The following source files still include file(s) being removed "
-                             "(update them manually):\n";
-                for (const auto& r : refs) {
-                    std::cout << "  - " << r.source_path << ':' << r.line_number << ": "
-                              << r.directive << " -> " << r.removed_path << '\n';
+                if (!structural_remove_warnings.empty()) {
+                    std::cout << "Warning: Automatically cleaned up project dependencies on removed item(s):\n";
+                    for (const auto& w : structural_remove_warnings)
+                        std::cout << "  - " << w << '\n';
+                }
+                if (!refs.empty()) {
+                    std::cout << "Warning: The following source files still include file(s) being removed "
+                                 "(update them manually):\n";
+                    for (const auto& r : refs) {
+                        std::cout << "  - " << r.source_path << ':' << r.line_number << ": "
+                                  << r.directive << " -> " << r.removed_path << '\n';
+                    }
                 }
             } else if (!yes && !dry_run) {
-                std::cout << "Warning: The following source files still include file(s) being removed:\n";
-                for (const auto& r : refs) {
-                    std::cout << "  - " << r.source_path << ':' << r.line_number << ": "
-                              << r.directive << " -> " << r.removed_path << '\n';
+                if (!structural_remove_warnings.empty()) {
+                    std::cout << "Warning: Item(s) being removed are still referenced in project dependencies:\n";
+                    for (const auto& w : structural_remove_warnings)
+                        std::cout << "  - " << w << '\n';
+                }
+                if (!refs.empty()) {
+                    std::cout << "Warning: The following source files still include file(s) being removed:\n";
+                    for (const auto& r : refs) {
+                        std::cout << "  - " << r.source_path << ':' << r.line_number << ": "
+                                  << r.directive << " -> " << r.removed_path << '\n';
+                    }
                 }
                 for (const auto& [p, text] : changes)
                     if (!text) std::cout << "remove " << p << '\n';
-                if (!confirm("Force remove these files anyway (you will need to update those #include references manually)",
-                             false))
+                const std::string confirm_msg = (!structural_remove_warnings.empty() && !refs.empty())
+                    ? "Force remove anyway and clean up dependencies (update #include references manually)"
+                    : !structural_remove_warnings.empty()
+                        ? "Force remove anyway and automatically clean up these dependencies"
+                        : "Force remove these files anyway (you will need to update those #include references manually)";
+                if (!confirm(confirm_msg, false))
                     throw InputCancelled("Cancelled; project unchanged");
                 confirmed_remove = true;
-            } else {
+            } else if (!refs.empty()) {
                 throw CmintError(ErrorCode::Conflict, format_removed_include_references(refs));
             }
         }
     }
 
-    if (!moves.empty() || !old_class.empty()) {
+    if (!moves.empty() || !old_class.empty() || !macro_renames.empty() || !generated_include_renames.empty()) {
         for (const auto& f : old.at("files")) {
             const auto path = f.at("path").get<std::string>();
             if (changes.contains(path) && !changes.at(path).has_value()) continue;
@@ -1790,6 +2168,7 @@ StructurePlan prepare_structure(const fs::path& root, const Json& old, const std
                 : disk_original;
             const auto next_path = moves.contains(path) ? moves.at(path) : path;
             auto text = rewrite_includes(old, c, f, next_path, base_text, moves);
+            text = rewrite_generated_includes(text, generated_include_renames);
             for (const auto& cls : c.at("classes")) {
                 if (cls.at("header") != next_path || cls.at("template") == true) continue;
                 const auto previous =
@@ -1809,6 +2188,9 @@ StructurePlan prepare_structure(const fs::path& root, const Json& old, const std
                 }
                 changes[path] = std::nullopt;
             }
+            for (const auto& [old_m, new_m] : macro_renames) {
+                text = rename_identifier(text, old_m, new_m);
+            }
             if (!old_class.empty()) {
                 text = rename_identifier(text, old_class, new_class, false, protected_ns_prefixes, is_namespace_rename);
             }
@@ -1827,11 +2209,15 @@ StructurePlan prepare_structure(const fs::path& root, const Json& old, const std
                 synth_file["path"] = from;
                 text = rewrite_includes(old, c, synth_file, to, text, moves);
             }
+            text = rewrite_generated_includes(text, generated_include_renames);
             const auto old_guard = source_guard(from), new_guard = source_guard(to);
             text = rename_identifier(text, old_guard, new_guard);
             const auto comment = "#endif // " + old_guard;
             const auto pos = text.find(comment);
             if (pos != std::string::npos) text.replace(pos, comment.size(), "#endif // " + new_guard);
+            for (const auto& [old_m, new_m] : macro_renames) {
+                text = rename_identifier(text, old_m, new_m);
+            }
             if (!old_class.empty()) {
                 text = rename_identifier(text, old_class, new_class, false, protected_ns_prefixes, is_namespace_rename);
             }

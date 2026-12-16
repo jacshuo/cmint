@@ -83,6 +83,8 @@ JsonErrorInfo classify_error_message(const std::string& message) {
         return {"CONFLICT", "Wait for any active cmint process to finish, or remove .cmint/lock if stale."};
     if (has("source still includes a file being removed"))
         return {"CONFLICT", "Update the referencing #include directives, or re-run with --force to remove anyway."};
+    if (has("still linked by") || has("still has test") || has("still depended on by kit"))
+        return {"CONFLICT", "Unlink or remove dependents first, or re-run with --force to clean them up automatically."};
     if (has("already exists") || has("refusing to overwrite") || has("must be new or empty") ||
         has("changed during this operation") || has("collision"))
         return {"CONFLICT", "Use a different name/path, or inspect current state with 'cmint status --json'."};
@@ -184,7 +186,8 @@ struct VendorOptions {
 };
 
 struct StructureOptions {
-    std::string directory{"."}, name, renamed, target, kit, visibility, type, links, name_space, depends, scope;
+    std::string directory{"."}, name, renamed, target, kit, visibility, type, links, add_link, remove_link;
+    std::string name_space, include_prefix, export_macro, depends, scope;
     std::vector<std::string> names;
     std::string defines, add_define, remove_define, define_scope, system_libs, warnings_as_errors;
     std::string pch, unity_build, gui, exceptions, rtti, compile_options, link_options;
@@ -898,7 +901,7 @@ int dispatch(int argc, char** argv) {
                 cmd->add_flag("--dry-run", options->dry_run, "Preview the complete file transaction");
                 if (action == "remove")
                     cmd->add_flag("--force", options->force,
-                                  "Remove even if other source files still #include the removed file(s)");
+                                  "Force removal: auto-unlink dependent targets/kits, remove dependent tests, and bypass #include checks");
                 cmd->add_flag("--json", options->json, "Print structured JSON summary (for scripts/agents)");
             }
             if (action == "add" || action == "edit") {
@@ -908,6 +911,16 @@ int dispatch(int argc, char** argv) {
                     cmd->add_option("--type", options->type, "STATIC, SHARED, INTERFACE (header-only) or EXECUTABLE")
                         ->check(CLI::IsMember({"STATIC", "SHARED", "INTERFACE", "EXECUTABLE"}));
                     cmd->add_option("--links", options->links, "Comma-separated project/third-party library targets; '-' clears");
+                    if (action == "edit") {
+                        cmd->add_option("--add-link", options->add_link,
+                                        "Add library link(s) without replacing others (e.g. my_lib,fmt::fmt)");
+                        cmd->add_option("--remove-link", options->remove_link,
+                                        "Remove library link(s) by target name (e.g. app_core)");
+                    }
+                    cmd->add_option("--include-prefix", options->include_prefix,
+                                    "Public include prefix under include/ (default: derived from --namespace, e.g. app/net)");
+                    cmd->add_option("--export-macro", options->export_macro,
+                                    "Symbol export macro name for libraries (default: derived from include prefix, e.g. APP_NET_EXPORT)");
                     cmd->add_option("--defines", options->defines,
                                     "Replace all compile macros (supports win:/macos:/linux:/unix:, debug:/release:, PUBLIC:/PRIVATE:, \"str\"); '-' clears");
                     if (action == "edit") {
@@ -993,6 +1006,8 @@ int dispatch(int argc, char** argv) {
                 for (const auto& pair : std::vector<std::pair<std::string, std::string>>{
                     {"name", options->renamed}, {"target", options->target}, {"kit", options->kit},
                     {"visibility", options->visibility}, {"type", options->type}, {"links", options->links},
+                    {"addLink", options->add_link}, {"removeLink", options->remove_link},
+                    {"includePrefix", options->include_prefix}, {"exportMacro", options->export_macro},
                     {"defines", options->defines}, {"addDefine", options->add_define},
                     {"removeDefine", options->remove_define}, {"defineScope", options->define_scope},
                     {"systemLibs", options->system_libs}, {"warningsAsErrors", options->warnings_as_errors},

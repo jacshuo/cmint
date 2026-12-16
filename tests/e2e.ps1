@@ -272,12 +272,18 @@ try {
     $null = Invoke-Check @('remove', 'class', 'E2eC1', 'E2eC2', '-C', $project, '--yes')
     $null = Invoke-Check @('remove', 'kit', 'e2e_k1', 'e2e_k2', '-C', $project, '--yes')
     $null = Invoke-Check @('add', 'target', 'e2e_t1', 'e2e_t2', '-C', $project, '--type', 'STATIC', '--yes')
-    $null = Invoke-Check @('edit', 'target', 'e2e_t2', '-C', $project, '--links', 'e2e_t1', '--yes')
-    $null = Invoke-Check @('add', 'test', 'e2e_u1', 'e2e_u2', '-C', $project, '--target', 'e2e_t1', '--type', 'unit', '--yes')
-    $null = Invoke-Check @('remove', 'test', 'e2e_u1', 'e2e_u2', '-C', $project, '--yes')
-    $null = Invoke-Check @('remove', 'target', 'e2e_t1', 'e2e_t2', '-C', $project, '--yes')
-    Assert ((-not (Test-Path -LiteralPath (Join-Path $project 'libraries\e2e_t1\src\library.cpp'))) -and
-            (-not (Test-Path -LiteralPath (Join-Path $project 'libraries\e2e_t2\src\library.cpp')))) 'Batch target/test cleanup left files'
+    $null = Invoke-Check @('edit', 'target', 'e2e_t2', '-C', $project, '--add-link', 'e2e_t1')
+    $null = Invoke-Check @('edit', 'target', 'e2e_t2', '-C', $project, '--remove-link', 'e2e_t1')
+    $null = Invoke-Check @('edit', 'target', 'e2e_t2', '-C', $project, '--add-link', 'e2e_t1', '--yes')
+    $null = Invoke-Check @('edit', 'target', 'e2e_t1', '-C', $project, '--name', 'e2e_t1_ren', '--namespace', 'sample::e2e_t1_ren', '--yes')
+    Assert ((Test-Path -LiteralPath (Join-Path $project 'libraries\e2e_t1_ren\include\sample\e2e_t1_ren\library.hpp')) -and
+            (-not (Test-Path -LiteralPath (Join-Path $project 'libraries\e2e_t1')))) 'Target rename did not relocate root/includePrefix cleanly'
+    $null = Invoke-Check @('add', 'test', 'e2e_u1', '-C', $project, '--target', 'e2e_t1_ren', '--type', 'unit', '--yes')
+    $null = Invoke-Check @('remove', 'target', 'e2e_t1_ren', '-C', $project, '--force', '--yes')
+    Assert ((-not (Test-Path -LiteralPath (Join-Path $project 'libraries\e2e_t1_ren'))) -and
+            (-not (Test-Path -LiteralPath (Join-Path $project 'tests\e2e_u1')))) 'Force remove target left files or failed to unlink'
+    $null = Invoke-Check @('remove', 'target', 'e2e_t2', '-C', $project, '--yes')
+    Assert (-not (Test-Path -LiteralPath (Join-Path $project 'libraries\e2e_t2\src\library.cpp'))) 'Batch target/test cleanup left files'
     $pickerProject = Join-Path $work 'interactive selections'
     $null = Invoke-Check @('new', $pickerProject, '--name', 'browse', '--yes', '--no-local')
     foreach ($index in 1..14) {

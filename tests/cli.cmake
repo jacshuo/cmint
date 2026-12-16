@@ -729,12 +729,34 @@ if(NOT EXISTS "${default_dump_work}/explicit.txt")
     message(FATAL_ERROR "tree -o did not create output file")
 endif()
 
-# A rejected removal can select a different item without committing the rejected plan.
-interact(success "/pick14\n1\ny\n" remove target linkbase -C "${project}")
-if(NOT cli_output MATCHES "still linked" OR NOT EXISTS "${project}/libraries/linkbase/src/library.cpp" OR
-   EXISTS "${project}/libraries/pick14/src/library.cpp")
+# Interactive force-removal of a linked target (cancel on 'n', confirm & auto-unlink on 'y'),
+# partial CLI flag editing without extra prompts, and rejected removal retry.
+interact("Cancelled" "n\n" remove target linkbase -C "${project}")
+if(NOT EXISTS "${project}/libraries/linkbase/src/library.cpp")
+    message(FATAL_ERROR "Declining interactive force-removal deleted linkbase")
+endif()
+interact(success "y\n" remove target linkbase -C "${project}")
+if(EXISTS "${project}/libraries/linkbase/src/library.cpp")
+    message(FATAL_ERROR "Confirming interactive force-removal did not delete linkbase")
+endif()
+# Partial CLI edit flags (--remove-link / --add-link / --links) apply directly without prompting for Target name.
+run_cli(success edit target demo -C "${project}" --remove-link demo_core)
+if(cli_output MATCHES "Target name")
+    message(FATAL_ERROR "Partial edit target --remove-link unexpectedly prompted for Target name")
+endif()
+run_cli(success edit target demo -C "${project}" --add-link demo_core)
+run_cli(success edit target pick14 -C "${project}" --add-link pick12)
+run_cli(success remove target pick12 -C "${project}" --force --yes --json)
+if(EXISTS "${project}/libraries/pick12/src/library.cpp")
+    message(FATAL_ERROR "remove target --force --yes --json did not delete linked target pick12")
+endif()
+# A rejected removal (e.g. removing a class's file via 'remove file') retries selection without committing.
+interact(success "/page25\n1\ny\n" remove file apps/demo/src/runner.cpp -C "${project}")
+if(NOT cli_output MATCHES "Use remove class" OR NOT EXISTS "${project}/apps/demo/src/runner.cpp" OR
+   EXISTS "${project}/apps/demo/src/page25.cpp")
     message(FATAL_ERROR "Removal retry did not discard the failed plan")
 endif()
+run_cli(success remove target pick14 -C "${project}" --yes)
 file(READ "${project}/.cmint/state.json" before_cancel)
 interact("Cancelled" "q\n" edit target demo_core -C "${project}" --name demo_core
     --namespace demo --type STATIC --links demo)

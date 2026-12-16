@@ -517,6 +517,16 @@ void save_project(const fs::path& destination, const Json& input, const Json& lo
         throw CmintError(ErrorCode::IoError, "Update failed: " + std::string(error.what()) + failures);
     }
     committed = true;
+    for (const auto& name : commit_order) {
+        if (changes.at(name).has_value()) continue;
+        std::error_code ec;
+        auto parent = checked_path(root, name).parent_path();
+        while (!parent.empty() && parent != root && fs::is_directory(parent, ec) && !ec &&
+               fs::is_empty(parent, ec) && !ec) {
+            if (!fs::remove(parent, ec) || ec) break;
+            parent = parent.parent_path();
+        }
+    }
     std::cout << (changes.empty() ? "Already up to date.\n" : "Project saved: " + root.string() + "\n");
     if (overwritten) std::cerr << "Warning: manually changed/missing managed files were overwritten or regenerated.\n";
 }

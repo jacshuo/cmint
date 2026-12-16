@@ -286,6 +286,9 @@ cmint edit target network --pch "<vector>,<string>" --unity-build true --excepti
 cmint edit target network --compile-options "clang:-Wno-unused-parameter,msvc:/wd4100" --link-options "unix:-Wl,--as-needed" --yes
 cmint edit target app --gui true --assets "assets,configs/app.json:configs/app.json" --yes
 cmint edit target app --add-asset "shaders:shaders" --remove-asset "configs/app.json" --yes
+cmint edit target app --remove-link demo_core --add-link network --yes
+cmint edit target demo_core --name engine --namespace engine --yes   # Renames target, links, namespace, include/<ns>/, EXPORT/VERSION macros & include guards
+cmint remove target engine --force --yes                             # Force remove target and auto-unlink dependent targets/kits/tests
 
 # Kits (public/internal modules inside a target) & Classes (including split .tpp templates & conversions)
 cmint add kit http --target network --visibility public --yes

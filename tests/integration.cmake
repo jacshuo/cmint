@@ -69,7 +69,7 @@ foreach(layout app layered library)
         execute_checked("${CLI}" edit test network-check -C "${project}" --name network-tests --yes)
         execute_checked("${CLI}" edit target demo -C "${project}" --links demo_core,network --yes)
         file(WRITE "${project}/apps/demo/src/main.cpp"
-            "#include <demo/net/transport/http_request.hpp>\n#include <demo/net/transport/cache.hpp>\n#include <demo/net/session/session.hpp>\n#include \"worker.hpp\"\nint main() { demo::network::transport::HttpRequest request; demo::network::transport::Cache<int> cache; demo::network::session::Session session; demo::Worker worker; return 0; }\n")
+            "#include <demo/network/transport/http_request.hpp>\n#include <demo/network/transport/cache.hpp>\n#include <demo/network/session/session.hpp>\n#include \"worker.hpp\"\nint main() { demo::network::transport::HttpRequest request; demo::network::transport::Cache<int> cache; demo::network::session::Session session; demo::Worker worker; return 0; }\n")
         execute_checked("${CLI}" edit file "src/library.cpp" -C "${project}" --name src/greeting.cpp --yes)
         execute_checked("${CLI}" edit file "include/demo/library.hpp" -C "${project}" --name include/demo/greeting.hpp --yes)
         execute_checked("${CLI}" edit file "src/internal/message.hpp" -C "${project}" --name src/internal/text.hpp --yes)

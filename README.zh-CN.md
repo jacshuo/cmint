@@ -421,7 +421,9 @@ cmint edit target network --pch "<vector>,<string>" --unity-build true --excepti
 cmint edit target network --compile-options "clang:-Wno-unused-parameter,msvc:/wd4100" --link-options "unix:-Wl,--as-needed" --yes
 cmint edit target cli --gui true --assets "assets,configs/app.json:configs/app.json" --yes                     # Windows GUI 无黑框 + 运行期资源拷贝与打包
 cmint edit target cli --add-asset "shaders:shaders" --remove-asset "configs/app.json" --yes
-cmint edit target network --name transport --yes                               # 改名并自动更新所有引用它的 target
+cmint edit target cli --remove-link demo_core --add-link transport --yes       # 单独增删 target 依赖链接，无需重输完整 --links
+cmint edit target network --name transport --namespace demo::transport --yes   # 改名并同步重命名引用、命名空间、include/<前缀>/、EXPORT/VERSION 宏与 include guard
+cmint remove target demo_core --force --yes                                    # 强制删除 target 并自动解除所有依赖它的 target/kit 链接与关联测试
 
 # 2. 管理 kit（target 内的模块，支持普通模块与持久化 --template 纯头文件模块）
 cmint add kit http --target network --visibility public --yes

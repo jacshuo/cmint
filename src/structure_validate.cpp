@@ -234,7 +234,11 @@ void initialize_tests(Json& c) {
         const auto ns = c.at("namespace").get<std::string>();
         const auto core = std::find_if(c.at("targets").begin(), c.at("targets").end(),
             [](const Json& t) { return t.at("root") == "" && t.at("kind") != "EXECUTABLE"; });
-        require(core != c.at("targets").end(), "The initial core smoke test requires the primary library");
+        if (core == c.at("targets").end()) {
+            for (const auto& app : c.at("apps"))
+                c["testCases"].push_back(test_case(app.get<std::string>() + "_smoke", app));
+            return;
+        }
         const auto owner = core->at("name").get<std::string>();
         auto runner = make_target(ns + "_tests", "EXECUTABLE", ns, "tests/smoke", Json::array({owner}));
         runner["test"] = true;
@@ -605,7 +609,8 @@ void validate_structure(const Json& c) {
     std::sort(expected_apps.begin(), expected_apps.end());
     std::sort(actual_apps.begin(), actual_apps.end());
     require(expected_apps == actual_apps, "Executable list does not match the target registry");
-    require(c.contains("testCases") || c.at("tests") == false || c.at("layout") == "app" || primary_library,
+    require(c.contains("testCases") || c.at("tests") == false || c.at("layout") == "app" ||
+                primary_library || !c.at("targets").empty(),
             "The initial core smoke test requires the primary library");
     validate_vendors(c);
 

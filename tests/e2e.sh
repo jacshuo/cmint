@@ -524,11 +524,20 @@ invoke_check -- add class E2eC1 E2eC2 -C "$PROJECT" --kit e2e_k1 --yes
 invoke_check -- remove class E2eC1 E2eC2 -C "$PROJECT" --yes
 invoke_check -- remove kit e2e_k1 e2e_k2 -C "$PROJECT" --yes
 invoke_check -- add target e2e_t1 e2e_t2 -C "$PROJECT" --type STATIC --yes
-invoke_check -- edit target e2e_t2 -C "$PROJECT" --links e2e_t1 --yes
-invoke_check -- add test e2e_u1 e2e_u2 -C "$PROJECT" --target e2e_t1 --type unit --yes
-invoke_check -- remove test e2e_u1 e2e_u2 -C "$PROJECT" --yes
-invoke_check -- remove target e2e_t1 e2e_t2 -C "$PROJECT" --yes
-[[ ! -f "$PROJECT/libraries/e2e_t1/src/library.cpp" && ! -f "$PROJECT/libraries/e2e_t2/src/library.cpp" ]] && assert_true 1 "batch target/test lifecycle" || assert_true 0 "Batch target/test cleanup left files"
+invoke_check -- edit target e2e_t2 -C "$PROJECT" --add-link e2e_t1
+invoke_check -- edit target e2e_t2 -C "$PROJECT" --remove-link e2e_t1
+invoke_check -- edit target e2e_t2 -C "$PROJECT" --add-link e2e_t1 --yes
+invoke_check -- edit target e2e_t1 -C "$PROJECT" --name e2e_t1_ren --namespace sample::e2e_t1_ren --yes
+[[ -f "$PROJECT/libraries/e2e_t1_ren/include/sample/e2e_t1_ren/library.hpp" && ! -d "$PROJECT/libraries/e2e_t1" ]] \
+    && assert_true 1 "target rename relocated root and includePrefix" \
+    || assert_true 0 "Target rename did not relocate root/includePrefix cleanly"
+invoke_check -- add test e2e_u1 -C "$PROJECT" --target e2e_t1_ren --type unit --yes
+invoke_check -- remove target e2e_t1_ren -C "$PROJECT" --force --yes
+[[ ! -d "$PROJECT/libraries/e2e_t1_ren" && ! -d "$PROJECT/tests/e2e_u1" ]] \
+    && assert_true 1 "force remove target unlinked dependents and tests" \
+    || assert_true 0 "Force remove target left files or failed to unlink"
+invoke_check -- remove target e2e_t2 -C "$PROJECT" --yes
+[[ ! -f "$PROJECT/libraries/e2e_t2/src/library.cpp" ]] && assert_true 1 "batch target/test lifecycle" || assert_true 0 "Batch target/test cleanup left files"
 
 # 4. Interactive paging & recovery across targets, kits, classes, files.
 PICKER_PROJECT="$WORK/interactive selections"

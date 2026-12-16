@@ -975,7 +975,7 @@ void regression_hardening(const fs::path& root) {
     structure_command(root, "add", "kit", "pubkit", {{"target", "reg_core"}, {"visibility", "public"}}, true, false);
     fs::create_directories(root / "src/pubkit");
     write(root / "src/pubkit/extra.cpp", "int pubkit_extra() { return 7; }\n");
-    write(root / "include/reg/stray.cpp", "int stray() { return 0; }\n");
+    write(root / "include/core_ns/stray.cpp", "int stray() { return 0; }\n");
     {
         std::ostringstream json_out;
         auto* old_buf = std::cout.rdbuf(json_out.rdbuf());
@@ -985,7 +985,7 @@ void regression_hardening(const fs::path& root) {
         check(sync_payload.at("ok") == true && sync_payload.at("synced") == true,
               "status --sync --json did not return valid ok payload");
     }
-    fs::remove(root / "include/reg/stray.cpp");
+    fs::remove(root / "include/core_ns/stray.cpp");
     const auto after_sync = project_config(root);
     check(std::any_of(after_sync.at("files").begin(), after_sync.at("files").end(),
                       [](const Json& f) {
@@ -993,7 +993,7 @@ void regression_hardening(const fs::path& root) {
                                  f.at("visibility") == "public" && f.at("kit") == "pubkit";
                       }) &&
               std::none_of(after_sync.at("files").begin(), after_sync.at("files").end(),
-                           [](const Json& f) { return f.at("path") == "include/reg/stray.cpp"; }),
+                           [](const Json& f) { return f.at("path") == "include/core_ns/stray.cpp"; }),
           "status --sync public kit .cpp or stray include/*.cpp handling failed");
 
     // 7. Vendor multi-archive STATIC + RELEASE-first IMPORTED_CONFIGURATIONS, versioned .so.1 SHARED,
@@ -1061,6 +1061,109 @@ void regression_hardening(const fs::path& root) {
 #endif
     fs::remove_all(ext_dir);
 }
+
+void force_remove_and_target_rename(const fs::path& root) {
+    // 1. Renaming xxxx_core + namespace updates target links, public header dir, #includes,
+    //    generated export/version includes, EXPORT/VERSION macros, and CMINT_* include guards.
+    const auto rename_proj = root / "rename-core";
+    auto cfg = default_config("cpplearn");
+    cfg["tests"] = true;
+    save_project(rename_proj, cfg, Json::object(), true, false);
+    const auto lib_hdr_orig = read_text(rename_proj / "include/cpplearn/library.hxx");
+    write(rename_proj / "include/cpplearn/library.hxx",
+          "#include <cpplearn/version.hxx>\n" + lib_hdr_orig +
+          "\ninline int ver_probe() { return CPPLEARN_VERSION_MAJOR; }\n");
+    structure_command(rename_proj, "add", "kit", "utils",
+                      {{"target", "cpplearn_core"}, {"visibility", "public"}}, true, false);
+    structure_command(rename_proj, "add", "class", "Widget", {{"kit", "utils"}}, true, false);
+
+    structure_command(rename_proj, "edit", "target", "cpplearn_core",
+                      {{"name", "engine"}, {"namespace", "engine"}}, true, false);
+
+    check(!fs::exists(rename_proj / "include/cpplearn") &&
+              fs::exists(rename_proj / "include/engine/library.hxx") &&
+              fs::exists(rename_proj / "include/engine/utils/widget.hxx"),
+          "Target namespace rename must move public headers and prune old empty include directory");
+    const auto moved_hdr = read_text(rename_proj / "include/engine/library.hxx");
+    check(moved_hdr.find("CMINT_INCLUDE_ENGINE_LIBRARY_HXX_INCLUDED") != std::string::npos &&
+              moved_hdr.find("CMINT_INCLUDE_CPPLEARN_LIBRARY_HXX_INCLUDED") == std::string::npos &&
+              moved_hdr.find("#include <engine/export.hxx>") != std::string::npos &&
+              moved_hdr.find("#include <engine/version.hxx>") != std::string::npos &&
+              moved_hdr.find("ENGINE_EXPORT") != std::string::npos &&
+              moved_hdr.find("ENGINE_VERSION_MAJOR") != std::string::npos &&
+              moved_hdr.find("namespace engine") != std::string::npos,
+          "Renamed core header must update include guard, export/version includes, macros, and namespace:\n" + moved_hdr);
+    const auto moved_cls_hdr = read_text(rename_proj / "include/engine/utils/widget.hxx");
+    check(moved_cls_hdr.find("#include <engine/export.hxx>") != std::string::npos &&
+              moved_cls_hdr.find("class ENGINE_EXPORT Widget") != std::string::npos &&
+              moved_cls_hdr.find("namespace engine::utils") != std::string::npos &&
+              moved_cls_hdr.find("CMINT_INCLUDE_ENGINE_UTILS_WIDGET_HXX_INCLUDED") != std::string::npos,
+          "Renamed core kit class header must update export macro, namespace, and include guard:\n" + moved_cls_hdr);
+    const auto smoke_after = read_text(rename_proj / "tests/smoke.cxx");
+    check(smoke_after.find("#include <engine/library.hxx>") != std::string::npos &&
+              smoke_after.find("engine::greeting()") != std::string::npos,
+          "Smoke test must rewrite #include and namespace qualification after core rename:\n" + smoke_after);
+
+    // 2. --remove-link / --add-link and cross-target kit dependency auto-pruning.
+    structure_command(rename_proj, "add", "kit", "appkit",
+                      {{"target", "cpplearn"}, {"depends", "utils"}}, true, false);
+    structure_command(rename_proj, "edit", "target", "cpplearn",
+                      {{"removeLink", "engine"}}, true, false);
+    {
+        const auto cur = project_config(rename_proj);
+        check(cur.at("targets").at(1).at("links").empty(),
+              "--remove-link must unlink engine from cpplearn");
+        for (const auto& k : cur.at("kits")) {
+            if (k.at("name") == "appkit")
+                check(k.at("depends").empty(), "--remove-link must prune cross-target kit depends");
+        }
+    }
+    rejects([&] {
+        structure_command(rename_proj, "edit", "target", "cpplearn",
+                          {{"removeLink", "engine"}}, true, false);
+    }, "Link not found");
+    structure_command(rename_proj, "edit", "target", "cpplearn",
+                      {{"addLink", "engine"}}, true, false);
+    structure_command(rename_proj, "edit", "kit", "appkit",
+                      {{"depends", "utils"}}, true, false);
+
+    // 3. Force-removing a depended-on kit auto-unlinks dependent kits.
+    rejects([&] {
+        structure_command(rename_proj, "remove", "kit", "utils", Json::object(), true, false);
+    }, "Unknown kit dependency");
+    structure_command(rename_proj, "remove", "kit", "utils", {{"force", true}}, true, false);
+    check(!fs::exists(rename_proj / "include/engine/utils/widget.hxx"),
+          "remove kit --force must delete kit files and unlink dependent kits");
+
+    // 4. Force-removing engine (the core library) auto-unlinks cpplearn AND removes dependent smoke test.
+    rejects([&] {
+        structure_command(rename_proj, "remove", "target", "engine", Json::object(), true, false);
+    }, "still has test");
+    structure_command(rename_proj, "remove", "target", "engine", {{"force", true}}, true, false);
+    {
+        const auto cur = project_config(rename_proj);
+        check(cur.at("targets").size() == 1 &&
+                  cur.at("targets").at(0).at("name") == "cpplearn" &&
+                  cur.at("targets").at(0).at("links").empty() &&
+                  cur.at("testCases").empty() &&
+                  !fs::exists(rename_proj / "include/engine/library.hxx") &&
+                  !fs::exists(rename_proj / "src/library.cxx") &&
+                  !fs::exists(rename_proj / "tests/smoke.cxx"),
+              "remove target --force must remove core library, unlink exe, and remove dependent smoke test");
+    }
+
+    // 5. Removing core library on a project with tests=false still allows enabling tests later.
+    const auto no_test_proj = root / "no-test-core-removed";
+    save_project(no_test_proj, default_config("plain"), Json::object(), true, false);
+    structure_command(no_test_proj, "remove", "target", "plain_core", {{"force", true}}, true, false);
+    auto after_rm = project_config(no_test_proj);
+    after_rm["tests"] = true;
+    reconcile_structure(after_rm);
+    validate_config(after_rm);
+    check(after_rm.at("testCases").size() == 1 &&
+              after_rm.at("testCases").at(0).at("target") == "plain",
+          "Enabling tests after removing primary core library must fall back to executable smoke test");
+}
 }
 
 int main() {
@@ -1076,6 +1179,7 @@ int main() {
         ergonomics_and_toolchain(root / "ergonomics");
         path_probing(root / "path-probing");
         regression_hardening(root / "regressions");
+        force_remove_and_target_rename(root / "force-and-rename");
         fs::remove_all(root);
         std::cout << "All cmint tests passed\n";
         return 0;
