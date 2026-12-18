@@ -260,22 +260,19 @@ ProcessResult run(const std::vector<std::string>& arguments, const fs::path& cwd
         throw CmintError(ErrorCode::IoError, "SetHandleInformation failed");
     }
 
+    HANDLE nul_in = CreateFileW(L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                &security, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+
     STARTUPINFOEXW startup_ex{};
-    startup_ex.StartupInfo.cb = sizeof(STARTUPINFOEXW);
+    startup_ex.StartupInfo.cb = sizeof(STARTUPINFOW);
     startup_ex.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
     startup_ex.StartupInfo.hStdOutput = writer;
     startup_ex.StartupInfo.hStdError = writer;
-    HANDLE stdin_handle = GetStdHandle(STD_INPUT_HANDLE);
-    startup_ex.StartupInfo.hStdInput = stdin_handle;
+    startup_ex.StartupInfo.hStdInput = (nul_in != INVALID_HANDLE_VALUE) ? nul_in : nullptr;
 
     std::vector<HANDLE> inherit_handles{writer};
-    if (stdin_handle != nullptr && stdin_handle != INVALID_HANDLE_VALUE && stdin_handle != writer) {
-        DWORD hflags = 0;
-        if (GetHandleInformation(stdin_handle, &hflags) && (hflags & HANDLE_FLAG_INHERIT)) {
-            inherit_handles.push_back(stdin_handle);
-        } else {
-            startup_ex.StartupInfo.hStdInput = nullptr;
-        }
+    if (nul_in != INVALID_HANDLE_VALUE && nul_in != nullptr) {
+        inherit_handles.push_back(nul_in);
     }
 
     std::vector<unsigned char> attr_storage;
@@ -297,6 +294,7 @@ ProcessResult run(const std::vector<std::string>& arguments, const fs::path& cwd
             if (UpdateProcThreadAttribute(attr_list, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
                                           inherit_handles.data(),
                                           inherit_handles.size() * sizeof(HANDLE), nullptr, nullptr)) {
+                startup_ex.StartupInfo.cb = sizeof(STARTUPINFOEXW);
                 startup_ex.lpAttributeList = attr_list;
                 creation_flags |= EXTENDED_STARTUPINFO_PRESENT;
             }
@@ -314,6 +312,7 @@ ProcessResult run(const std::vector<std::string>& arguments, const fs::path& cwd
         &startup_ex.StartupInfo, &process);
     const auto error = GetLastError();
     CloseHandle(writer);
+    if (nul_in != INVALID_HANDLE_VALUE && nul_in != nullptr) CloseHandle(nul_in);
     if (!started) {
         CloseHandle(reader);
         throw CmintError(ErrorCode::ToolFailed, "Cannot launch " + arguments.front() +

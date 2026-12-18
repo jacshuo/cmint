@@ -8,7 +8,10 @@
 #include <regex>
 #include <string>
 #include <vector>
-#ifndef _WIN32
+#ifdef _WIN32
+#define NOMINMAX
+#include <windows.h>
+#else
 #include <unistd.h>
 #endif
 
@@ -70,8 +73,18 @@ bool check_dir_writable(const fs::path& dir) {
     }
     if (probe.empty() || !fs::is_directory(probe, ec)) return false;
 #ifdef _WIN32
-    const DWORD attrs = GetFileAttributesW(probe.c_str());
-    return attrs != INVALID_FILE_ATTRIBUTES && !(attrs & FILE_ATTRIBUTE_READONLY);
+    const auto probe_file = probe / (".cmint-write-test-" +
+                                     std::to_string(GetCurrentProcessId()) + "-" +
+                                     std::to_string(GetTickCount64()));
+    HANDLE h = CreateFileW(probe_file.c_str(), GENERIC_WRITE,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           nullptr, CREATE_NEW,
+                           FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE, nullptr);
+    if (h == INVALID_HANDLE_VALUE) {
+        return GetLastError() == ERROR_FILE_EXISTS;
+    }
+    CloseHandle(h);
+    return true;
 #else
     return ::access(probe.c_str(), W_OK | X_OK) == 0;
 #endif

@@ -205,7 +205,7 @@ Json select_local(const std::vector<Toolchain>& tools, const std::string& id) {
         }
         // Switch console output pipe to UTF-8 so non-ASCII PATH/INCLUDE/LIB entries serialize safely.
         auto result = run({environment("ComSpec").empty() ? "cmd.exe" : environment("ComSpec"),
-            "/d", "/s", "/c", "chcp 65001>nul && call \"" + selected->setup + "\"" + options + " >nul && set"});
+            "/d", "/s", "/c", "(chcp 65001>nul 2>nul || ver>nul) && call \"" + selected->setup + "\"" + options + " >nul && set"});
         if (result.code != 0)
             throw CmintError(ErrorCode::ToolFailed, "VS environment setup failed:\n" + result.output);
         for (const auto& line : split(result.output, '\n')) {

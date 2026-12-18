@@ -222,16 +222,19 @@ function Install-Cmint {
         [void][System.IO.Directory]::CreateDirectory($installDir)
         $binaryDest = Join-Path $installDir 'cmint.exe'
 
-        # Clean up any unlocked backups from a previous self-upgrade without setting $? = $false.
+        # Clean up any unlocked backups or stale staged executables from a previous self-upgrade without setting $? = $false.
         try {
             foreach ($oldFile in [System.IO.Directory]::GetFiles($installDir, 'cmint.exe.old*')) {
                 try { [System.IO.File]::Delete($oldFile) } catch {}
             }
+            foreach ($oldStaged in [System.IO.Directory]::GetFiles($installDir, 'cmint.new.*.exe')) {
+                try { [System.IO.File]::Delete($oldStaged) } catch {}
+            }
         } catch {}
 
-        # Stage in the same directory so file move stays on the same volume.
+        # Stage in the same directory so file move stays on the same volume, keeping the .exe suffix so execution succeeds.
         # Windows blocks overwriting a running executable, but allows renaming it.
-        $staging = Join-Path $installDir ("cmint.exe.new." + [System.Guid]::NewGuid().ToString('N'))
+        $staging = Join-Path $installDir ("cmint.new." + [System.Guid]::NewGuid().ToString('N') + ".exe")
         [System.IO.File]::Copy($binarySource, $staging, $true)
         $global:LASTEXITCODE = 0
         $stagedVer = (& $staging --version 2>&1 | Out-String).Trim()
