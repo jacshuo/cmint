@@ -103,7 +103,9 @@ void exercise(const fs::path& root) {
     auto generated = render_shared(config);
     auto manifest = Json::parse(generated.at("vcpkg.json"));
     check(manifest.at("dependencies").at(0).at("name") == "fmt", "Manifest port");
-    check(generated.at(".cmint/cmake/Dependencies.cmake").find("fmt::fmt") != std::string::npos, "CMake link mapping");
+    check(generated.at(".cmint/cmake/Dependencies.cmake").find("find_package(fmt CONFIG REQUIRED)") != std::string::npos &&
+              generated.at(".cmint/cmake/targets/hello_world_core.cmake").find("fmt::fmt") != std::string::npos,
+          "CMake link mapping");
     config["dependencies"].push_back(dependency("zlib", "ZLIB", "ZLIB::ZLIB", "PUBLIC", "MODULE"));
     generated = render_shared(config);
     check(generated.at(".cmint/cmake/Dependencies.cmake").find("find_package(ZLIB MODULE REQUIRED)") != std::string::npos,
@@ -1435,6 +1437,96 @@ void batch2_audit_regressions(const fs::path& root) {
 #endif
     fs::remove_all(ext);
 }
+
+void batch3_audit_regressions(const fs::path& root) {
+    fs::create_directories(root);
+
+    // 1. Failed creation cleans up .cmint/ and empty directories so retry succeeds cleanly.
+    const auto retry_dir = root / "retry-create";
+    {
+        auto bad_cfg = default_config("b3retry");
+        rejects([&] {
+            save_project(retry_dir, bad_cfg, Json::object(), true, false, {{"bad/path.cpp", "int x;"}});
+        }, "Source operation cannot modify");
+        check(!fs::exists(retry_dir),
+              "Failed save_project(..., creating=true) must remove newly created root & .cmint dirs");
+        save_project(retry_dir, bad_cfg, Json::object(), true, false);
+        check(fs::exists(retry_dir / ".cmint/state.json"),
+              "Retry save_project after failed creation must succeed");
+    }
+
+    const auto proj = root / "b3app";
+    auto cfg = default_config("b3app");
+    cfg["tests"] = true;
+    save_project(proj, cfg, Json::object(), true, false);
+
+    // 2. Dependencies.cmake no longer emits unused dead cmint_dependencies helper.
+    const auto deps_cmake = read_text(proj / ".cmint/cmake/Dependencies.cmake");
+    check(deps_cmake.find("cmint_dependencies") == std::string::npos,
+          "Dependencies.cmake should not emit unused cmint_dependencies function:\n" + deps_cmake);
+
+    // 3. Namespace rename preserves obj.b3app and ptr->b3app member accesses.
+    const auto lib_cxx = proj / "src/library.cxx";
+    write(lib_cxx,
+          "#include <b3app/library.hxx>\n"
+          "struct Holder { int b3app; };\n"
+          "namespace b3app { int probe() { Holder h{1}; Holder* p = &h; return h.b3app + p->b3app + static_cast<int>(b3app::greeting().size()); } }\n");
+    structure_command(proj, "edit", "target", "b3app_core", {{"namespace", "corens"}}, true, false);
+    const auto updated_cxx = read_text(lib_cxx);
+    check(updated_cxx.find("namespace corens") != std::string::npos &&
+              updated_cxx.find("corens::greeting()") != std::string::npos &&
+              updated_cxx.find("h.b3app") != std::string::npos &&
+              updated_cxx.find("p->b3app") != std::string::npos,
+          "Namespace rename must rewrite qualifiers while preserving member accesses:\n" + updated_cxx);
+
+    // 4. change_class_export works on struct with a preceding forward declaration.
+    structure_command(proj, "add", "kit", "net", {{"target", "b3app_core"}, {"visibility", "internal"}}, true, false);
+    structure_command(proj, "add", "class", "Packet", {{"kit", "net"}}, true, false);
+    const auto pkt_hdr = proj / "src/internal/net/packet.hxx";
+    write(pkt_hdr,
+          "#pragma once\n"
+          "// comment before define\n"
+          "namespace corens::net {\n"
+          "struct Packet;\n"
+          "struct Packet {\n"
+          "    int id{};\n"
+          "};\n"
+          "}\n");
+    structure_command(proj, "edit", "kit", "net", {{"visibility", "public"}}, true, false);
+    const auto moved_pkt = read_text(proj / "include/corens/net/packet.hxx");
+    check(moved_pkt.find("struct Packet;") != std::string::npos &&
+              moved_pkt.find("struct CORENS_EXPORT Packet") != std::string::npos,
+          "change_class_export failed on struct + forward declaration:\n" + moved_pkt);
+
+    // 5. Header guard migration tolerates blank/comment lines between #ifndef and #define.
+    structure_command(proj, "add", "file", "guard_gap.hxx", {{"target", "b3app_core"}, {"visibility", "internal"}}, true, false);
+    const auto gap_hdr = proj / "src/internal/guard_gap.hxx";
+    write(gap_hdr,
+          "#ifndef CMINT_SRC_INTERNAL_GUARD_GAP_HXX_INCLUDED\n"
+          "// spacing comment between ifndef and define\n"
+          "\n"
+          "#define CMINT_SRC_INTERNAL_GUARD_GAP_HXX_INCLUDED\n"
+          "inline int gap_ok() { return 1; }\n"
+          "#endif\n");
+    auto cur_cfg = project_config(proj);
+    cur_cfg["headerGuard"] = "pragma";
+    const auto [mig_changes, mig_expected] = plan_header_guard_migration(proj, cur_cfg);
+    check(mig_changes.contains("src/internal/guard_gap.hxx") &&
+              mig_changes.at("src/internal/guard_gap.hxx").has_value() &&
+              mig_changes.at("src/internal/guard_gap.hxx")->find("#pragma once") != std::string::npos,
+          "plan_header_guard_migration failed when blank/comment lines separated #ifndef and #define");
+    (void)mig_expected;
+
+    // 6. eject_project atomically renames and removes .cmint/ without leaving staging dirs.
+    eject_project(proj, true, false);
+    check(!fs::exists(proj / ".cmint") && fs::exists(proj / "cmake/targets/b3app_core.cmake"),
+          "eject_project must relocate .cmint/cmake and remove .cmint/");
+    for (const auto& entry : fs::directory_iterator(proj)) {
+        const auto fname = entry.path().filename().string();
+        check(!fname.starts_with(".cmint.ejecting-"),
+              "eject_project left temporary staging directory behind: " + fname);
+    }
+}
 }
 
 int main() {
@@ -1453,6 +1545,7 @@ int main() {
         force_remove_and_target_rename(root / "force-and-rename");
         batch1_audit_regressions(root / "batch1-regressions");
         batch2_audit_regressions(root / "batch2-regressions");
+        batch3_audit_regressions(root / "batch3-regressions");
         fs::remove_all(root);
         std::cout << "All cmint tests passed\n";
         return 0;

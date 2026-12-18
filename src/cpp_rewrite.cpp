@@ -93,6 +93,19 @@ bool is_preceded_by_qualified_ident(const std::string& text, std::size_t pos) {
     return std::isalnum(prev) || prev == '_' || prev == '>';
 }
 
+bool is_preceded_by_member_access(const std::string& text, std::size_t pos) {
+    std::size_t k = pos;
+    while (k > 0 && (text[k - 1] == ' ' || text[k - 1] == '\t')) --k;
+    if (k == 0) return false;
+    if (text[k - 1] == '.') {
+        return !(k >= 3 && text.compare(k - 3, 3, "...") == 0);
+    }
+    if (k >= 2 && text.compare(k - 2, 2, "->") == 0) {
+        return true;
+    }
+    return false;
+}
+
 bool matches_protected_prefix(const std::string& text, std::size_t pos,
                               const std::vector<std::string>& protected_prefixes) {
     for (const auto& pfx : protected_prefixes) {
@@ -176,7 +189,8 @@ std::string rename_identifier(const std::string& text, const std::string& from, 
         } else if (std::isalpha(static_cast<unsigned char>(text[i])) || text[i] == '_') {
             if (!from.empty() && from.find("::") != std::string::npos &&
                 text.compare(i, from.size(), from) == 0 &&
-                (!namespace_mode || !is_preceded_by_qualified_ident(text, i)) &&
+                (!namespace_mode || (!is_preceded_by_qualified_ident(text, i) &&
+                                     !is_preceded_by_member_access(text, i))) &&
                 !matches_protected_prefix(text, i, protected_prefixes) &&
                 (i + from.size() == text.size() ||
                  (!std::isalnum(static_cast<unsigned char>(text[i + from.size()])) &&
@@ -190,7 +204,8 @@ std::string rename_identifier(const std::string& text, const std::string& from, 
                 ++i;
             const auto token = text.substr(start, i - start);
             if (!from.empty() && token == from &&
-                (!namespace_mode || !is_preceded_by_qualified_ident(text, start)) &&
+                (!namespace_mode || (!is_preceded_by_qualified_ident(text, start) &&
+                                     !is_preceded_by_member_access(text, start))) &&
                 !matches_protected_prefix(text, start, protected_prefixes)) {
                 result += to;
             } else {
@@ -396,15 +411,27 @@ std::string change_class_export(const std::string& text, const Json& cls, const 
     const auto name = cls.at("name").get<std::string>();
     const auto macro = export_macro(owner);
     const auto mask = rename_identifier(text, "", "", true);
-    const std::regex declaration("\\bclass\\s+(?:" + macro + "\\s+)?" + name + "\\b");
-    const auto begin = std::sregex_iterator(mask.begin(), mask.end(), declaration);
-    require(begin != std::sregex_iterator() && std::next(begin) == std::sregex_iterator(),
+    const std::regex declaration("\\b(class|struct)\\s+(?:" + macro + "\\s+)?" + name + "\\b");
+    std::vector<std::smatch> all_matches;
+    for (std::sregex_iterator it(mask.begin(), mask.end(), declaration), end; it != end; ++it) {
+        all_matches.push_back(*it);
+    }
+    std::vector<std::smatch> def_matches;
+    for (const auto& m : all_matches) {
+        std::size_t after = static_cast<std::size_t>(m.position() + m.length());
+        while (after < mask.size() && std::isspace(static_cast<unsigned char>(mask[after]))) ++after;
+        if (after >= mask.size() || mask[after] != ';') {
+            def_matches.push_back(m);
+        }
+    }
+    const auto& selected = def_matches.empty() ? all_matches : def_matches;
+    require(selected.size() == 1,
             "Cannot identify one class declaration for " + name +
                 "; restore its class/export declaration before changing visibility");
-    const auto match = *begin;
+    const auto& match = selected.front();
     auto result = text;
     result.replace(static_cast<std::size_t>(match.position()), static_cast<std::size_t>(match.length()),
-                   "class " + (make_public ? macro + " " : "") + name);
+                   match[1].str() + " " + (make_public ? macro + " " : "") + name);
 
     const std::string nl = result.find("\r\n") != std::string::npos ? "\r\n" : "\n";
     const std::string exp_inc = "#include <" + include_prefix(owner) + "/export" + header_ext + ">";
@@ -685,16 +712,18 @@ std::pair<FileChanges, FileChanges> plan_header_guard_migration(const fs::path& 
                 std::regex_match(masked_lines[first], m1, ifndef_re) &&
                 first + 1 < lines.size()) {
                 const auto guard_name = m1[1].str();
+                std::size_t def_line = first + 1;
+                while (def_line < lines.size() && trim(masked_lines[def_line]).empty()) ++def_line;
                 // Require `#define <GUARD>` with NO macro replacement tokens (comments already masked to spaces).
                 const std::regex define_re(R"(^[ \t]*#[ \t]*define[ \t]+)" + guard_name + R"([ \t]*$)");
-                if (std::regex_match(masked_lines[first + 1], define_re)) {
+                if (def_line < lines.size() && std::regex_match(masked_lines[def_line], define_re)) {
                     std::size_t last = lines.size();
-                    while (last > first + 2 && trim(masked_lines[last - 1]).empty()) --last;
-                    if (last > first + 2 && std::regex_search(masked_lines[last - 1], pp_close_re)) {
+                    while (last > def_line + 1 && trim(masked_lines[last - 1]).empty()) --last;
+                    if (last > def_line + 1 && std::regex_search(masked_lines[last - 1], pp_close_re)) {
                         // Verify preprocessor nesting depth stays >= 1 from `first` until `last - 1`.
                         int depth = 1;
                         bool encloses_entire_file = true;
-                        for (std::size_t k = first + 1; k + 1 < last; ++k) {
+                        for (std::size_t k = def_line; k + 1 < last; ++k) {
                             if (std::regex_search(masked_lines[k], pp_open_re)) {
                                 ++depth;
                             } else if (std::regex_search(masked_lines[k], pp_close_re)) {
@@ -707,12 +736,13 @@ std::pair<FileChanges, FileChanges> plan_header_guard_migration(const fs::path& 
                         }
                         if (encloses_entire_file && depth == 1) {
                             lines.erase(lines.begin() + static_cast<std::ptrdiff_t>(last - 1));
-                            while (last - 1 > first + 2 && trim(lines[last - 2]).empty()) {
+                            while (last - 1 > def_line + 1 && trim(lines[last - 2]).empty()) {
                                 lines.erase(lines.begin() + static_cast<std::ptrdiff_t>(last - 2));
                                 --last;
                             }
                             lines[first] = "#pragma once";
-                            lines.erase(lines.begin() + static_cast<std::ptrdiff_t>(first + 1));
+                            lines.erase(lines.begin() + static_cast<std::ptrdiff_t>(first + 1),
+                                        lines.begin() + static_cast<std::ptrdiff_t>(def_line + 1));
                             modified = true;
                         }
                     }

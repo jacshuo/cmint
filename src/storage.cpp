@@ -55,13 +55,7 @@ fs::path normalize_root(const fs::path& input) {
 }
 
 bool is_redirect(const fs::path& path) {
-#ifdef _WIN32
-    const auto attributes = GetFileAttributesW(path.c_str());
-    return attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_REPARSE_POINT);
-#else
-    std::error_code ec;
-    return fs::is_symlink(fs::symlink_status(path, ec)) && !ec;
-#endif
+    return detail::is_redirect_path(path);
 }
 
 fs::path checked_path(const fs::path& root, const std::string& name) {
@@ -84,13 +78,7 @@ fs::path checked_path(const fs::path& root, const std::string& name) {
 }
 
 std::string random_hex_128() {
-    std::random_device rd;
-    std::ostringstream out;
-    out << std::hex << std::setfill('0');
-    for (int i = 0; i < 4; ++i) {
-        out << std::setw(8) << rd();
-    }
-    return out.str();
+    return detail::random_hex_128();
 }
 
 void atomic_write_impl(const fs::path& path, const std::string& content) {
@@ -202,6 +190,49 @@ namespace detail {
 void atomic_write_file(const fs::path& path, const std::string& content) {
     atomic_write_impl(path, content);
 }
+
+bool is_redirect_path(const fs::path& path) {
+#ifdef _WIN32
+    const auto attributes = GetFileAttributesW(path.c_str());
+    return attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_REPARSE_POINT);
+#else
+    std::error_code ec;
+    return fs::is_symlink(fs::symlink_status(path, ec)) && !ec;
+#endif
+}
+
+std::string random_hex_128() {
+    std::random_device rd;
+    std::ostringstream out;
+    out << std::hex << std::setfill('0');
+    for (int i = 0; i < 4; ++i) {
+        out << std::setw(8) << rd();
+    }
+    return out.str();
+}
+
+ProjectLock::ProjectLock(const fs::path& root) : path_(root / ".cmint/lock") {
+    std::error_code dir_ec;
+    fs::create_directories(path_.parent_path(), dir_ec);
+    if (dir_ec)
+        throw CmintError(ErrorCode::IoError, "Cannot create lock directory parent: " + dir_ec.message());
+    std::error_code lock_ec;
+    const bool created = fs::create_directory(path_, lock_ec);
+    if (!created) {
+        if (!lock_ec || lock_ec == std::errc::file_exists || fs::exists(fs::symlink_status(path_))) {
+            throw CmintError(ErrorCode::Conflict,
+                             "Project is locked. If a previous process crashed, verify it is stopped,\n"
+                             "then remove the empty .cmint/lock directory and retry.");
+        }
+        throw CmintError(ErrorCode::IoError, "Cannot acquire project lock: " + lock_ec.message());
+    }
+}
+
+ProjectLock::~ProjectLock() {
+    std::error_code error;
+    fs::remove(path_, error);
+    if (error) std::cerr << "Cannot release project lock: " << error.message() << '\n';
+}
 } // namespace detail
 
 namespace {
@@ -214,30 +245,7 @@ Files load_state(const fs::path& path) {
     return state.at("files").get<Files>();
 }
 
-struct Lock {
-    fs::path path;
-    explicit Lock(const fs::path& root) : path(root / ".cmint/lock") {
-        std::error_code dir_ec;
-        fs::create_directories(path.parent_path(), dir_ec);
-        if (dir_ec)
-            throw CmintError(ErrorCode::IoError, "Cannot create lock directory parent: " + dir_ec.message());
-        std::error_code lock_ec;
-        const bool created = fs::create_directory(path, lock_ec);
-        if (!created) {
-            if (!lock_ec || lock_ec == std::errc::file_exists || fs::exists(fs::symlink_status(path))) {
-                throw CmintError(ErrorCode::Conflict,
-                                 "Project is locked. If a previous process crashed, verify it is stopped,\n"
-                                 "then remove the empty .cmint/lock directory and retry.");
-            }
-            throw CmintError(ErrorCode::IoError, "Cannot acquire project lock: " + lock_ec.message());
-        }
-    }
-    ~Lock() {
-        std::error_code error;
-        fs::remove(path, error);
-        if (error) std::cerr << "Cannot release project lock: " << error.message() << '\n';
-    }
-};
+using Lock = detail::ProjectLock;
 }
 
 fs::path resolve_project_root(const fs::path& start) {
@@ -379,10 +387,21 @@ void save_project(const fs::path& destination, const Json& input, const Json& lo
         ~CreationCleanup() {
             if (!active || *committed) return;
             std::error_code ec;
-            if (fs::is_directory(root / ".cmint", ec) && fs::is_empty(root / ".cmint", ec))
-                fs::remove(root / ".cmint", ec);
-            if (!root_existed && fs::is_directory(root, ec) && fs::is_empty(root, ec))
+            if (!fs::is_directory(root, ec) || ec) return;
+            std::vector<fs::path> dirs;
+            for (fs::recursive_directory_iterator it(root, fs::directory_options::skip_permission_denied, ec), end;
+                 it != end && !ec; it.increment(ec)) {
+                if (it->is_directory(ec) && !ec) dirs.push_back(it->path());
+            }
+            std::sort(dirs.begin(), dirs.end(), [](const fs::path& a, const fs::path& b) {
+                return a.native().size() > b.native().size();
+            });
+            for (const auto& dir : dirs) {
+                if (fs::is_empty(dir, ec) && !ec) fs::remove(dir, ec);
+            }
+            if (!root_existed && fs::is_empty(root, ec) && !ec) {
                 fs::remove(root, ec);
+            }
         }
     } creation_cleanup{root, creating && !dry_run, root_existed_before, &committed};
 
@@ -552,6 +571,15 @@ void save_project(const fs::path& destination, const Json& input, const Json& lo
         }
         backups[name] = exact_exists ? std::optional(read_text(path)) : std::nullopt;
     }
+    const auto cmint_root = root / ".cmint";
+    auto prune_empty_parents = [&](fs::path parent) {
+        std::error_code ec;
+        while (!parent.empty() && parent != root && parent != cmint_root &&
+               fs::is_directory(parent, ec) && !ec && fs::is_empty(parent, ec) && !ec) {
+            if (!fs::remove(parent, ec) || ec) break;
+            parent = parent.parent_path();
+        }
+    };
     std::vector<std::string> completed;
     try {
         for (const auto& name : commit_order) {
@@ -567,7 +595,10 @@ void save_project(const fs::path& destination, const Json& input, const Json& lo
             try {
                 const auto path = checked_path(root, *it);
                 if (backups.at(*it)) atomic_write(path, *backups.at(*it));
-                else fs::remove(path);
+                else {
+                    fs::remove(path);
+                    prune_empty_parents(path.parent_path());
+                }
             } catch (const std::exception& rollback) {
                 failures += "\nRollback failed for " + *it + ": " + rollback.what();
             }
@@ -577,186 +608,13 @@ void save_project(const fs::path& destination, const Json& input, const Json& lo
     committed = true;
     for (const auto& name : commit_order) {
         if (changes.at(name).has_value()) continue;
-        std::error_code ec;
-        auto parent = checked_path(root, name).parent_path();
-        while (!parent.empty() && parent != root && fs::is_directory(parent, ec) && !ec &&
-               fs::is_empty(parent, ec) && !ec) {
-            if (!fs::remove(parent, ec) || ec) break;
-            parent = parent.parent_path();
-        }
+        prune_empty_parents(checked_path(root, name).parent_path());
     }
     std::cout << (changes.empty() ? "Already up to date.\n" : "Project saved: " + root.string() + "\n");
-    if (overwritten) std::cerr << "Warning: manually changed/missing managed files were overwritten or regenerated.\n";
+    if (overwritten) {
+        const std::string msg = "Manually changed/missing managed files were overwritten or regenerated.";
+        record_warning(msg);
+        if (!is_json_mode()) std::cerr << "Warning: " << msg << '\n';
+    }
 }
-
-namespace {
-std::string strip_generated_header(std::string text, const std::string& prefix) {
-    if (text.starts_with(prefix + "\r\n")) return text.substr(prefix.size() + 2);
-    if (text.starts_with(prefix + "\n")) return text.substr(prefix.size() + 1);
-    return text;
-}
-
-std::string replace_all(std::string text, const std::string& from, const std::string& to) {
-    std::size_t pos = 0;
-    while ((pos = text.find(from, pos)) != std::string::npos) {
-        text.replace(pos, from.size(), to);
-        pos += to.size();
-    }
-    return text;
-}
-}
-
-void eject_project(const fs::path& input_root, bool yes, bool dry_run) {
-    const auto root = resolve_project_root(input_root);
-    (void)project_config(root);
-    if (is_redirect(root))
-        throw CmintError(ErrorCode::IoError, "Refusing symlink/reparse point: " + root.string());
-    if (!yes && !dry_run) {
-        if (!confirm("Eject this project from cmint? (.cmint/ will be removed and CMake files become user-owned)", false))
-            throw InputCancelled("Eject cancelled.");
-    }
-
-    std::optional<Lock> lock;
-    if (!dry_run) {
-        checked_path(root, ".cmint/lock");
-        lock.emplace(root);
-    }
-
-    Files writes;
-    const auto managed_cmake = checked_path(root, ".cmint/cmake");
-    if (fs::is_directory(managed_cmake)) {
-        std::vector<fs::path> entries;
-        for (const auto& entry : fs::recursive_directory_iterator(managed_cmake)) {
-            if (is_redirect(entry.path()))
-                throw CmintError(ErrorCode::IoError,
-                                 "Refusing symlink/reparse point: " + entry.path().string());
-            if (entry.is_regular_file()) entries.push_back(entry.path());
-        }
-        std::sort(entries.begin(), entries.end());
-        for (const auto& file : entries) {
-            const auto rel = fs::relative(file, managed_cmake).generic_string();
-            checked_path(root, ".cmint/cmake/" + rel);
-            const std::string dest_rel = "cmake/" + rel;
-            const auto dest_path = checked_path(root, dest_rel);
-            if (fs::exists(dest_path))
-                throw CmintError(ErrorCode::Conflict,
-                                 "Cannot eject: destination file already exists: " + dest_rel);
-            auto content = strip_generated_header(
-                read_text(file), "# GENERATED BY cmint. DO NOT EDIT: changes will be overwritten.");
-            content = replace_all(std::move(content), ".cmint/cmake/", "cmake/");
-            writes.emplace(dest_rel, std::move(content));
-        }
-    }
-
-    const auto root_cmake = checked_path(root, "CMakeLists.txt");
-    if (fs::is_regular_file(root_cmake)) {
-        auto content = strip_generated_header(
-            read_text(root_cmake), "# GENERATED BY cmint. DO NOT EDIT: changes will be overwritten.");
-        content = replace_all(std::move(content), ".cmint/cmake/", "cmake/");
-        writes.emplace("CMakeLists.txt", std::move(content));
-    }
-
-    for (const auto* preset_name : {"CMakePresets.json", "CMakeUserPresets.json"}) {
-        const auto preset_path = checked_path(root, preset_name);
-        if (!fs::is_regular_file(preset_path)) continue;
-        auto doc = read_json(preset_path);
-        if (doc.is_object() && doc.contains("vendor") && doc.at("vendor").is_object()) {
-            doc["vendor"].erase("cmint/managed");
-            if (doc["vendor"].empty()) doc.erase("vendor");
-            writes.emplace(preset_name, json_text(doc));
-        }
-    }
-
-    const auto vcpkg_path = checked_path(root, "vcpkg.json");
-    if (fs::is_regular_file(vcpkg_path)) {
-        auto doc = read_json(vcpkg_path);
-        if (doc.is_object() && doc.contains("$comment") && doc.at("$comment").is_string() &&
-            doc.at("$comment").get_ref<const std::string&>().starts_with("GENERATED BY cmint")) {
-            doc.erase("$comment");
-            writes.emplace("vcpkg.json", json_text(doc));
-        }
-    }
-
-    for (const auto* vscode_file : {".vscode/settings.json", ".vscode/tasks.json",
-                                    ".vscode/launch.json", ".vscode/extensions.json"}) {
-        const auto path = checked_path(root, vscode_file);
-        if (!fs::is_regular_file(path)) continue;
-        const auto original = read_text(path);
-        const auto cleaned = strip_generated_header(
-            original, "// GENERATED BY cmint. DO NOT EDIT: changes will be overwritten.");
-        if (cleaned != original) writes.emplace(vscode_file, cleaned);
-    }
-
-    const auto gitignore_path = checked_path(root, ".gitignore");
-    if (fs::is_regular_file(gitignore_path)) {
-        const auto original = read_text(gitignore_path);
-        std::string cleaned;
-        std::size_t pos = 0;
-        while (pos < original.size()) {
-            const auto nl = original.find('\n', pos);
-            const auto line = nl == std::string::npos ? original.substr(pos) : original.substr(pos, nl - pos + 1);
-            auto trimmed = line;
-            while (!trimmed.empty() && (trimmed.back() == '\n' || trimmed.back() == '\r')) trimmed.pop_back();
-            if (trimmed != "/.cmint/local.json" && trimmed != "/.cmint/local-state.json" &&
-                trimmed != "/.cmint/lock/") {
-                cleaned += line;
-            }
-            if (nl == std::string::npos) break;
-            pos = nl + 1;
-        }
-        if (cleaned != original) writes.emplace(".gitignore", std::move(cleaned));
-    }
-
-    for (const auto& [name, content] : writes) {
-        record_changed_file(name);
-        std::cout << (dry_run ? "[dry-run] " : "") << "write  " << name << '\n';
-        (void)content;
-    }
-    record_changed_file(".cmint/");
-    std::cout << (dry_run ? "[dry-run] " : "") << "remove .cmint/\n";
-    if (dry_run) return;
-
-    std::map<std::string, std::optional<std::string>> backups;
-    for (const auto& [name, content] : writes) {
-        const auto path = checked_path(root, name);
-        backups[name] = fs::exists(path) ? std::optional(read_text(path)) : std::nullopt;
-        (void)content;
-    }
-    std::vector<std::string> completed;
-    auto rollback_writes = [&]() -> std::string {
-        std::string failures;
-        for (auto it = completed.rbegin(); it != completed.rend(); ++it) {
-            try {
-                const auto path = checked_path(root, *it);
-                if (backups.at(*it)) atomic_write(path, *backups.at(*it));
-                else fs::remove(path);
-            } catch (const std::exception& rollback) {
-                failures += "\nRollback failed for " + *it + ": " + rollback.what();
-            }
-        }
-        return failures;
-    };
-
-    try {
-        for (const auto& [name, content] : writes) {
-            atomic_write(checked_path(root, name), content);
-            completed.push_back(name);
-        }
-    } catch (const std::exception& error) {
-        throw CmintError(ErrorCode::IoError,
-                         "Eject failed: " + std::string(error.what()) + rollback_writes());
-    }
-
-    // Release lock handle inside .cmint/ before removing .cmint/, and roll back if removal fails.
-    lock.reset();
-    std::error_code ec;
-    fs::remove_all(checked_path(root, ".cmint"), ec);
-    if (ec) {
-        const auto failures = rollback_writes();
-        throw CmintError(ErrorCode::IoError,
-                         "Cannot remove .cmint/: " + ec.message() + failures);
-    }
-    std::cout << "Project ejected: " << root.string()
-              << "\nYour project is now a standalone CMake project. Run 'cmake --preset <preset>' to build.\n";
-}
-}
+} // namespace cmint

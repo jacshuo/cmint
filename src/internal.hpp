@@ -309,5 +309,18 @@ inline const Json* find_kit(const Json& config, const std::string& name) {
 
 void atomic_write_file(const fs::path& path, const std::string& content);
 fs::path normalize_root_path(const fs::path& input);
+std::string random_hex_128();
+bool is_redirect_path(const fs::path& path);
+
+class ProjectLock {
+    fs::path path_;
+public:
+    explicit ProjectLock(const fs::path& root);
+    ~ProjectLock();
+    ProjectLock(const ProjectLock&) = delete;
+    ProjectLock& operator=(const ProjectLock&) = delete;
+};
+
+Files render_seed_docs(const Json& config);
 
 } // namespace cmint::detail

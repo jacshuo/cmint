@@ -30,6 +30,7 @@ void status_command(const fs::path& destination, bool sync, bool yes, bool dry_r
 
     // Scan each target's src/ and include/ trees for untracked C++ sources/headers.
     Json untracked = Json::array();
+    Json skipped = Json::array();
     std::set<std::string> seen_untracked;
     const auto hdr_ext = header_extension(config);
     const bool use_traditional_guard = header_guard(config) == "guard";
@@ -55,6 +56,7 @@ void status_command(const fs::path& destination, bool sync, bool yes, bool dry_r
             try {
                 (void)normalize_source_path(rel);
             } catch (...) {
+                skipped.push_back({{"path", rel}, {"reason", "invalid-path"}});
                 continue;
             }
             // Never auto-register implementation files inside include/ or files colliding with generated headers.
@@ -66,7 +68,10 @@ void status_command(const fs::path& destination, bool sync, bool yes, bool dry_r
             if (kind == "INTERFACE" && (implementation(rel) || !rel.starts_with(inc_prefix))) continue;
             if (use_traditional_guard && header_like(rel)) {
                 const auto g = source_guard(rel);
-                if (!used_guards.insert(g).second) continue;
+                if (!used_guards.insert(g).second) {
+                    skipped.push_back({{"path", rel}, {"reason", "duplicate-header-guard"}});
+                    continue;
+                }
             }
 
             std::string vis = (kind != "EXECUTABLE" && rel.starts_with(inc_prefix)) ? "public" : "internal";
@@ -97,6 +102,25 @@ void status_command(const fs::path& destination, bool sync, bool yes, bool dry_r
         }
     }
 
+    std::set<std::string> missing_paths;
+    for (const auto& f : missing) missing_paths.insert(f.at("path").get<std::string>());
+    Json pruned_classes = Json::array();
+    for (const auto& cls : config.at("classes")) {
+        const auto hdr = cls.at("header").get<std::string>();
+        const auto src = cls.at("source").get<std::string>();
+        const bool hdr_missing = missing_paths.contains(hdr);
+        const bool src_missing = !src.empty() && missing_paths.contains(src);
+        if (hdr_missing || src_missing) {
+            pruned_classes.push_back({
+                {"name", cls.at("name")},
+                {"header", hdr},
+                {"source", src},
+                {"headerMissing", hdr_missing},
+                {"sourceMissing", src_missing}
+            });
+        }
+    }
+
     // Find dependencies declared in vcpkg.json but not linked to any target.
     Json unused_deps = Json::array();
     for (const auto& dep : config.at("dependencies")) {
@@ -118,16 +142,34 @@ void status_command(const fs::path& destination, bool sync, bool yes, bool dry_r
     const bool clean = untracked.empty() && missing.empty() && unused_deps.empty() && !unpinned_baseline;
 
     if (json_output && !sync) {
-        std::cout << json_text({
+        Json report{
             {"root", root.generic_string()},
             {"clean", clean},
             {"untrackedFiles", untracked},
             {"missingFiles", missing},
             {"unusedDependencies", unused_deps},
             {"unpinnedBaseline", unpinned_baseline}
-        });
+        };
+        if (!skipped.empty()) report["skippedFiles"] = skipped;
+        if (!pruned_classes.empty()) report["prunedClasses"] = pruned_classes;
+        std::cout << json_text(report);
         return;
     }
+
+    auto emit_partial_class_warnings = [&](bool also_cerr) {
+        for (const auto& pc : pruned_classes) {
+            const bool hdr_missing = pc.at("headerMissing").get<bool>();
+            const bool src_missing = pc.at("sourceMissing").get<bool>();
+            if (hdr_missing == src_missing) continue;
+            const auto surviving = hdr_missing ? pc.at("source").get<std::string>()
+                                               : pc.at("header").get<std::string>();
+            const std::string msg = "Pruned class '" + pc.at("name").get<std::string>() + "' because its " +
+                                    (hdr_missing ? "header" : "source") + " is missing (" + surviving +
+                                    " still exists on disk).";
+            record_warning(msg);
+            if (also_cerr) std::cerr << "Warning: " << msg << '\n';
+        }
+    };
 
     if (json_output && sync) {
         struct JsonSyncGuard {
@@ -137,20 +179,20 @@ void status_command(const fs::path& destination, bool sync, bool yes, bool dry_r
             JsonSyncGuard() {
                 set_json_mode(true);
                 begin_change_tracking();
+                begin_warning_tracking();
                 old_cout = std::cout.rdbuf(sink.rdbuf());
             }
             ~JsonSyncGuard() {
                 if (old_cout) std::cout.rdbuf(old_cout);
                 (void)end_change_tracking();
+                (void)end_warning_tracking();
                 set_json_mode(prev_json);
             }
         } guard;
 
         if (!untracked.empty() || !missing.empty()) {
-            if (!yes && !confirm("Sync project registry with disk files above", true))
+            if (!yes && !dry_run && !confirm("Sync project registry with disk files above", true))
                 throw InputCancelled("Cancelled; project unchanged");
-            std::set<std::string> missing_paths;
-            for (const auto& f : missing) missing_paths.insert(f.at("path").get<std::string>());
             auto& files = config["files"];
             files.erase(std::remove_if(files.begin(), files.end(), [&](const Json& f) {
                 return missing_paths.contains(f.at("path").get<std::string>());
@@ -161,6 +203,7 @@ void status_command(const fs::path& destination, bool sync, bool yes, bool dry_r
                 const auto src = cls.at("source").get<std::string>();
                 return missing_paths.contains(hdr) || (!src.empty() && missing_paths.contains(src));
             }), classes.end());
+            emit_partial_class_warnings(false);
             for (const auto& f : untracked) files.push_back(f);
             validate_config(config);
             save_project(root, config, local_config(root), false, dry_run, {}, {}, original_config);
@@ -168,15 +211,20 @@ void status_command(const fs::path& destination, bool sync, bool yes, bool dry_r
         std::cout.rdbuf(guard.old_cout);
         guard.old_cout = nullptr;
         const auto changed = end_change_tracking();
-        std::cout << json_text({
+        const auto warnings = end_warning_tracking();
+        Json payload{
             {"ok", true},
             {"command", "status"},
             {"dryRun", dry_run},
             {"synced", !untracked.empty() || !missing.empty()},
             {"changedFiles", changed},
             {"registeredFiles", untracked},
-            {"prunedFiles", missing}
-        });
+            {"prunedFiles", missing},
+            {"prunedClasses", pruned_classes}
+        };
+        if (!skipped.empty()) payload["skippedFiles"] = skipped;
+        if (!warnings.empty()) payload["warnings"] = warnings;
+        std::cout << json_text(payload);
         return;
     }
 
@@ -191,11 +239,24 @@ void status_command(const fs::path& destination, bool sync, bool yes, bool dry_r
                       << "]\n";
         }
     }
+    if (!skipped.empty()) {
+        std::cout << "\n  Skipped untracked files (" << skipped.size() << "):\n";
+        for (const auto& sf : skipped) {
+            std::cout << "    ! " << sf.at("path").get<std::string>()
+                      << "  (" << sf.at("reason").get<std::string>() << ")\n";
+        }
+    }
     if (!missing.empty()) {
         std::cout << "\n  Missing registered files (" << missing.size() << "):\n";
         for (const auto& f : missing) {
             std::cout << "    - " << f.at("path").get<std::string>()
                       << "  [" << f.at("target").get<std::string>() << "]\n";
+        }
+    }
+    if (!pruned_classes.empty()) {
+        std::cout << "\n  Classes with missing files (" << pruned_classes.size() << "):\n";
+        for (const auto& pc : pruned_classes) {
+            std::cout << "    - " << pc.at("name").get<std::string>() << '\n';
         }
     }
     if (!unused_deps.empty()) {
@@ -221,11 +282,9 @@ void status_command(const fs::path& destination, bool sync, bool yes, bool dry_r
         std::cout << "\n  No source file drift to sync.\n";
         return;
     }
-    if (!yes && !confirm("Sync project registry with disk files above", true))
+    if (!yes && !dry_run && !confirm("Sync project registry with disk files above", true))
         throw InputCancelled("Cancelled; project unchanged");
 
-    std::set<std::string> missing_paths;
-    for (const auto& f : missing) missing_paths.insert(f.at("path").get<std::string>());
     auto& files = config["files"];
     files.erase(std::remove_if(files.begin(), files.end(), [&](const Json& f) {
         return missing_paths.contains(f.at("path").get<std::string>());
@@ -236,6 +295,7 @@ void status_command(const fs::path& destination, bool sync, bool yes, bool dry_r
         const auto src = cls.at("source").get<std::string>();
         return missing_paths.contains(hdr) || (!src.empty() && missing_paths.contains(src));
     }), classes.end());
+    emit_partial_class_warnings(true);
     for (const auto& f : untracked) {
         files.push_back(f);
     }

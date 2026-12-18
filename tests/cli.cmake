@@ -899,5 +899,26 @@ run_cli(success deps remove fmt,unknown-custom-p2 -C "${deps_project}" --dry-run
 run_cli(success deps remove fmt,unknown-custom-p2 -C "${deps_project}" --yes --no-install)
 run_cli(success vendor add v_cli_iface -C "${deps_project}" --type INTERFACE --include third_party/sub --target depsdemo_core --json)
 
+# Batch 3 CLI regressions: status skippedFiles/prunedClasses + --sync --dry-run --json without --yes,
+# and ci init with explicit flags without --yes.
+run_cli(success add class OrphanCheck -C "${deps_project}" --kit http --yes)
+file(REMOVE "${deps_project}/src/http/orphan_check.cpp")
+file(WRITE "${deps_project}/src/bad;file.cpp" "int bad_file() { return 0; }\n")
+run_cli(success status -C "${deps_project}" --json)
+if(NOT cli_output MATCHES "\"skippedFiles\"" OR NOT cli_output MATCHES "\"prunedClasses\"" OR
+   NOT cli_output MATCHES "OrphanCheck")
+    message(FATAL_ERROR "status --json missing skippedFiles or prunedClasses:\n${cli_output}")
+endif()
+run_cli(success status -C "${deps_project}" --sync --dry-run --json)
+if(NOT cli_output MATCHES "\"dryRun\": true" OR NOT cli_output MATCHES "\"prunedClasses\"" OR
+   NOT cli_output MATCHES "\"warnings\"")
+    message(FATAL_ERROR "status --sync --dry-run --json without --yes failed or missed prunedClasses/warnings:\n${cli_output}")
+endif()
+file(REMOVE "${deps_project}/src/bad;file.cpp")
+run_cli(success ci init -C "${deps_project}" --platforms ubuntu --json)
+if(NOT EXISTS "${deps_project}/.github/workflows/ci.yml" OR NOT cli_output MATCHES "\"ok\": true")
+    message(FATAL_ERROR "ci init with explicit --platforms --json (without --yes) failed:\n${cli_output}")
+endif()
+
 file(REMOVE_RECURSE "${trailing_project}" "${deps_project}" "${vendor_project}" "${vendor_fixture}" "${lib_only}")
 file(REMOVE_RECURSE "${project}")

@@ -15,12 +15,15 @@ find_package(nlohmann_json CONFIG REQUIRED)
 find_package(CLI11 CONFIG REQUIRED)
 add_library(cmint_core STATIC
     src/build_runner.cpp
+    src/ci_init.cpp
     src/config.cpp
     src/cpp_rewrite.cpp
     src/deps_ops.cpp
+    src/eject.cpp
     src/generator.cpp
     src/interaction.cpp
     src/platform.cpp
+    src/seed_docs.cpp
     src/status.cpp
     src/storage.cpp
     src/structure_cmake.cpp
