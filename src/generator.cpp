@@ -243,11 +243,11 @@ Files render_shared(const Json& c) {
         "# cmint project database\n\n"
         "DO NOT manually edit or delete these metadata or generated build files.\n"
         "Commit `project.json`, `state.json`, this file, and `cmake/` together with the project.\n"
-        "Use `cmint add/edit/remove/set/deps/status` commands to manage the project.\n"
+        "Use `cmint add/edit/remove/set/deps/vendor/ci/status/eject` commands to manage the project.\n"
         "Registered business source files are tracked in `project.json`; edit their contents normally.\n"
         "If you add or delete source files outside cmint, run `cmint status --sync` to reconcile metadata.\n"
         "Manual changes to managed build files are overwritten on the next update with a warning.\n"
-        "`local.json`, `local-state.json`, and `lock/` are machine-local and Git-ignored.\n";
+        "`local.json`, `local-state.json` (incremental build cache), and `lock/` are machine-local and Git-ignored.\n";
     Files relocated;
     for (auto& [path, content] : files) {
         // Keep only the user extension point outside the metadata directory.
