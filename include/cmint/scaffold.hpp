@@ -60,15 +60,17 @@ std::string host_os();
 std::string host_arch();
 std::string environment(const std::string& name);
 ProcessResult run(const std::vector<std::string>& arguments, const fs::path& cwd = {},
-                  const std::map<std::string, std::string>& env_overrides = {});
-int run_passthrough(const std::vector<std::string>& arguments, const fs::path& cwd = {});
+                  const std::map<std::string, std::string>& env_overrides = {},
+                  int timeout_seconds = 0);
+int run_passthrough(const std::vector<std::string>& arguments, const fs::path& cwd = {},
+                    const std::map<std::string, std::string>& env_overrides = {});
 fs::path find_program(const std::string& name);
 std::string find_compiler_launcher();
 std::vector<Toolchain> discover_toolchains();
 Json select_local(const std::vector<Toolchain>& tools, const std::string& id = "");
 void doctor(bool check_update = false);
 UpgradeResult upgrade_command(const std::string& requested_version, const std::string& install_dir,
-                              bool check_only, bool yes, bool dry_run);
+                              bool check_only, bool yes, bool dry_run, bool force = false);
 void ci_init_command(const fs::path& root, const Json& options, bool yes, bool dry_run);
 
 std::string read_text(const fs::path& path);

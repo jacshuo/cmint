@@ -699,7 +699,7 @@ int dispatch(int argc, char** argv) {
     doctor_cmd.callback([&] { doctor(doctor_check_update); });
 
     std::string upgrade_version, upgrade_dir;
-    bool upgrade_check{}, upgrade_yes{}, upgrade_dry_run{}, upgrade_json{};
+    bool upgrade_check{}, upgrade_yes{}, upgrade_force{}, upgrade_dry_run{}, upgrade_json{};
     auto& upgrade_cmd = *command("upgrade", "Check for or install a newer cmint release", "Toolchain and build");
     upgrade_cmd.add_option("--version", upgrade_version, "Specific release version (e.g. 1.1.0; default: latest)")
         ->type_name("VER")->check(option_value);
@@ -707,12 +707,14 @@ int dispatch(int argc, char** argv) {
         ->type_name("PATH")->check(option_value);
     upgrade_cmd.add_flag("--check", upgrade_check, "Only check whether an update is available");
     upgrade_cmd.add_flag("--yes", upgrade_yes, "Skip confirmation prompts");
+    upgrade_cmd.add_flag("--force", upgrade_force, "Allow reinstalling the same version or downgrading");
     dry_run(upgrade_cmd, upgrade_dry_run);
     upgrade_cmd.add_flag("--json", upgrade_json, "Print structured JSON summary");
     upgrade_cmd.callback([&] {
         Json extra = Json::object();
         run_json_write("upgrade", upgrade_dry_run, upgrade_json, [&] {
-            const auto summary = upgrade_command(upgrade_version, upgrade_dir, upgrade_check, upgrade_yes, upgrade_dry_run);
+            const auto summary = upgrade_command(
+                upgrade_version, upgrade_dir, upgrade_check, upgrade_yes, upgrade_dry_run, upgrade_force);
             extra["currentVersion"] = summary.current_version;
             extra["targetVersion"] = summary.target_version;
             extra["updateAvailable"] = summary.update_available;

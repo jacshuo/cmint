@@ -920,5 +920,33 @@ if(NOT EXISTS "${deps_project}/.github/workflows/ci.yml" OR NOT cli_output MATCH
     message(FATAL_ERROR "ci init with explicit --platforms --json (without --yes) failed:\n${cli_output}")
 endif()
 
+# Batch 4 CLI regressions: upgrade no-op, downgrade guard, --dry-run without --yes, and install.sh URL guard.
+run_cli(success --version)
+string(REGEX MATCH "[0-9]+\\.[0-9]+\\.[0-9]+" cmint_cur_ver "${cli_output}")
+if(NOT cmint_cur_ver)
+    message(FATAL_ERROR "Failed to parse version from cmint --version:\n${cli_output}")
+endif()
+run_cli(success upgrade --version "${cmint_cur_ver}" --yes --json)
+if(NOT cli_output MATCHES "\"ok\": true" OR NOT cli_output MATCHES "\"updateAvailable\": false")
+    message(FATAL_ERROR "upgrade to current version did not report no-op JSON:\n${cli_output}")
+endif()
+execute_process(COMMAND "${CLI}" upgrade --version 0.0.9 --yes --json
+    RESULT_VARIABLE downgrade_status OUTPUT_VARIABLE downgrade_out ERROR_VARIABLE downgrade_err)
+if(downgrade_status EQUAL 0 OR NOT downgrade_out MATCHES "\"code\": \"VALIDATION_ERROR\"" OR NOT downgrade_out MATCHES "--force")
+    message(FATAL_ERROR "upgrade downgrade without --force should fail with VALIDATION_ERROR:\n${downgrade_out}${downgrade_err}")
+endif()
+run_cli(success upgrade --version 99.0.0 --dry-run)
+if(NOT cli_output MATCHES "\\[dry-run\\] upgrade cmint to v99\\.0\\.0")
+    message(FATAL_ERROR "upgrade --dry-run without --yes did not emit expected preview:\n${cli_output}")
+endif()
+if(NOT WIN32)
+    execute_process(COMMAND "${CMAKE_COMMAND}" -E env "CMINT_BASE_URL=http://localhost.evil.com"
+        sh "${CMAKE_CURRENT_LIST_DIR}/../scripts/install.sh"
+        RESULT_VARIABLE bad_url_status OUTPUT_VARIABLE bad_url_out ERROR_VARIABLE bad_url_err)
+    if(bad_url_status EQUAL 0 OR NOT bad_url_err MATCHES "Invalid CMINT_BASE_URL")
+        message(FATAL_ERROR "install.sh accepted invalid http://localhost.evil.com:\n${bad_url_out}${bad_url_err}")
+    endif()
+endif()
+
 file(REMOVE_RECURSE "${trailing_project}" "${deps_project}" "${vendor_project}" "${vendor_fixture}" "${lib_only}")
 file(REMOVE_RECURSE "${project}")

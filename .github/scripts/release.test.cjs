@@ -264,3 +264,84 @@ test('publish does not create an orphan tag if asset upload fails, and creates t
         fs.rmSync(tmp, { recursive: true, force: true });
     }
 });
+
+test('publish warns when main tip moved since prepare', async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'cmint-release-tip-'));
+    const origCwd = process.cwd();
+    const origVer = process.env.RELEASE_VERSION;
+    const origTag = process.env.RELEASE_TAG;
+    try {
+        process.chdir(tmp);
+        const dist = path.join(tmp, 'dist');
+        fs.mkdirSync(dist);
+        for (const name of archiveNames('1.2.5')) {
+            fs.writeFileSync(path.join(dist, name), `payload-${name}`);
+        }
+        process.env.RELEASE_VERSION = '1.2.5';
+        process.env.RELEASE_TAG = 'v1.2.5';
+
+        const uploadedAssets = [];
+        const warnings = [];
+        const github = {
+            paginate: async (fn, params) => fn(params),
+            rest: {
+                git: {
+                    getRef: async () => {
+                        const err = new Error('Not Found');
+                        err.status = 404;
+                        throw err;
+                    },
+                    createTag: async () => ({ data: { sha: 'tag-obj-sha' } }),
+                    createRef: async () => ({}),
+                },
+                repos: {
+                    getReleaseByTag: async () => {
+                        const err = new Error('Not Found');
+                        err.status = 404;
+                        throw err;
+                    },
+                    listReleases: async () => [],
+                    createRelease: async () => ({ data: { id: 99, draft: true } }),
+                    listReleaseAssets: async () => uploadedAssets,
+                    deleteReleaseAsset: async () => {},
+                    uploadReleaseAsset: async ({ name, data }) => {
+                        uploadedAssets.push({ id: uploadedAssets.length + 1, name, state: 'uploaded', size: data.length });
+                    },
+                    getBranch: async () => ({ data: { commit: { sha: 'newer-main-sha' } } }),
+                    listTags: async () => [tag('v1.2.5', 'sha-125')],
+                    updateRelease: async (payload) => ({
+                        data: { html_url: `https://example.invalid/releases/${payload.release_id}` },
+                    }),
+                },
+            },
+        };
+        const summary = {
+            addHeading() { return this; },
+            addLink() { return this; },
+            async write() {},
+        };
+        const core = {
+            info() {},
+            warning(msg) { warnings.push(msg); },
+            summary,
+        };
+        const context = {
+            eventName: 'workflow_dispatch',
+            ref: 'refs/heads/main',
+            sha: 'sha-125',
+            runId: 78,
+            repo: { owner: 'owner', repo: 'repo' },
+        };
+
+        await publish({ github, context, core });
+        assert.equal(warnings.length, 1);
+        assert.match(warnings[0], /main has moved since prepare\(\)/i);
+    } finally {
+        process.chdir(origCwd);
+        if (origVer === undefined) delete process.env.RELEASE_VERSION;
+        else process.env.RELEASE_VERSION = origVer;
+        if (origTag === undefined) delete process.env.RELEASE_TAG;
+        else process.env.RELEASE_TAG = origTag;
+        fs.rmSync(tmp, { recursive: true, force: true });
+    }
+});

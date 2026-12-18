@@ -22,6 +22,20 @@ elif [ -n "${HOME:-}" ]; then
 else
     err "HOME is not set; specify CMINT_INSTALL_DIR explicitly"
 fi
+case "$INSTALL_DIR" in
+    "~")
+        [ -n "${HOME:-}" ] || err "HOME is not set; cannot expand ~"
+        INSTALL_DIR="$HOME"
+        ;;
+    "~/"*)
+        [ -n "${HOME:-}" ] || err "HOME is not set; cannot expand ~/"
+        INSTALL_DIR="$HOME/${INSTALL_DIR#~/}"
+        ;;
+esac
+case "$INSTALL_DIR" in
+    /*) ;;
+    *) INSTALL_DIR="$(pwd)/$INSTALL_DIR" ;;
+esac
 while [ "$INSTALL_DIR" != "/" ] && [ "${INSTALL_DIR%/}" != "$INSTALL_DIR" ]; do
     INSTALL_DIR="${INSTALL_DIR%/}"
 done
@@ -32,10 +46,8 @@ validate_inputs() {
     printf '%s\n' "$REPO" | awk '/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/ { ok = 1 } END { exit(ok ? 0 : 1) }' \
         || err "Invalid CMINT_REPO '$REPO' (expected owner/repo)"
     if [ -n "$CUSTOM_BASE_URL" ]; then
-        case "$CUSTOM_BASE_URL" in
-            https://*|http://localhost*|http://127.0.0.1*|file:///*) ;;
-            *) err "Invalid CMINT_BASE_URL '$CUSTOM_BASE_URL'" ;;
-        esac
+        printf '%s\n' "$CUSTOM_BASE_URL" | awk '/^(https:\/\/|http:\/\/(localhost|127\.0\.0\.1)(:[0-9]+)?(\/|$)|file:\/\/\/)/ { ok = 1 } END { exit(ok ? 0 : 1) }' \
+            || err "Invalid CMINT_BASE_URL '$CUSTOM_BASE_URL'"
     fi
 }
 
@@ -70,7 +82,7 @@ resolve_version() {
         printf '%s\n' "$ver"
         return
     fi
-    latest_url="$(curl --connect-timeout 10 --max-time 30 -fsSIL -o /dev/null -w '%{url_effective}' "https://github.com/$REPO/releases/latest")" \
+    latest_url="$(curl --proto '=https' --proto-redir '=https' --tlsv1.2 --connect-timeout 10 --max-time 30 -fsSIL -o /dev/null -w '%{url_effective}' "https://github.com/$REPO/releases/latest")" \
         || err "Failed to query latest release from https://github.com/$REPO/releases/latest"
     case "$latest_url" in
         */releases/tag/v*)
@@ -151,10 +163,20 @@ main() {
     trap 'exit 143' TERM
 
     say "Downloading cmint $tag ($platform)..."
-    curl --connect-timeout 10 --max-time 120 -fsSL "$base_url/$archive" -o "$tmpdir/$archive" \
-        || err "Failed to download $base_url/$archive"
-    curl --connect-timeout 10 --max-time 30 -fsSL "$base_url/SHA256SUMS.txt" -o "$tmpdir/SHA256SUMS.txt" \
-        || err "Failed to download $base_url/SHA256SUMS.txt"
+    case "$base_url" in
+        https://*)
+            curl --proto '=https' --proto-redir '=https' --tlsv1.2 --connect-timeout 10 --max-time 120 -fsSL "$base_url/$archive" -o "$tmpdir/$archive" \
+                || err "Failed to download $base_url/$archive"
+            curl --proto '=https' --proto-redir '=https' --tlsv1.2 --connect-timeout 10 --max-time 30 -fsSL "$base_url/SHA256SUMS.txt" -o "$tmpdir/SHA256SUMS.txt" \
+                || err "Failed to download $base_url/SHA256SUMS.txt"
+            ;;
+        *)
+            curl --connect-timeout 10 --max-time 120 -fsSL "$base_url/$archive" -o "$tmpdir/$archive" \
+                || err "Failed to download $base_url/$archive"
+            curl --connect-timeout 10 --max-time 30 -fsSL "$base_url/SHA256SUMS.txt" -o "$tmpdir/SHA256SUMS.txt" \
+                || err "Failed to download $base_url/SHA256SUMS.txt"
+            ;;
+    esac
 
     verify_sha256 "$tmpdir/$archive" "$archive" "$tmpdir/SHA256SUMS.txt"
 
@@ -167,11 +189,12 @@ main() {
     staging="$(mktemp "$INSTALL_DIR/.cmint.new.XXXXXX")"
     cp "$tmpdir/bin/cmint" "$staging"
     chmod 755 "$staging"
+    installed_version="$("$staging" --version)" \
+        || err "Staged binary failed executable verification before replacing $INSTALL_DIR/cmint"
+    [ -n "$installed_version" ] || err "Installed binary verification returned empty version"
     mv -f "$staging" "$INSTALL_DIR/cmint"
     staging=""
 
-    installed_version="$("$INSTALL_DIR/cmint" --version)"
-    [ -n "$installed_version" ] || err "Installed binary verification returned empty version"
     say "Installed $installed_version to $INSTALL_DIR/cmint"
 
     case ":${PATH:-}:" in

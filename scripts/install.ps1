@@ -24,7 +24,7 @@ function Resolve-CmintLatestVersion {
         # Fall back to GitHub REST API below if redirect probing is blocked.
     }
 
-    $release = Invoke-RestMethod -Uri "https://api.github.com/repos/$Repo/releases/latest" -Headers @{ 'User-Agent' = 'cmint-installer' }
+    $release = Invoke-RestMethod -TimeoutSec 20 -Uri "https://api.github.com/repos/$Repo/releases/latest" -Headers @{ 'User-Agent' = 'cmint-installer' }
     if (-not $release -or -not $release.tag_name) {
         throw "Could not resolve latest release from $latestPage"
     }
@@ -66,7 +66,7 @@ function Save-CmintAsset {
         [System.IO.File]::Copy($localPath, $Destination, $true)
         return
     }
-    Invoke-WebRequest -Uri $Uri -OutFile $Destination -UseBasicParsing
+    Invoke-WebRequest -TimeoutSec 120 -Uri $Uri -OutFile $Destination -UseBasicParsing
 }
 
 function Get-CmintFileSha256 {
@@ -109,6 +109,11 @@ function Add-CmintUserPath {
             $newRawPath = (($rawEntries + $InstallDir) -join ';')
             # Write as ExpandString (REG_EXPAND_SZ) so existing %USERPROFILE% / %SystemRoot% entries stay intact.
             $envKey.SetValue('Path', $newRawPath, [Microsoft.Win32.RegistryValueKind]::ExpandString)
+            try {
+                Add-Type -Namespace CmintNative -Name Win32 -MemberDefinition '[DllImport("user32.dll", SetLastError=true, CharSet=CharSet.Auto)] public static extern IntPtr SendMessageTimeout(IntPtr hWnd, uint Msg, UIntPtr wParam, string lParam, uint fuFlags, uint uTimeout, out UIntPtr lpdwResult);' -ErrorAction Stop | Out-Null
+                $dummy = [UIntPtr]::Zero
+                [void][CmintNative.Win32]::SendMessageTimeout([IntPtr]0xffff, 0x001A, [UIntPtr]::Zero, 'Environment', 2, 2000, [ref]$dummy)
+            } catch {}
             return $true
         }
         return $false
@@ -135,6 +140,15 @@ function Install-Cmint {
     } else {
         throw 'LOCALAPPDATA is not set; specify CMINT_INSTALL_DIR explicitly'
     }
+    if ($rawInstallDir -eq '~') {
+        $homeDir = if ($env:USERPROFILE) { $env:USERPROFILE } else { $env:HOME }
+        if (-not $homeDir) { throw 'USERPROFILE/HOME is not set; cannot expand ~' }
+        $rawInstallDir = $homeDir
+    } elseif ($rawInstallDir -like '~/*' -or $rawInstallDir -like '~\*') {
+        $homeDir = if ($env:USERPROFILE) { $env:USERPROFILE } else { $env:HOME }
+        if (-not $homeDir) { throw 'USERPROFILE/HOME is not set; cannot expand ~' }
+        $rawInstallDir = Join-Path $homeDir ($rawInstallDir.Substring(2))
+    }
     $installDir = [System.IO.Path]::GetFullPath($rawInstallDir)
     $rootPath = [System.IO.Path]::GetPathRoot($installDir)
     if ($installDir -ne $rootPath) {
@@ -157,7 +171,7 @@ function Install-Cmint {
     $archive = "cmint-$resolvedVersion-$platform.zip"
     if ($env:CMINT_BASE_URL) {
         $customBase = $env:CMINT_BASE_URL.TrimEnd('/')
-        if ($customBase -notmatch '^(https://|http://localhost|http://127\.0\.0\.1|file:///)') {
+        if ($customBase -notmatch '^(https://|http://(localhost|127\.0\.0\.1)(:[0-9]+)?(/|$)|file:///)') {
             throw "Invalid CMINT_BASE_URL '$customBase'"
         }
         $baseUrl = $customBase
@@ -219,6 +233,11 @@ function Install-Cmint {
         # Windows blocks overwriting a running executable, but allows renaming it.
         $staging = Join-Path $installDir ("cmint.exe.new." + [System.Guid]::NewGuid().ToString('N'))
         [System.IO.File]::Copy($binarySource, $staging, $true)
+        $global:LASTEXITCODE = 0
+        $stagedVer = (& $staging --version 2>&1 | Out-String).Trim()
+        if ($LASTEXITCODE -ne 0 -or -not $stagedVer) {
+            throw "Staged binary verification failed before swap (exit code $LASTEXITCODE): $stagedVer"
+        }
 
         $backup = $null
         if ([System.IO.File]::Exists($binaryDest)) {
@@ -233,9 +252,17 @@ function Install-Cmint {
         try {
             [System.IO.File]::Move($staging, $binaryDest)
             $staging = $null
+            $global:LASTEXITCODE = 0
+            $versionOut = (& $binaryDest --version 2>&1 | Out-String).Trim()
+            if ($LASTEXITCODE -ne 0 -or -not $versionOut) {
+                throw "Installed binary verification failed (exit code $LASTEXITCODE): $versionOut"
+            }
         } catch {
-            if ($backup -and [System.IO.File]::Exists($backup) -and -not [System.IO.File]::Exists($binaryDest)) {
-                try { [System.IO.File]::Move($backup, $binaryDest) } catch {}
+            if ($backup -and [System.IO.File]::Exists($backup)) {
+                try {
+                    if ([System.IO.File]::Exists($binaryDest)) { [System.IO.File]::Delete($binaryDest) }
+                    [System.IO.File]::Move($backup, $binaryDest)
+                } catch {}
             }
             throw
         }
@@ -261,11 +288,6 @@ function Install-Cmint {
             $env:Path = if ($env:Path) { "$installDir;$env:Path" } else { $installDir }
         }
 
-        $global:LASTEXITCODE = 0
-        $versionOut = (& $binaryDest --version 2>&1 | Out-String).Trim()
-        if ($LASTEXITCODE -ne 0 -or -not $versionOut) {
-            throw "Installed binary verification failed (exit code $LASTEXITCODE): $versionOut"
-        }
         Write-Host "Installed $versionOut to $binaryDest"
         Write-Host "Run 'cmint doctor' to inspect your local C++ toolchain."
         $global:LASTEXITCODE = 0

@@ -22,7 +22,7 @@ add_library(cmint_core STATIC
     src/eject.cpp
     src/generator.cpp
     src/interaction.cpp
-    src/platform.cpp
+    src/platform_process.cpp
     src/seed_docs.cpp
     src/status.cpp
     src/storage.cpp
@@ -32,7 +32,9 @@ add_library(cmint_core STATIC
     src/structure_kit_class.cpp
     src/structure_target.cpp
     src/structure_validate.cpp
+    src/toolchain.cpp
     src/tree.cpp
+    src/upgrade.cpp
     src/vendor_cmake.cpp
     src/vendor_copy.cpp
     src/vendor_ops.cpp

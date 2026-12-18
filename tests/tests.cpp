@@ -1527,6 +1527,34 @@ void batch3_audit_regressions(const fs::path& root) {
               "eject_project left temporary staging directory behind: " + fname);
     }
 }
+
+void batch4_audit_regressions() {
+    const auto same_ver = upgrade_command(CMINT_VERSION, "", false, true, false, false);
+    check(!same_ver.update_available && same_ver.target_version == CMINT_VERSION,
+          "upgrade_command to current version should be a no-op without --force");
+
+    rejects([&] { (void)upgrade_command("0.0.9", "", false, true, false, false); },
+            "without --force");
+
+    const auto dry_downgrade = upgrade_command("0.0.9", "~/custom-bin", false, false, true, false);
+    check(dry_downgrade.target_version == "0.0.9",
+          "upgrade_command --dry-run without --yes should preview cleanly without prompting");
+
+    const auto launcher = find_compiler_launcher();
+    check(launcher.empty() || launcher.find("/Cellar/") == std::string::npos,
+          "find_compiler_launcher must preserve symlink instead of Cellar path: " + launcher);
+
+#ifdef __APPLE__
+    for (const auto& tc : discover_toolchains()) {
+        check(!(tc.compiler == "/usr/bin/g++" && tc.family == "gcc"),
+              "/usr/bin/g++ on macOS must not be mislabeled as gcc");
+    }
+#endif
+
+#ifndef _WIN32
+    rejects([&] { (void)run({"/bin/sh", "-c", "sleep 5"}, {}, {}, 1); }, "timed out");
+#endif
+}
 }
 
 int main() {
@@ -1546,6 +1574,7 @@ int main() {
         batch1_audit_regressions(root / "batch1-regressions");
         batch2_audit_regressions(root / "batch2-regressions");
         batch3_audit_regressions(root / "batch3-regressions");
+        batch4_audit_regressions();
         fs::remove_all(root);
         std::cout << "All cmint tests passed\n";
         return 0;

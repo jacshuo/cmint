@@ -323,4 +323,10 @@ public:
 
 Files render_seed_docs(const Json& config);
 
+fs::path current_executable_path();
+std::string expand_user_path(const std::string& raw);
+bool is_strict_semver(const std::string& v);
+int compare_semver(const std::string& a, const std::string& b);
+std::optional<std::string> query_latest_cmint_version();
+
 } // namespace cmint::detail

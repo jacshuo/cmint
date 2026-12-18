@@ -199,6 +199,12 @@ async function publish({ github, context, core }) {
         });
     }
     let makeLatest = 'true';
+    if (github.rest?.repos?.getBranch) {
+        const branch = await github.rest.repos.getBranch({ ...repo, branch: 'main' });
+        if (branch?.data?.commit?.sha && branch.data.commit.sha !== context.sha) {
+            core.warning('main has moved since prepare(); keeping tag-based latest selection');
+        }
+    }
     if (github.paginate && github.rest?.repos?.listTags) {
         const latestTags = await github.paginate(github.rest.repos.listTags, {
             ...repo, per_page: 100,
