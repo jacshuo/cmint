@@ -449,11 +449,11 @@ invoke_check -- add target net -C "$PROJECT" --type SHARED --yes
 invoke_check -- add target worker -C "$PROJECT" --type EXECUTABLE --yes
 invoke_check -- add kit http -C "$PROJECT" --target net --visibility public --yes
 invoke_check -- add kit cache -C "$PROJECT" --target net --yes
-[[ -f "$PROJECT/libraries/net/src/http/kit.cpp" ]] && assert_true 1 "kit cpp" || assert_true 0 "Ordinary kit omitted implementation"
+[[ -f "$PROJECT/libraries/net/src/http/http_kit.cpp" ]] && assert_true 1 "kit cpp" || assert_true 0 "Ordinary kit omitted implementation"
 
 invoke_check --input $'\ny\n' -- add kit exegeneric -C "$PROJECT" --target sample --depends -
 assert_true "$([[ "$(regex_match "$LAST_OUT" "Visibility")" == "0" ]] && echo 1 || echo 0)" "EXE kit asked for visibility"
-[[ ! -f "$PROJECT/apps/sample/src/exegeneric/kit.cpp" ]] && assert_true 1 "template kit header-only" || assert_true 0 "Template kit has implementation"
+[[ ! -f "$PROJECT/apps/sample/src/exegeneric/exegeneric_kit.cpp" ]] && assert_true 1 "template kit header-only" || assert_true 0 "Template kit has implementation"
 check_unchanged --error "must be internal" -- edit kit exegeneric -C "$PROJECT" --visibility public --yes
 invoke_check -- remove kit exegeneric -C "$PROJECT" --yes
 
@@ -464,7 +464,7 @@ invoke_check --input $'\n\n\ny\n\n\n' -- add class Box -C "$PROJECT"
 check_unchanged --error "already exists" -- add class Request -C "$PROJECT" --kit http --yes
 check_unchanged --error "Source path" -- add file ../outside.cpp -C "$PROJECT" --yes
 check_unchanged --error "Reserved" -- add file src/con.cpp -C "$PROJECT" --yes
-check_unchanged --error "Duplicate file" -- add file src/LIBRARY.cpp -C "$PROJECT" --yes
+check_unchanged --error "Duplicate file" -- add file src/SAMPLE_CORE.cpp -C "$PROJECT" --yes
 check_unchanged --error "visibility must match" -- add file libraries/net/src/cache/bad.hpp -C "$PROJECT" --kit cache --visibility public --yes
 check_unchanged --error "Only library" -- edit target sample_core -C "$PROJECT" --links sample --yes
 invoke_check -- edit target net -C "$PROJECT" --links sample_core --scope PRIVATE --yes
@@ -484,8 +484,8 @@ invoke_check -- edit class Request -C "$PROJECT" --name HttpRequest --yes
 invoke_check -- edit kit http -C "$PROJECT" --name transport --namespace sample::net::transport --yes
 invoke_check -- edit target net -C "$PROJECT" --name network --yes
 invoke_check -- edit target sample_core -C "$PROJECT" --name engine --yes
-invoke_check -- edit file include/sample/library.hpp -C "$PROJECT" --name include/sample/greeting.hh --yes
-invoke_check -- edit file src/library.cpp -C "$PROJECT" --name src/greeting.cc --yes
+invoke_check -- edit file include/sample/engine_lib.hpp -C "$PROJECT" --name include/sample/greeting.hh --yes
+invoke_check -- edit file src/engine_lib.cpp -C "$PROJECT" --name src/greeting.cc --yes
 
 EXTRA="$PROJECT/src/existing.cpp"
 ORIGINAL_EXTRA=$'// User source must survive registration.\nint existing() { return 7; }\n'
@@ -528,7 +528,7 @@ invoke_check -- edit target e2e_t2 -C "$PROJECT" --add-link e2e_t1
 invoke_check -- edit target e2e_t2 -C "$PROJECT" --remove-link e2e_t1
 invoke_check -- edit target e2e_t2 -C "$PROJECT" --add-link e2e_t1 --yes
 invoke_check -- edit target e2e_t1 -C "$PROJECT" --name e2e_t1_ren --namespace sample::e2e_t1_ren --yes
-[[ -f "$PROJECT/libraries/e2e_t1_ren/include/sample/e2e_t1_ren/library.hpp" && ! -d "$PROJECT/libraries/e2e_t1" ]] \
+[[ -f "$PROJECT/libraries/e2e_t1_ren/include/sample/e2e_t1_ren/e2e_t1_ren_lib.hpp" && ! -d "$PROJECT/libraries/e2e_t1" ]] \
     && assert_true 1 "target rename relocated root and includePrefix" \
     || assert_true 0 "Target rename did not relocate root/includePrefix cleanly"
 invoke_check -- add test e2e_u1 -C "$PROJECT" --target e2e_t1_ren --type unit --yes
@@ -537,7 +537,7 @@ invoke_check -- remove target e2e_t1_ren -C "$PROJECT" --force --yes
     && assert_true 1 "force remove target unlinked dependents and tests" \
     || assert_true 0 "Force remove target left files or failed to unlink"
 invoke_check -- remove target e2e_t2 -C "$PROJECT" --yes
-[[ ! -f "$PROJECT/libraries/e2e_t2/src/library.cpp" ]] && assert_true 1 "batch target/test lifecycle" || assert_true 0 "Batch target/test cleanup left files"
+[[ ! -f "$PROJECT/libraries/e2e_t2/src/e2e_t2_lib.cpp" ]] && assert_true 1 "batch target/test lifecycle" || assert_true 0 "Batch target/test cleanup left files"
 
 # 4. Interactive paging & recovery across targets, kits, classes, files.
 PICKER_PROJECT="$WORK/interactive selections"
@@ -599,10 +599,10 @@ fi
 invoke_check -- add kit normal -C "$DEFAULTS" --target defaults_core --yes
 invoke_check -- add kit generic -C "$DEFAULTS" --target defaults_core --template --yes
 invoke_check -- add class Item -C "$DEFAULTS" --kit normal --yes
-[[ -f "$DEFAULTS/include/defaults/library.hxx" ]] && assert_true 1 "default hxx" || assert_true 0 "Default header suffix is not hxx"
-[[ -f "$DEFAULTS/src/normal/kit.cxx" ]] && assert_true 1 "default cxx" || assert_true 0 "Default kit implementation suffix is not cxx"
+[[ -f "$DEFAULTS/include/defaults/defaults_core.hxx" ]] && assert_true 1 "default hxx" || assert_true 0 "Default header suffix is not hxx"
+[[ -f "$DEFAULTS/src/normal/normal_kit.cxx" ]] && assert_true 1 "default cxx" || assert_true 0 "Default kit implementation suffix is not cxx"
 [[ -f "$DEFAULTS/src/normal/item.cxx" ]] && assert_true 1 "class inherits cxx" || assert_true 0 "Class did not inherit project suffixes"
-[[ ! -f "$DEFAULTS/src/generic/kit.cxx" ]] && assert_true 1 "generic header-only" || assert_true 0 "Generic kit should be header-only"
+[[ ! -f "$DEFAULTS/src/generic/generic_kit.cxx" ]] && assert_true 1 "generic header-only" || assert_true 0 "Generic kit should be header-only"
 invoke_check -- test "$DEFAULTS"
 invoke_check --error "Unsupported sourceExtension" -- new "$WORK/invalid-suffix" --yes --no-local --source-extension txt
 
@@ -764,7 +764,7 @@ invoke_check -- add test core-check -C "$PROJECT" --target engine --yes
 invoke_check -- add test app-check -C "$PROJECT" --target sample --yes
 invoke_check -- add kit test-fixtures -C "$PROJECT" --target core-check --yes
 invoke_check -- add file helper.cpp -C "$PROJECT" --target core-check --yes
-invoke_check -- edit file tests/core-check/src/main.cpp -C "$PROJECT" --name checks.cpp --yes
+invoke_check -- edit file tests/core-check/src/core_check_test.cpp -C "$PROJECT" --name checks.cpp --yes
 
 ARG_CHECK=$'#include <string>\nint main(int argc, char** argv) {\n    const char* expected[] = {"hello world", "semi;colon", "${literal}", "quoted\\"value", "back\\\\slash", "", "\\nleading", "]=]"};\n    if (argc != 9) return 1;\n    for (int i = 1; i < argc; ++i)\n        if (std::string(argv[i]) != expected[i - 1]) return i + 1;\n    return 0;\n}\n'
 write_fixture "$PROJECT/tests/core-check/src/checks.cpp" "$ARG_CHECK"
@@ -901,7 +901,7 @@ invoke_check -- edit target hdrlib -C "$PROJECT" --add-define HDR_MAGIC=42,HDR_T
 invoke_check -- edit target hdrlib -C "$PROJECT" --remove-define HDR_TEMP --yes
 check_unchanged --error "Define not found" -- edit target hdrlib -C "$PROJECT" --remove-define ABSENT_MACRO --yes
 invoke_check -- edit target sample -C "$PROJECT" --links engine,hdrlib --warnings-as-errors true --yes
-write_fixture "$PROJECT/apps/sample/src/ide_created.cpp" $'#include <sample/hdrlib/library.hpp>\n#if HDR_MAGIC != 42\n#error "HDR_MAGIC define not propagated"\n#endif\nint ide_created() { sample::hdrlib::initialize(); return 0; }\n'
+write_fixture "$PROJECT/apps/sample/src/ide_created.cpp" $'#include <sample/hdrlib/hdrlib_lib.hpp>\n#if HDR_MAGIC != 42\n#error "HDR_MAGIC define not propagated"\n#endif\nint ide_created() { sample::hdrlib::initialize(); return 0; }\n'
 invoke_check -- status -C "$PROJECT" --json
 assert_true "$(regex_match "$LAST_OUT" 'ide_created\.cpp')" "status --json missed untracked IDE file"
 invoke_check -- status -C "$PROJECT" --sync --dry-run --yes
@@ -909,7 +909,7 @@ invoke_check -- status -C "$PROJECT" --sync --yes
 invoke_check -- status -C "$PROJECT"
 invoke_check -- build "$PROJECT"
 invoke_check -- install -C "$PROJECT" --prefix "$WORK/sdk-out"
-[[ -f "$WORK/sdk-out/include/sample/hdrlib/library.hpp" ]] && assert_true 1 "installed INTERFACE header" || assert_true 0 "install missed INTERFACE target header"
+[[ -f "$WORK/sdk-out/include/sample/hdrlib/hdrlib_lib.hpp" ]] && assert_true 1 "installed INTERFACE header" || assert_true 0 "install missed INTERFACE target header"
 [[ -f "$WORK/sdk-out/bin/sample" ]] && assert_true 1 "installed executable" || assert_true 0 "install missed executable"
 rm -f "$PROJECT/apps/sample/src/ide_created.cpp"
 invoke_check -- status -C "$PROJECT" --sync --yes
@@ -1105,7 +1105,7 @@ check_unchanged --error "project-relative" -- edit target sample -C "$PROJECT" -
 check_unchanged --error "Only EXECUTABLE targets can enable gui" -- edit target engine -C "$PROJECT" --gui true --yes
 invoke_check -- edit target engine -C "$PROJECT" --exceptions false --rtti false --yes
 
-write_fixture "$PROJECT/apps/sample/src/main.cpp" $'#include <fstream>\n#include <iostream>\n#include <string>\n#include <math_sdk/library.hxx>\nint main(int, char** argv) {\n    const std::string exe(argv[0]);\n    const auto slash = exe.find_last_of("/\\\\");\n    const std::string dir = slash == std::string::npos ? "." : exe.substr(0, slash);\n    std::ifstream a(dir + "/assets/hello.txt"), c(dir + "/configs/app.cfg");\n    std::string av, cv;\n    std::getline(a, av); std::getline(c, cv);\n    std::cout << math_sdk::greeting() << "|" << av << "|" << cv << "\\n";\n    return (av == "ASSET_OK_42" && cv == "MODE=PROD") ? 0 : 3;\n}\n'
+write_fixture "$PROJECT/apps/sample/src/main.cpp" $'#include <fstream>\n#include <iostream>\n#include <string>\n#include <math_sdk/math_sdk_core.hxx>\nint main(int, char** argv) {\n    const std::string exe(argv[0]);\n    const auto slash = exe.find_last_of("/\\\\");\n    const std::string dir = slash == std::string::npos ? "." : exe.substr(0, slash);\n    std::ifstream a(dir + "/assets/hello.txt"), c(dir + "/configs/app.cfg");\n    std::string av, cv;\n    std::getline(a, av); std::getline(c, cv);\n    std::cout << math_sdk::greeting() << "|" << av << "|" << cv << "\\n";\n    return (av == "ASSET_OK_42" && cv == "MODE=PROD") ? 0 : 3;\n}\n'
 invoke_check -- build "$PROJECT"
 invoke_check -- run -C "$PROJECT" sample
 assert_true "$(regex_match "$LAST_OUT" 'ASSET_OK_42\|MODE=PROD')" "PREFIX SDK + runtime assets run failed: $LAST_OUT"
@@ -1116,8 +1116,8 @@ invoke_check -- install -C "$PROJECT" --prefix "$WORK/assets-sdk-out"
 # Test framework templates (catch2 / gtest), ci init (CLI + interactive + overwrite guard), doctor --check-update, upgrade --dry-run.
 invoke_check -- add test catch-tpl -C "$PROJECT" --target engine --type unit --framework catch2 --yes
 invoke_check -- add test gtest-tpl -C "$PROJECT" --target engine --type unit --framework gtest --yes
-grep -q "catch2/catch_test_macros.hpp" "$PROJECT/tests/catch-tpl/src/main.cpp" && assert_true 1 "catch2 template generated" || assert_true 0 "catch2 template missing"
-grep -q "gtest/gtest.h" "$PROJECT/tests/gtest-tpl/src/main.cpp" && assert_true 1 "gtest template generated" || assert_true 0 "gtest template missing"
+grep -q "catch2/catch_test_macros.hpp" "$PROJECT/tests/catch-tpl/src/catch_tpl_test.cpp" && assert_true 1 "catch2 template generated" || assert_true 0 "catch2 template missing"
+grep -q "gtest/gtest.h" "$PROJECT/tests/gtest-tpl/src/gtest_tpl_test.cpp" && assert_true 1 "gtest template generated" || assert_true 0 "gtest template missing"
 invoke_check -- remove test catch-tpl -C "$PROJECT" --yes
 invoke_check -- remove test gtest-tpl -C "$PROJECT" --yes
 

@@ -43,14 +43,19 @@ void apply_kit_entity(StructureContext& ctx, const std::string& action, const st
                                  {"namespace", ns},
                                  {"template", templated},
                                  {"depends", Json::array()}});
-            const auto path = file_base(t, visibility, kname) + "kit" + header_extension(c);
+            const auto stem = kit_entry_stem(kname);
+            const auto path = file_base(t, visibility, kname) + stem + header_extension(c);
             add_file(c, path, owner, visibility, kname);
             ctx.reserve(path, guarded_header(c, path, "namespace " + ns + " {\n}\n"));
             if (!templated) {
-                const auto source = prefix(t) + "src/" + kname + "/kit" + source_extension(c);
-                const auto include = fs::path(path).lexically_relative(fs::path(source).parent_path()).generic_string();
+                const auto source = prefix(t) + "src/" + kname + "/" + stem + source_extension(c);
+                const auto include = visibility == "public"
+                    ? include_prefix(t) + "/" + kname + "/" + stem + header_extension(c)
+                    : fs::path(path).lexically_relative(fs::path(source).parent_path()).generic_string();
                 add_file(c, source, owner, visibility, kname);
-                ctx.reserve(source, owned_source_banner() + "#include \"" + include + "\"\n\nnamespace " + ns + " {\n}\n");
+                ctx.reserve(source, owned_source_banner() + "#include " + (visibility == "public" ? "<" : "\"") +
+                                        include + (visibility == "public" ? ">\n\n" : "\"\n\n") +
+                                        "namespace " + ns + " {\n}\n");
             }
             kit_targets.push_back(kname);
         }
@@ -147,17 +152,25 @@ void apply_kit_entity(StructureContext& ctx, const std::string& action, const st
             kit["template"] = confirm("Template kit (new classes default to templates)",
                                       kit.value("template", false));
         }
+        const auto old_stem = kit_entry_stem(name);
+        const auto new_stem = kit_entry_stem(renamed);
         for (auto& f : c["files"]) {
             if (f.at("kit") != name) continue;
             const auto p = f.at("path").get<std::string>();
             f["kit"] = renamed;
             f["visibility"] = visibility;
+            const bool can_rename_entry = (renamed != name) && !is_class_owned_file(ctx.old, p);
             if (p.starts_with(before)) {
-                ctx.move(p, after + p.substr(before.size()));
+                auto rel = p.substr(before.size());
+                if (can_rename_entry) rel = rename_entry_leaf(rel, old_stem, new_stem);
+                ctx.move(p, after + rel);
             } else {
                 const auto from = prefix(t) + "src/" + name + "/";
-                if (p.starts_with(from))
-                    ctx.move(p, prefix(t) + "src/" + renamed + "/" + p.substr(from.size()));
+                if (p.starts_with(from)) {
+                    auto rel = p.substr(from.size());
+                    if (can_rename_entry) rel = rename_entry_leaf(rel, old_stem, new_stem);
+                    ctx.move(p, prefix(t) + "src/" + renamed + "/" + rel);
+                }
             }
         }
         for (auto& cls : c["classes"])

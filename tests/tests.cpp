@@ -166,7 +166,7 @@ void exercise(const fs::path& root) {
     const auto root_database = "CompileFlags:\n  CompilationDatabase: .\n";
     check(read_text(clangd) == root_database, "New clangd configuration must use the project root");
     write(clangd, "CompileFlags:\r\n  CompilationDatabase: build/local\r\n");
-    const auto source = root / "src/library.cpp";
+    const auto source = root / "src/hello_world_core.cpp";
     const auto user_code = read_text(source) + "\n// User-owned code\n";
     write(source, user_code);
     config["standard"] = 20;
@@ -235,27 +235,27 @@ void structure(const fs::path& root) {
                        const std::string& name, const Json& options = Json::object(), bool preview = false) {
         structure_command(root, action, kind, name, options, true, preview);
     };
-    const auto original = read_text(root / "src/library.cpp");
-    command("edit", "file", "src/library.cpp", {{"name", "src/greeting.cpp"}}, true);
-    check(read_text(root / "src/library.cpp") == original && !fs::exists(root / "src/greeting.cpp"),
+    const auto original = read_text(root / "src/demo_core.cpp");
+    command("edit", "file", "src/demo_core.cpp", {{"name", "src/greeting.cpp"}}, true);
+    check(read_text(root / "src/demo_core.cpp") == original && !fs::exists(root / "src/greeting.cpp"),
           "Rename dry run must not move business files");
-    command("edit", "file", "src/library.cpp", {{"name", "src/greeting.cpp"}});
-    command("edit", "file", "include/demo/library.hpp", {{"name", "include/demo/greeting.hpp"}});
+    command("edit", "file", "src/demo_core.cpp", {{"name", "src/greeting.cpp"}});
+    command("edit", "file", "include/demo/demo_core.hpp", {{"name", "include/demo/greeting.hpp"}});
     command("edit", "file", "src/internal/message.hpp", {{"name", "src/internal/text.hpp"}});
     check(read_text(root / "src/greeting.cpp").find("#include <demo/greeting.hpp>") != std::string::npos &&
           read_text(root / "src/greeting.cpp").find("text.hpp") != std::string::npos, "Rename must rewrite resolved includes");
     check(read_text(root / "tests/smoke.cpp").find("<demo/greeting.hpp>") != std::string::npos, "Smoke includes updated");
     c = project_config(root);
     save_project(root, c, Json::object(), false, false);
-    check(!fs::exists(root / "src/library.cpp") && !fs::exists(root / "include/demo/library.hpp"),
+    check(!fs::exists(root / "src/demo_core.cpp") && !fs::exists(root / "include/demo/demo_core.hpp"),
           "Renamed seed files must not be recreated");
     command("add", "target", "net", {{"type", "SHARED"}});
     command("add", "kit", "http", {{"target", "net"}, {"visibility", "public"}});
-    check(read_text(root / "libraries/net/src/http/kit.cpp").find("kit.hpp") != std::string::npos,
+    check(read_text(root / "libraries/net/src/http/http_kit.cpp").find("<demo/net/http/http_kit.hpp>") != std::string::npos,
           "Ordinary kits need a registered implementation including their header");
     command("add", "kit", "generic", {{"target", "demo"}, {"template", true}});
-    check(fs::exists(root / "apps/demo/src/generic/kit.hpp") &&
-          !fs::exists(root / "apps/demo/src/generic/kit.cpp"), "Template kit must remain header-only");
+    check(fs::exists(root / "apps/demo/src/generic/generic_kit.hpp") &&
+          !fs::exists(root / "apps/demo/src/generic/generic_kit.cpp"), "Template kit must remain header-only");
     rejects([&] { command("edit", "kit", "generic", {{"visibility", "public"}}); }, "must be internal");
     command("remove", "kit", "generic");
     command("add", "class", "Request", {{"kit", "http"}});
@@ -263,7 +263,7 @@ void structure(const fs::path& root) {
     command("add", "kit", "storage", {{"target", "net"}, {"visibility", "internal"}});
     command("add", "class", "Store", {{"kit", "storage"}});
     command("edit", "kit", "storage", {{"visibility", "public"}});
-    check(read_text(root / "libraries/net/src/storage/kit.cpp").find("demo/net/storage/kit.hpp") != std::string::npos,
+    check(read_text(root / "libraries/net/src/storage/storage_kit.cpp").find("<demo/net/storage/storage_kit.hpp>") != std::string::npos,
           "Changing kit visibility must update its implementation include");
     check(read_text(root / "libraries/net/include/demo/net/storage/store.hpp").find("class DEMO_NET_EXPORT Store") != std::string::npos,
           "Promoting a kit must export ordinary library classes");
@@ -288,7 +288,7 @@ void structure(const fs::path& root) {
         initialize_structure(pragma_cfg);
         validate_config(pragma_cfg);
         const auto pragma_seeds = render_seeds(pragma_cfg);
-        const auto& lib_h = pragma_seeds.at("include/pragma_demo/library.hxx");
+        const auto& lib_h = pragma_seeds.at("include/pragma_demo/pragma_demo_core.hxx");
         check(lib_h.find("#pragma once\n") != std::string::npos &&
               lib_h.find("#ifndef CMINT_") == std::string::npos &&
               lib_h.find("/**") == 0, "headerGuard=pragma generates #pragma once headers with block banner");
@@ -314,11 +314,19 @@ void structure(const fs::path& root) {
           renamed.find("1'000") != std::string::npos, "Class rename must preserve comments and literals");
     command("edit", "kit", "http", {{"name", "transport"}, {"namespace", "demo::net::transport"}});
     check(fs::exists(root / "libraries/net/include/demo/net/transport/http_request.hpp") &&
-          !fs::exists(root / "libraries/net/src/http/http_request.cpp"), "Kit rename moves owned files");
+          fs::exists(root / "libraries/net/include/demo/net/transport/transport_kit.hpp") &&
+          !fs::exists(root / "libraries/net/include/demo/net/transport/http_kit.hpp") &&
+          !fs::exists(root / "libraries/net/src/http/http_request.cpp") &&
+          !fs::exists(root / "libraries/net/src/transport/http_kit.cpp"), "Kit rename moves owned files and renames kit entry files");
     check(read_text(root / "libraries/net/src/transport/http_request.cpp").find("namespace demo::net::transport") != std::string::npos,
           "Kit namespace rename updates business code");
-    check(read_text(root / "libraries/net/src/transport/kit.cpp").find("namespace demo::net::transport") != std::string::npos,
-          "Kit rename must move and rewrite its implementation");
+    const auto renamed_kit_src = read_text(root / "libraries/net/src/transport/transport_kit.cpp");
+    check(renamed_kit_src.find("namespace demo::net::transport") != std::string::npos &&
+          renamed_kit_src.find("#include <demo/net/transport/transport_kit.hpp>") != std::string::npos,
+          "Kit rename must move and rewrite its implementation and include");
+    check(read_text(root / "libraries/net/include/demo/net/transport/transport_kit.hpp")
+              .find("CMINT_LIBRARIES_NET_INCLUDE_DEMO_NET_TRANSPORT_TRANSPORT_KIT_HPP_INCLUDED") != std::string::npos,
+          "Kit rename must update kit header include guard");
     command("edit", "target", "demo", {{"links", "net,demo_core"}});
     rejects([&] { command("remove", "target", "net"); }, "still linked");
     command("edit", "target", "net", {{"links", "demo_core"}});
@@ -418,9 +426,9 @@ void managed_tests(const fs::path &root) {
           "Tests must not become application targets or create extra smoke tests");
     command("add", "kit", "fixtures", {{"target", "core-check"}});
     command("add", "file", "helper.cxx", {{"target", "core-check"}});
-    const auto business = std::string("#include \"fixtures/kit.hxx\"\nint main() { return 0; }\n");
-    write(root / "tests/core-check/src/main.cxx", business);
-    command("edit", "file", "tests/core-check/src/main.cxx", {{"name", "checks.cxx"}});
+    const auto business = std::string("#include \"fixtures/fixtures_kit.hxx\"\nint main() { return 0; }\n");
+    write(root / "tests/core-check/src/core_check_test.cxx", business);
+    command("edit", "file", "tests/core-check/src/core_check_test.cxx", {{"name", "checks.cxx"}});
     command("edit", "test", "core-check",
             {{"name", "renamed"},
              {"enabled", "false"},
@@ -428,7 +436,7 @@ void managed_tests(const fs::path &root) {
              {"timeout", "45"}});
     check(read_text(root / "tests/renamed/src/checks.cxx") == business &&
               !fs::exists(root / "tests/core-check/src/checks.cxx") &&
-              fs::exists(root / "tests/renamed/src/fixtures/kit.hxx"),
+              fs::exists(root / "tests/renamed/src/fixtures/fixtures_kit.hxx"),
           "Test rename must move owned files/kits and preserve business contents");
     c = project_config(root);
     const auto generated = render_shared(c);
@@ -595,7 +603,7 @@ void ergonomics_and_toolchain(const fs::path& root) {
 
     // 5b. Template files (.tpp/.inl), persistent template kits, split templates, class conversion,
     // conditional/string defines, version header generation, and header guard migration.
-    check(source_guard("include/ergo/library.hxx") == "CMINT_INCLUDE_ERGO_LIBRARY_HXX_INCLUDED",
+    check(source_guard("include/ergo/ergo_core.hxx") == "CMINT_INCLUDE_ERGO_ERGO_CORE_HXX_INCLUDED",
           "source_guard should produce readable include guard names");
     check(fs::exists(root / ".cmint/cmake/templates/ergo_core_version.hxx.in") &&
               fs::exists(root / ".cmint/cmake/templates/hdrkit_version.hxx.in"),
@@ -664,14 +672,14 @@ void ergonomics_and_toolchain(const fs::path& root) {
     auto [to_pragma_changes, to_pragma_exp] = plan_header_guard_migration(root, mig_cfg);
     check(!to_pragma_changes.empty(), "Expected tracked headers to migrate to #pragma once");
     save_project(root, mig_cfg, local_config(root), false, false, to_pragma_changes, to_pragma_exp, project_config(root));
-    check(read_text(root / "include/ergo/library.hxx").find("#pragma once") != std::string::npos &&
-              read_text(root / "include/ergo/library.hxx").find("#ifndef ") == std::string::npos,
+    check(read_text(root / "include/ergo/ergo_core.hxx").find("#pragma once") != std::string::npos &&
+              read_text(root / "include/ergo/ergo_core.hxx").find("#ifndef ") == std::string::npos,
           "Migration to #pragma once did not convert tracked header");
     mig_cfg["headerGuard"] = "guard";
     auto [to_guard_changes, to_guard_exp] = plan_header_guard_migration(root, mig_cfg);
     save_project(root, mig_cfg, local_config(root), false, false, to_guard_changes, to_guard_exp, project_config(root));
-    check(read_text(root / "include/ergo/library.hxx").find("#ifndef CMINT_INCLUDE_ERGO_LIBRARY_HXX_INCLUDED") != std::string::npos &&
-              read_text(root / "include/ergo/library.hxx").find("#pragma once") == std::string::npos,
+    check(read_text(root / "include/ergo/ergo_core.hxx").find("#ifndef CMINT_INCLUDE_ERGO_ERGO_CORE_HXX_INCLUDED") != std::string::npos &&
+              read_text(root / "include/ergo/ergo_core.hxx").find("#pragma once") == std::string::npos,
           "Migration back to include guards did not restore readable guard");
 
     // 5c. Local/prebuilt vendor management (SHARED/STATIC/INTERFACE/CMAKE, --copy, runtime copy, eject).
@@ -756,8 +764,8 @@ void ergonomics_and_toolchain(const fs::path& root) {
     // Catch2 / GTest test framework templates.
     structure_command(root, "add", "test", "catch-demo", {{"target", "ergo_core"}, {"type", "unit"}, {"framework", "catch2"}}, true, false);
     structure_command(root, "add", "test", "gtest-demo", {{"target", "ergo_core"}, {"type", "unit"}, {"framework", "gtest"}}, true, false);
-    check(read_text(root / "tests/catch-demo/src/main.cxx").find("catch2/catch_test_macros.hpp") != std::string::npos &&
-              read_text(root / "tests/gtest-demo/src/main.cxx").find("gtest/gtest.h") != std::string::npos,
+    check(read_text(root / "tests/catch-demo/src/catch_demo_test.cxx").find("catch2/catch_test_macros.hpp") != std::string::npos &&
+              read_text(root / "tests/gtest-demo/src/gtest_demo_test.cxx").find("gtest/gtest.h") != std::string::npos,
           "Catch2/GTest test templates not generated");
 
     // ci init workflow generation.
@@ -960,7 +968,7 @@ void regression_hardening(const fs::path& root) {
     structure_command(root, "add", "target", "net", {{"type", "STATIC"}, {"links", "reg_core"}}, true, false);
     structure_command(root, "edit", "target", "reg", {{"links", "reg_core,net"}}, true, false);
     write(root / "apps/reg/src/main.cpp",
-          "#include <reg/library.hpp>\n#include <reg/net/library.hpp>\n"
+          "#include <reg/reg_core.hpp>\n#include <reg/net/net_lib.hpp>\n"
           "int main() { reg::initialize(); reg::net::initialize(); return 0; }\n");
     structure_command(root, "edit", "target", "reg_core", {{"namespace", "core_ns"}}, true, false);
     const auto app_main = read_text(root / "apps/reg/src/main.cpp");
@@ -1075,8 +1083,8 @@ void force_remove_and_target_rename(const fs::path& root) {
     auto cfg = default_config("cpplearn");
     cfg["tests"] = true;
     save_project(rename_proj, cfg, Json::object(), true, false);
-    const auto lib_hdr_orig = read_text(rename_proj / "include/cpplearn/library.hxx");
-    write(rename_proj / "include/cpplearn/library.hxx",
+    const auto lib_hdr_orig = read_text(rename_proj / "include/cpplearn/cpplearn_core.hxx");
+    write(rename_proj / "include/cpplearn/cpplearn_core.hxx",
           "#include <cpplearn/version.hxx>\n" + lib_hdr_orig +
           "\ninline int ver_probe() { return CPPLEARN_VERSION_MAJOR; }\n");
     structure_command(rename_proj, "add", "kit", "utils",
@@ -1087,12 +1095,16 @@ void force_remove_and_target_rename(const fs::path& root) {
                       {{"name", "engine"}, {"namespace", "engine"}}, true, false);
 
     check(!fs::exists(rename_proj / "include/cpplearn") &&
-              fs::exists(rename_proj / "include/engine/library.hxx") &&
+              fs::exists(rename_proj / "include/engine/engine_lib.hxx") &&
+              !fs::exists(rename_proj / "include/engine/cpplearn_core.hxx") &&
+              fs::exists(rename_proj / "src/engine_lib.cxx") &&
+              !fs::exists(rename_proj / "src/cpplearn_core.cxx") &&
+              fs::exists(rename_proj / "include/engine/utils/utils_kit.hxx") &&
               fs::exists(rename_proj / "include/engine/utils/widget.hxx"),
-          "Target namespace rename must move public headers and prune old empty include directory");
-    const auto moved_hdr = read_text(rename_proj / "include/engine/library.hxx");
-    check(moved_hdr.find("CMINT_INCLUDE_ENGINE_LIBRARY_HXX_INCLUDED") != std::string::npos &&
-              moved_hdr.find("CMINT_INCLUDE_CPPLEARN_LIBRARY_HXX_INCLUDED") == std::string::npos &&
+          "Target namespace rename must move public headers, rename target entry files, and prune old empty include directory");
+    const auto moved_hdr = read_text(rename_proj / "include/engine/engine_lib.hxx");
+    check(moved_hdr.find("CMINT_INCLUDE_ENGINE_ENGINE_LIB_HXX_INCLUDED") != std::string::npos &&
+              moved_hdr.find("CMINT_INCLUDE_CPPLEARN_CPPLEARN_CORE_HXX_INCLUDED") == std::string::npos &&
               moved_hdr.find("#include <engine/export.hxx>") != std::string::npos &&
               moved_hdr.find("#include <engine/version.hxx>") != std::string::npos &&
               moved_hdr.find("ENGINE_EXPORT") != std::string::npos &&
@@ -1106,7 +1118,7 @@ void force_remove_and_target_rename(const fs::path& root) {
               moved_cls_hdr.find("CMINT_INCLUDE_ENGINE_UTILS_WIDGET_HXX_INCLUDED") != std::string::npos,
           "Renamed core kit class header must update export macro, namespace, and include guard:\n" + moved_cls_hdr);
     const auto smoke_after = read_text(rename_proj / "tests/smoke.cxx");
-    check(smoke_after.find("#include <engine/library.hxx>") != std::string::npos &&
+    check(smoke_after.find("#include <engine/engine_lib.hxx>") != std::string::npos &&
               smoke_after.find("engine::greeting()") != std::string::npos,
           "Smoke test must rewrite #include and namespace qualification after core rename:\n" + smoke_after);
 
@@ -1152,8 +1164,8 @@ void force_remove_and_target_rename(const fs::path& root) {
                   cur.at("targets").at(0).at("name") == "cpplearn" &&
                   cur.at("targets").at(0).at("links").empty() &&
                   cur.at("testCases").empty() &&
-                  !fs::exists(rename_proj / "include/engine/library.hxx") &&
-                  !fs::exists(rename_proj / "src/library.cxx") &&
+                  !fs::exists(rename_proj / "include/engine/engine_lib.hxx") &&
+                  !fs::exists(rename_proj / "src/engine_lib.cxx") &&
                   !fs::exists(rename_proj / "tests/smoke.cxx"),
               "remove target --force must remove core library, unlink exe, and remove dependent smoke test");
     }
@@ -1466,9 +1478,9 @@ void batch3_audit_regressions(const fs::path& root) {
           "Dependencies.cmake should not emit unused cmint_dependencies function:\n" + deps_cmake);
 
     // 3. Namespace rename preserves obj.b3app and ptr->b3app member accesses.
-    const auto lib_cxx = proj / "src/library.cxx";
+    const auto lib_cxx = proj / "src/b3app_core.cxx";
     write(lib_cxx,
-          "#include <b3app/library.hxx>\n"
+          "#include <b3app/b3app_core.hxx>\n"
           "struct Holder { int b3app; };\n"
           "namespace b3app { int probe() { Holder h{1}; Holder* p = &h; return h.b3app + p->b3app + static_cast<int>(b3app::greeting().size()); } }\n");
     structure_command(proj, "edit", "target", "b3app_core", {{"namespace", "corens"}}, true, false);
@@ -1555,6 +1567,140 @@ void batch4_audit_regressions() {
     rejects([&] { (void)run({"/bin/sh", "-c", "sleep 5"}, {}, {}, 1); }, "timed out");
 #endif
 }
+
+void entry_file_naming_and_legacy_compat(const fs::path& root) {
+    // 1. Kit, library target, and unit test entry-file naming edge cases.
+    const auto proj = root / "entry-names";
+    save_project(proj, default_config("naming"), Json::object(), true, false);
+
+    structure_command(proj, "add", "kit", "mempoolsimple",
+                      {{"target", "naming_core"}, {"visibility", "internal"}}, true, false);
+    structure_command(proj, "add", "kit", "shared-fixtures",
+                      {{"target", "naming_core"}, {"visibility", "public"}}, true, false);
+    structure_command(proj, "add", "kit", "paged-kit",
+                      {{"target", "naming_core"}, {"visibility", "internal"}}, true, false);
+    structure_command(proj, "add", "kit", "kit",
+                      {{"target", "naming_core"}, {"visibility", "internal"}}, true, false);
+
+    check(fs::exists(proj / "src/internal/mempoolsimple/mempoolsimple_kit.hxx") &&
+              fs::exists(proj / "src/mempoolsimple/mempoolsimple_kit.cxx"),
+          "Normal kit must use <name>_kit.{hxx,cxx}");
+    check(fs::exists(proj / "include/naming/shared-fixtures/shared_fixtures_kit.hxx") &&
+              fs::exists(proj / "src/shared-fixtures/shared_fixtures_kit.cxx") &&
+              read_text(proj / "src/shared-fixtures/shared_fixtures_kit.cxx")
+                  .find("#include <naming/shared-fixtures/shared_fixtures_kit.hxx>") != std::string::npos,
+          "Hyphenated public kit must normalize stem and use angle-bracket include");
+    check(fs::exists(proj / "src/internal/paged-kit/paged_kit.hxx") &&
+              fs::exists(proj / "src/paged-kit/paged_kit.cxx") &&
+              !fs::exists(proj / "src/internal/paged-kit/paged_kit_kit.hxx"),
+          "Kit ending with -kit must not double-suffix _kit_kit");
+    check(fs::exists(proj / "src/internal/kit/kit_kit.hxx") &&
+              fs::exists(proj / "src/kit/kit_kit.cxx") &&
+              !fs::exists(proj / "src/internal/kit/kit.hxx"),
+          "Kit named 'kit' must not create bare kit.hxx/kit.cxx");
+
+    // 2. Kit rename rewrites cross-file #include, updates include guard, and preserves class/custom files.
+    structure_command(proj, "add", "class", "PoolNode", {{"kit", "mempoolsimple"}}, true, false);
+    structure_command(proj, "add", "file", "pool_custom.hxx",
+                      {{"target", "naming_core"}, {"visibility", "internal"}, {"kit", "mempoolsimple"}}, true, false);
+    const auto core_src = proj / "src/naming_core.cxx";
+    write(core_src, "#include \"internal/mempoolsimple/mempoolsimple_kit.hxx\"\n" + read_text(core_src));
+    structure_command(proj, "edit", "kit", "mempoolsimple",
+                      {{"name", "arena-pool"}, {"namespace", "naming::arena_pool"}}, true, false);
+    check(fs::exists(proj / "src/internal/arena-pool/arena_pool_kit.hxx") &&
+              fs::exists(proj / "src/arena-pool/arena_pool_kit.cxx") &&
+              fs::exists(proj / "src/internal/arena-pool/pool_node.hxx") &&
+              fs::exists(proj / "src/internal/arena-pool/pool_custom.hxx") &&
+              !fs::exists(proj / "src/internal/mempoolsimple/mempoolsimple_kit.hxx"),
+          "Kit rename must rename entry file while keeping class and custom filenames intact");
+    check(read_text(core_src).find("#include \"internal/arena-pool/arena_pool_kit.hxx\"") != std::string::npos,
+          "Kit rename must rewrite cross-file #include to new kit entry header");
+    check(read_text(proj / "src/internal/arena-pool/arena_pool_kit.hxx")
+              .find("CMINT_SRC_INTERNAL_ARENA_POOL_ARENA_POOL_KIT_HXX_INCLUDED") != std::string::npos,
+          "Kit rename must update include guard of renamed kit entry header");
+
+    // 3. Library target named 'version' does not collide with generated version.hxx; 'lib' is never bare lib.hxx.
+    structure_command(proj, "add", "target", "version", {{"type", "INTERFACE"}}, true, false);
+    structure_command(proj, "add", "target", "lib", {{"type", "STATIC"}}, true, false);
+    check(fs::exists(proj / "libraries/version/include/naming/version/version_lib.hxx") &&
+              fs::exists(proj / "libraries/lib/include/naming/lib/lib_lib.hxx") &&
+              fs::exists(proj / "libraries/lib/src/lib_lib.cxx"),
+          "Library targets 'version' and 'lib' must use distinct *_lib entry filenames");
+
+    // 4. Unit test rename automatically renames <old>_test.cxx -> <new>_test.cxx.
+    structure_command(proj, "add", "test", "core-check", {{"target", "naming_core"}, {"type", "unit"}}, true, false);
+    structure_command(proj, "add", "test", "parser_test", {{"target", "naming_core"}, {"type", "unit"}}, true, false);
+    check(fs::exists(proj / "tests/core-check/src/core_check_test.cxx") &&
+              fs::exists(proj / "tests/parser_test/src/parser_test.cxx") &&
+              !fs::exists(proj / "tests/parser_test/src/parser_test_test.cxx"),
+          "Unit tests must use <name>_test.cxx without double suffix");
+    structure_command(proj, "edit", "test", "core-check", {{"name", "core-suite"}}, true, false);
+    check(fs::exists(proj / "tests/core-suite/src/core_suite_test.cxx") &&
+              !fs::exists(proj / "tests/core-check/src/core_check_test.cxx"),
+          "Unit test rename must rename its entry source file");
+
+    // 5. Legacy project compatibility: existing library.*/kit.*/tests/*/src/main.* stay intact without stray seeds.
+    const auto legacy = root / "legacy-entry-names";
+    auto lcfg = default_config("oldproj");
+    lcfg["tests"] = false;
+    initialize_structure(lcfg);
+    lcfg["files"] = Json::array({
+        {{"path", "src/library.cxx"}, {"target", "oldproj_core"}, {"visibility", "internal"}, {"kit", ""}},
+        {{"path", "include/oldproj/library.hxx"}, {"target", "oldproj_core"}, {"visibility", "public"}, {"kit", ""}},
+        {{"path", "src/internal/message.hxx"}, {"target", "oldproj_core"}, {"visibility", "internal"}, {"kit", ""}},
+        {{"path", "apps/oldproj/src/main.cxx"}, {"target", "oldproj"}, {"visibility", "internal"}, {"kit", ""}},
+        {{"path", "src/internal/mod/kit.hxx"}, {"target", "oldproj_core"}, {"visibility", "internal"}, {"kit", "mod"}},
+        {{"path", "src/mod/kit.cxx"}, {"target", "oldproj_core"}, {"visibility", "internal"}, {"kit", "mod"}},
+        {{"path", "tests/legacy-unit/src/main.cxx"}, {"target", "legacy-unit"}, {"visibility", "internal"}, {"kit", ""}}
+    });
+    lcfg["kits"].push_back({{"name", "mod"}, {"target", "oldproj_core"}, {"visibility", "internal"},
+                            {"namespace", "oldproj::mod"}, {"template", false}, {"depends", Json::array()}});
+    lcfg["targets"].push_back({{"name", "legacy-unit"}, {"kind", "EXECUTABLE"}, {"namespace", "oldproj::tests::legacy_unit"},
+                               {"root", "tests/legacy-unit"}, {"links", Json::array({"oldproj_core"})},
+                               {"linkScopes", Json::object()}, {"includePrefix", "oldproj/tests/legacy_unit"},
+                               {"exportMacro", "OLDPROJ_TESTS_LEGACY_UNIT_EXPORT"}, {"test", true}});
+    lcfg["testCases"] = Json::array({
+        {{"name", "legacy-unit"}, {"target", "oldproj_core"}, {"type", "unit"},
+         {"runner", "legacy-unit"}, {"enabled", true}, {"arguments", Json::array()}, {"timeout", 30}}
+    });
+    FileChanges legacy_sources{
+        {"include/oldproj/library.hxx",
+         guarded_header(lcfg, "include/oldproj/library.hxx",
+                        "#include <string_view>\nnamespace oldproj { std::string_view greeting() noexcept; }\n")},
+        {"src/internal/message.hxx",
+         guarded_header(lcfg, "src/internal/message.hxx",
+                        "namespace oldproj::detail { inline constexpr const char* message = \"hi\"; }\n")},
+        {"src/library.cxx", "#include <oldproj/library.hxx>\nnamespace oldproj { std::string_view greeting() noexcept { return \"hi\"; } }\n"},
+        {"apps/oldproj/src/main.cxx", "int main() { return 0; }\n"},
+        {"src/internal/mod/kit.hxx", guarded_header(lcfg, "src/internal/mod/kit.hxx", "namespace oldproj::mod {}\n")},
+        {"src/mod/kit.cxx", "#include \"../internal/mod/kit.hxx\"\nnamespace oldproj::mod {}\n"},
+        {"tests/legacy-unit/src/main.cxx", "int main() { return 0; }\n"}
+    };
+    save_project(legacy, lcfg, Json::object(), true, false, legacy_sources);
+    check(!fs::exists(legacy / "include/oldproj/oldproj_core.hxx") &&
+              !fs::exists(legacy / "src/oldproj_core.cxx") &&
+              fs::exists(legacy / "include/oldproj/library.hxx") &&
+              fs::exists(legacy / "src/library.cxx"),
+          "Legacy project must not receive stray *_core seed files");
+
+    structure_command(legacy, "edit", "kit", "mod", {{"name", "mod2"}}, true, false);
+    check(fs::exists(legacy / "src/internal/mod2/kit.hxx") &&
+              fs::exists(legacy / "src/mod2/kit.cxx"),
+          "Legacy kit rename must preserve legacy kit.{hxx,cxx} filenames");
+    structure_command(legacy, "edit", "test", "legacy-unit", {{"name", "legacy-unit2"}}, true, false);
+    check(fs::exists(legacy / "tests/legacy-unit2/src/main.cxx"),
+          "Legacy unit test rename must preserve legacy main.cxx filename");
+    structure_command(legacy, "remove", "kit", "mod2", Json::object(), true, false);
+    check(!fs::exists(legacy / "src/internal/mod2/kit.hxx"),
+          "Legacy kit removal must delete legacy kit files");
+
+    auto lcfg_tests = project_config(legacy);
+    lcfg_tests["tests"] = true;
+    save_project(legacy, lcfg_tests, Json::object(), false, false);
+    check(!fs::exists(legacy / "include/oldproj/oldproj_core.hxx") &&
+              !fs::exists(legacy / "src/oldproj_core.cxx"),
+          "Updating legacy project must not create stray *_core seed files");
+}
 }
 
 int main() {
@@ -1575,6 +1721,7 @@ int main() {
         batch2_audit_regressions(root / "batch2-regressions");
         batch3_audit_regressions(root / "batch3-regressions");
         batch4_audit_regressions();
+        entry_file_naming_and_legacy_compat(root / "entry-naming");
         fs::remove_all(root);
         std::cout << "All cmint tests passed\n";
         return 0;

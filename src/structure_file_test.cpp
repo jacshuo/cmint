@@ -302,7 +302,7 @@ void apply_test_entity(StructureContext& ctx, const std::string& action, const s
                                           "tests/" + test_name, base_links);
                 runner["test"] = true;
                 c["targets"].push_back(runner);
-                const auto path = "tests/" + test_name + "/src/main" + source_extension(c);
+                const auto path = "tests/" + test_name + "/src/" + test_entry_stem(test_name) + source_extension(c);
                 add_file(c, path, test_name);
                 if (framework == "catch2") {
                     ctx.reserve(path, owned_source_banner() +
@@ -424,12 +424,20 @@ void apply_test_entity(StructureContext& ctx, const std::string& action, const s
                     t["includePrefix"] = next_inc;
                     t["exportMacro"] = derive_export_macro(next_inc);
                 }
+                const auto old_stem = test_entry_stem(name);
+                const auto new_stem = test_entry_stem(renamed);
                 for (const auto& f : old.at("files")) {
                     if (f.at("target") != runner) continue;
                     const auto path = f.at("path").get<std::string>();
-                    ctx.move(path, after_root + (path.starts_with(before_root)
-                                                     ? path.substr(before_root.size())
-                                                     : "src/" + fs::path(path).filename().generic_string()));
+                    std::string tail = path.starts_with(before_root)
+                        ? path.substr(before_root.size())
+                        : "src/" + fs::path(path).filename().generic_string();
+                    if (f.at("kit").get<std::string>().empty() &&
+                        !is_class_owned_file(old, path) &&
+                        tail.starts_with("src/")) {
+                        tail = "src/" + rename_entry_leaf(tail.substr(4), old_stem, new_stem);
+                    }
+                    ctx.move(path, after_root + tail);
                 }
                 ctx.rename_target(runner, renamed);
                 runner = renamed;

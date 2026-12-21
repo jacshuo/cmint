@@ -269,7 +269,7 @@ cmint status --sync                                              # 自动登记 
 cmint tree                          # 完整 UML 架构与依赖图（超出 --max-lines 时自动提示打印或导出）
 cmint tree --target network         # 聚焦单个 target 及其依赖闭包
 cmint tree --kit http               # 聚焦单个 kit 及其依赖闭包
-cmint tree --file library.cxx       # 聚焦单个文件、直接 #include 与所属 target
+cmint tree --file my_app_core.cxx   # 聚焦单个文件、直接 #include 与所属 target
 cmint tree --target network -o network-depmap.txt
 cmint tree --json
 ```

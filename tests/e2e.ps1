@@ -192,10 +192,10 @@ try {
     $null = Invoke-Check @('add', 'target', 'worker', '-C', $project, '--type', 'EXECUTABLE', '--yes')
     $null = Invoke-Check @('add', 'kit', 'http', '-C', $project, '--target', 'net', '--visibility', 'public', '--yes')
     $null = Invoke-Check @('add', 'kit', 'cache', '-C', $project, '--target', 'net', '--yes')
-    Assert (Test-Path -LiteralPath (Join-Path $project 'libraries\net\src\http\kit.cpp')) 'Ordinary kit omitted implementation'
+    Assert (Test-Path -LiteralPath (Join-Path $project 'libraries\net\src\http\http_kit.cpp')) 'Ordinary kit omitted implementation'
     $exeKit = Invoke-Check @('add', 'kit', 'exegeneric', '-C', $project, '--target', 'sample', '--depends', '-') -InputText "`ny`n"
     Assert ($exeKit.Out -notmatch 'Visibility') 'EXE kit asked for an impossible visibility choice'
-    Assert (-not (Test-Path -LiteralPath (Join-Path $project 'apps\sample\src\exegeneric\kit.cpp'))) 'Template kit has implementation'
+    Assert (-not (Test-Path -LiteralPath (Join-Path $project 'apps\sample\src\exegeneric\exegeneric_kit.cpp'))) 'Template kit has implementation'
     Check-Unchanged @('edit', 'kit', 'exegeneric', '-C', $project, '--visibility', 'public', '--yes') 'must be internal'
     $null = Invoke-Check @('remove', 'kit', 'exegeneric', '-C', $project, '--yes')
     $null = Invoke-Check @('add', 'class', 'Request', '-C', $project, '--kit', 'http', '--yes')
@@ -205,7 +205,7 @@ try {
     Check-Unchanged @('add', 'class', 'Request', '-C', $project, '--kit', 'http', '--yes') 'already exists'
     Check-Unchanged @('add', 'file', '..\outside.cpp', '-C', $project, '--yes') 'Source path'
     Check-Unchanged @('add', 'file', 'src\con.cpp', '-C', $project, '--yes') 'Reserved'
-    Check-Unchanged @('add', 'file', 'src\LIBRARY.cpp', '-C', $project, '--yes') 'Duplicate file'
+    Check-Unchanged @('add', 'file', 'src\SAMPLE_CORE.cpp', '-C', $project, '--yes') 'Duplicate file'
     Check-Unchanged @('add', 'file', 'libraries\net\src\cache\bad.hpp', '-C', $project,
                      '--kit', 'cache', '--visibility', 'public', '--yes') 'visibility must match'
     Check-Unchanged @('edit', 'target', 'sample_core', '-C', $project, '--links', 'sample', '--yes') 'Only library'
@@ -227,9 +227,9 @@ try {
                           '--namespace', 'sample::net::transport', '--yes')
     $null = Invoke-Check @('edit', 'target', 'net', '-C', $project, '--name', 'network', '--yes')
     $null = Invoke-Check @('edit', 'target', 'sample_core', '-C', $project, '--name', 'engine', '--yes')
-    $null = Invoke-Check @('edit', 'file', 'include\sample\library.hpp', '-C', $project,
+    $null = Invoke-Check @('edit', 'file', 'include\sample\engine_lib.hpp', '-C', $project,
                           '--name', 'include\sample\greeting.hh', '--yes')
-    $null = Invoke-Check @('edit', 'file', 'src\library.cpp', '-C', $project, '--name', 'src\greeting.cc', '--yes')
+    $null = Invoke-Check @('edit', 'file', 'src\engine_lib.cpp', '-C', $project, '--name', 'src\greeting.cc', '--yes')
     $extra = Join-Path $project 'src\existing.cpp'
     Write-Fixture $extra "// User source must survive registration.`nint existing() { return 7; }`n"
     $original = [IO.File]::ReadAllText($extra)
@@ -276,14 +276,14 @@ try {
     $null = Invoke-Check @('edit', 'target', 'e2e_t2', '-C', $project, '--remove-link', 'e2e_t1')
     $null = Invoke-Check @('edit', 'target', 'e2e_t2', '-C', $project, '--add-link', 'e2e_t1', '--yes')
     $null = Invoke-Check @('edit', 'target', 'e2e_t1', '-C', $project, '--name', 'e2e_t1_ren', '--namespace', 'sample::e2e_t1_ren', '--yes')
-    Assert ((Test-Path -LiteralPath (Join-Path $project 'libraries\e2e_t1_ren\include\sample\e2e_t1_ren\library.hpp')) -and
+    Assert ((Test-Path -LiteralPath (Join-Path $project 'libraries\e2e_t1_ren\include\sample\e2e_t1_ren\e2e_t1_ren_lib.hpp')) -and
             (-not (Test-Path -LiteralPath (Join-Path $project 'libraries\e2e_t1')))) 'Target rename did not relocate root/includePrefix cleanly'
     $null = Invoke-Check @('add', 'test', 'e2e_u1', '-C', $project, '--target', 'e2e_t1_ren', '--type', 'unit', '--yes')
     $null = Invoke-Check @('remove', 'target', 'e2e_t1_ren', '-C', $project, '--force', '--yes')
     Assert ((-not (Test-Path -LiteralPath (Join-Path $project 'libraries\e2e_t1_ren'))) -and
             (-not (Test-Path -LiteralPath (Join-Path $project 'tests\e2e_u1')))) 'Force remove target left files or failed to unlink'
     $null = Invoke-Check @('remove', 'target', 'e2e_t2', '-C', $project, '--yes')
-    Assert (-not (Test-Path -LiteralPath (Join-Path $project 'libraries\e2e_t2\src\library.cpp'))) 'Batch target/test cleanup left files'
+    Assert (-not (Test-Path -LiteralPath (Join-Path $project 'libraries\e2e_t2\src\e2e_t2_lib.cpp'))) 'Batch target/test cleanup left files'
     $pickerProject = Join-Path $work 'interactive selections'
     $null = Invoke-Check @('new', $pickerProject, '--name', 'browse', '--yes', '--no-local')
     foreach ($index in 1..14) {
@@ -330,10 +330,10 @@ try {
     $null = Invoke-Check @('add', 'kit', 'normal', '-C', $defaults, '--target', 'defaults_core', '--yes')
     $null = Invoke-Check @('add', 'kit', 'generic', '-C', $defaults, '--target', 'defaults_core', '--template', '--yes')
     $null = Invoke-Check @('add', 'class', 'Item', '-C', $defaults, '--kit', 'normal', '--yes')
-    Assert (Test-Path -LiteralPath (Join-Path $defaults 'include\defaults\library.hxx')) 'Default header suffix is not hxx'
-    Assert (Test-Path -LiteralPath (Join-Path $defaults 'src\normal\kit.cxx')) 'Default kit implementation suffix is not cxx'
+    Assert (Test-Path -LiteralPath (Join-Path $defaults 'include\defaults\defaults_core.hxx')) 'Default header suffix is not hxx'
+    Assert (Test-Path -LiteralPath (Join-Path $defaults 'src\normal\normal_kit.cxx')) 'Default kit implementation suffix is not cxx'
     Assert (Test-Path -LiteralPath (Join-Path $defaults 'src\normal\item.cxx')) 'Class did not inherit project suffixes'
-    Assert (-not (Test-Path -LiteralPath (Join-Path $defaults 'src\generic\kit.cxx'))) 'Generic kit should be header-only'
+    Assert (-not (Test-Path -LiteralPath (Join-Path $defaults 'src\generic\generic_kit.cxx'))) 'Generic kit should be header-only'
     $null = Invoke-Check @('test', $defaults)
     $null = Invoke-Check @('new', (Join-Path $work 'invalid-suffix'), '--yes', '--no-local', '--source-extension', 'txt') 'Unsupported sourceExtension'
 
@@ -476,7 +476,7 @@ try {
     $null = Invoke-Check @('add', 'test', 'app-check', '-C', $project, '--target', 'sample', '--yes')
     $null = Invoke-Check @('add', 'kit', 'test-fixtures', '-C', $project, '--target', 'core-check', '--yes')
     $null = Invoke-Check @('add', 'file', 'helper.cpp', '-C', $project, '--target', 'core-check', '--yes')
-    $null = Invoke-Check @('edit', 'file', 'tests/core-check/src/main.cpp', '-C', $project, '--name', 'checks.cpp', '--yes')
+    $null = Invoke-Check @('edit', 'file', 'tests/core-check/src/core_check_test.cpp', '-C', $project, '--name', 'checks.cpp', '--yes')
     $argumentCheck = @'
 #include <string>
 int main(int argc, char** argv) {
@@ -611,7 +611,7 @@ int main(int argc, char** argv) {
     Check-Unchanged @('edit', 'target', 'hdrlib', '-C', $project, '--remove-define', 'ABSENT_MACRO', '--yes') 'Define not found'
     $null = Invoke-Check @('edit', 'target', 'sample', '-C', $project, '--links', 'engine,hdrlib', '--warnings-as-errors', 'true', '--yes')
     $ideCreated = Join-Path $project 'apps\sample\src\ide_created.cpp'
-    Write-Fixture $ideCreated "#include <sample/hdrlib/library.hpp>`n#if HDR_MAGIC != 42`n#error `"HDR_MAGIC define not propagated`"`n#endif`nint ide_created() { sample::hdrlib::initialize(); return 0; }`n"
+    Write-Fixture $ideCreated "#include <sample/hdrlib/hdrlib_lib.hpp>`n#if HDR_MAGIC != 42`n#error `"HDR_MAGIC define not propagated`"`n#endif`nint ide_created() { sample::hdrlib::initialize(); return 0; }`n"
     $st = Invoke-Check @('status', '-C', $project, '--json')
     Assert ($st.Out -match 'ide_created\.cpp') 'status --json missed untracked IDE file'
     $null = Invoke-Check @('status', '-C', $project, '--sync', '--dry-run', '--yes')
@@ -619,7 +619,7 @@ int main(int argc, char** argv) {
     $null = Invoke-Check @('build', $project)
     $sdkOut = Join-Path $work 'sdk-out'
     $null = Invoke-Check @('install', '-C', $project, '--prefix', $sdkOut)
-    Assert (Test-Path -LiteralPath (Join-Path $sdkOut 'include\sample\hdrlib\library.hpp')) 'install missed INTERFACE target header'
+    Assert (Test-Path -LiteralPath (Join-Path $sdkOut 'include\sample\hdrlib\hdrlib_lib.hpp')) 'install missed INTERFACE target header'
     Assert (Test-Path -LiteralPath (Join-Path $sdkOut 'bin\sample.exe')) 'install missed executable'
     [IO.File]::Delete($ideCreated)
     $null = Invoke-Check @('status', '-C', $project, '--sync', '--yes')
@@ -807,7 +807,7 @@ int main() {
 #include <fstream>
 #include <iostream>
 #include <string>
-#include <math_sdk/library.hxx>
+#include <math_sdk/math_sdk_core.hxx>
 int main(int, char** argv) {
     const std::string exe(argv[0]);
     const auto slash = exe.find_last_of("/\\");

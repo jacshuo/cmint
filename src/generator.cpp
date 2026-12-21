@@ -372,23 +372,40 @@ Files render_seeds(const Json& c) {
     const auto layout = c.at("layout").get<std::string>();
     const auto h = header_extension(c), s = source_extension(c);
     Files seeds = detail::render_seed_docs(c);
+    const auto should_seed_source = [&](const std::string& rel) {
+        if (!c.contains("files")) return true;
+        return std::any_of(c.at("files").begin(), c.at("files").end(),
+                           [&](const Json& f) { return f.at("path") == rel; });
+    };
     if (layout == "app") {
-        seeds["src/main" + s] = "#include <iostream>\n\nint main() {\n"
-            "    std::cout << \"Hello from " + ns + "!\\n\";\n    return 0;\n}\n";
+        const auto app_main = "src/main" + s;
+        if (should_seed_source(app_main))
+            seeds[app_main] = "#include <iostream>\n\nint main() {\n"
+                "    std::cout << \"Hello from " + ns + "!\\n\";\n    return 0;\n}\n";
     } else {
-        seeds["include/" + ns + "/library" + h] =
-            "#include <string_view>\n#include <" + ns + "/export" + h + ">\n\nnamespace " + ns +
-            " {\n" + upper(ns) + "_EXPORT std::string_view greeting() noexcept;\n}\n";
-        seeds["src/internal/message" + h] = "#include <string_view>\n\nnamespace " +
-            ns + "::detail {\ninline constexpr std::string_view message = \"Hello from " + ns + "!\";\n}\n";
-        seeds["src/library" + s] = "#include <" + ns + "/library" + h + ">\n#include \"internal/message" + h + "\"\n\nnamespace " +
-            ns + " {\nstd::string_view greeting() noexcept { return detail::message; }\n}\n";
-        if (c.at("tests").get<bool>() && (!c.contains("files") ||
-            std::any_of(c.at("files").begin(), c.at("files").end(), [&](const Json& f) {
-                return f.at("path") == "tests/smoke" + s;
-            })))
-            seeds["tests/smoke" + s] = "#include <" + ns + "/library" + h + ">\n\nint main() {\n"
+        const auto core_stem = ns + "_core";
+        const auto core_hdr = "include/" + ns + "/" + core_stem + h;
+        const auto core_src = "src/" + core_stem + s;
+        const auto msg_hdr = "src/internal/message" + h;
+        if (should_seed_source(core_hdr))
+            seeds[core_hdr] =
+                "#include <string_view>\n#include <" + ns + "/export" + h + ">\n\nnamespace " + ns +
+                " {\n" + upper(ns) + "_EXPORT std::string_view greeting() noexcept;\n}\n";
+        if (should_seed_source(msg_hdr))
+            seeds[msg_hdr] = "#include <string_view>\n\nnamespace " +
+                ns + "::detail {\ninline constexpr std::string_view message = \"Hello from " + ns + "!\";\n}\n";
+        if (should_seed_source(core_src))
+            seeds[core_src] = "#include <" + ns + "/" + core_stem + h + ">\n#include \"internal/message" + h + "\"\n\nnamespace " +
+                ns + " {\nstd::string_view greeting() noexcept { return detail::message; }\n}\n";
+        if (c.at("tests").get<bool>() && should_seed_source("tests/smoke" + s)) {
+            const auto legacy_hdr = "include/" + ns + "/library" + h;
+            const auto smoke_inc_hdr = (c.contains("files") && !should_seed_source(core_hdr) &&
+                                        should_seed_source(legacy_hdr))
+                ? (ns + "/library" + h)
+                : (ns + "/" + core_stem + h);
+            seeds["tests/smoke" + s] = "#include <" + smoke_inc_hdr + ">\n\nint main() {\n"
                 "    return " + ns + "::greeting().empty() ? 1 : 0;\n}\n";
+        }
     }
     for (auto& [path, content] : seeds) {
         if (path.ends_with(h))
@@ -401,7 +418,7 @@ Files render_seeds(const Json& c) {
             if (t.at("kind") != "EXECUTABLE" || t.value("test", false)) continue;
             const auto dir = t.at("root").get<std::string>();
             const auto path = (dir.empty() ? "" : dir + "/") + "src/main" + s;
-            if (!seeds.contains(path)) {
+            if (!seeds.contains(path) && should_seed_source(path)) {
                 seeds[path] = owned_source_banner() +
                     "#include <iostream>\n\nint main() {\n    std::cout << \"Hello!\\n\";\n    return 0;\n}\n";
             }

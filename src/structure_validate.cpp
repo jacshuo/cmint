@@ -73,6 +73,39 @@ std::string export_macro(const Json& t) {
     return upper_copy(name) + "_EXPORT";
 }
 
+std::string kit_entry_stem(const std::string& kit_name) {
+    const auto id = identifier(kit_name);
+    return id.ends_with("_kit") ? id : id + "_kit";
+}
+
+std::string library_entry_stem(const std::string& target_name) {
+    const auto id = identifier(target_name);
+    if (id.ends_with("_lib") || id.ends_with("_library") || id.ends_with("_core"))
+        return id;
+    return id + "_lib";
+}
+
+std::string test_entry_stem(const std::string& test_name) {
+    const auto id = identifier(test_name);
+    if (id.ends_with("_test") || id.ends_with("_tests"))
+        return id;
+    return id + "_test";
+}
+
+bool is_class_owned_file(const Json& c, const std::string& path) {
+    for (const auto& cls : c.at("classes")) {
+        if (cls.at("header") == path || cls.at("source") == path) return true;
+    }
+    return false;
+}
+
+std::string rename_entry_leaf(const std::string& rel, const std::string& old_stem, const std::string& new_stem) {
+    if (old_stem == new_stem || rel.find('/') != std::string::npos) return rel;
+    const fs::path p(rel);
+    if (p.stem().string() == old_stem) return new_stem + p.extension().string();
+    return rel;
+}
+
 std::string file_base(const Json& t, const std::string& visibility, const std::string& kit) {
     auto base = prefix(t);
     base += visibility == "public"         ? "include/" + include_prefix(t) + "/"
@@ -341,9 +374,10 @@ void initialize_structure(Json& c) {
     const auto ns = c.at("namespace").get<std::string>();
     if (c.at("layout") != "app") {
         const auto core = ns + "_core";
+        const auto core_stem = library_entry_stem(core);
         c["targets"].push_back(make_target(core, c.at("libraryType"), ns, ""));
-        add_file(c, "src/library" + source_extension(c), core);
-        add_file(c, "include/" + ns + "/library" + header_extension(c), core, "public");
+        add_file(c, "src/" + core_stem + source_extension(c), core);
+        add_file(c, "include/" + ns + "/" + core_stem + header_extension(c), core, "public");
         add_file(c, "src/internal/message" + header_extension(c), core);
     }
     const auto apps = c.at("apps");

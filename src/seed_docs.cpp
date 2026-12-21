@@ -167,7 +167,7 @@ cmint edit class HttpClient --name Client --yes
 # Rename a target together with its namespace, include/<prefix>/, and EXPORT/VERSION macros.
 cmint edit target networking --name transport --namespace demo::transport --yes
 # Rename a registered source file ()" + h + "/" + s + R"(/.tpp/.inl/.ipp) and update CMake and direct #includes.
-cmint edit file library)" + s + " --name greeting" + s + R"( --yes
+cmint edit file )" + (layout == "app" ? std::string("main") : ns + "_core") + s + " --name greeting" + s + R"( --yes
 # Preview structural removals before writing changes (supports batch names and --force).
 cmint remove class Client --dry-run
 cmint remove file old_a)" + h + " old_b" + s + R"( --yes --force

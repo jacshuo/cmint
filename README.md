@@ -269,7 +269,7 @@ cmint status --sync                                              # Register IDE-
 cmint tree                          # Full UML component diagram (prompts print/save if exceeding --max-lines)
 cmint tree --target network         # Focus on one target and its dependency closure
 cmint tree --kit http               # Focus on one kit and its dependency closure
-cmint tree --file library.cxx       # Focus on one file, direct #includes, and owning target
+cmint tree --file my_app_core.cxx   # Focus on one file, direct #includes, and owning target
 cmint tree --target network -o network-depmap.txt
 cmint tree --json
 ```

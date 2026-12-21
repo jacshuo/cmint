@@ -489,17 +489,18 @@ void apply_target_entity(StructureContext& ctx, const std::string& action, const
                 }
             }
             c["targets"].push_back(std::move(new_target));
+            const auto lib_stem = library ? library_entry_stem(tname) : std::string{};
             if (header_only) {
                 const auto& t = c["targets"].back();
-                const auto header = dir + "/include/" + include_prefix(t) + "/library" + header_extension(c);
+                const auto header = dir + "/include/" + include_prefix(t) + "/" + lib_stem + header_extension(c);
                 add_file(c, header, tname, "public");
                 ctx.reserve(header, guarded_header(c, header, "namespace " + ns + " {\ninline void initialize() {}\n}\n"));
             } else {
-                const auto path = dir + "/src/" + (library ? "library" : "main") + source_extension(c);
+                const auto path = dir + "/src/" + (library ? lib_stem : std::string("main")) + source_extension(c);
                 add_file(c, path, tname);
                 if (library) {
                     const auto& t = c["targets"].back();
-                    const auto header = dir + "/include/" + include_prefix(t) + "/library" + header_extension(c);
+                    const auto header = dir + "/include/" + include_prefix(t) + "/" + lib_stem + header_extension(c);
                     add_file(c, header, tname, "public");
                     ctx.reserve(header,
                                 guarded_header(c, header,
@@ -507,7 +508,7 @@ void apply_target_entity(StructureContext& ctx, const std::string& action, const
                                                    ">\n\nnamespace " + ns + " {\n" + export_macro(t) +
                                                    " void initialize();\n}\n"));
                     ctx.reserve(path, owned_source_banner() + "#include <" + include_prefix(t) +
-                                          "/library" + header_extension(c) + ">\n\nnamespace " + ns +
+                                          "/" + lib_stem + header_extension(c) + ">\n\nnamespace " + ns +
                                           " {\nvoid initialize() {}\n}\n");
                 } else {
                     ctx.reserve(path, owned_source_banner() + "int main() {\n    return 0;\n}\n");
@@ -754,13 +755,26 @@ void apply_target_entity(StructureContext& ctx, const std::string& action, const
 
         const auto before_pub_dir = before_root + "include/" + old_inc_prefix + "/";
         const auto after_pub_dir = after_root + "include/" + next_inc_prefix + "/";
+        const auto before_src_dir = before_root + "src/";
+        const auto after_src_dir = after_root + "src/";
+        const auto old_lib_stem = library ? library_entry_stem(name) : std::string{};
+        const auto new_lib_stem = library ? library_entry_stem(renamed) : std::string{};
         for (const auto& f : old.at("files")) {
             if (f.at("target") != name) continue;
             const auto path = f.at("path").get<std::string>();
+            const bool can_rename_entry =
+                library && renamed != name && f.at("kit").get<std::string>().empty() && !is_class_owned_file(old, path);
             std::string dest = path;
-            if (library && (next_inc_prefix != old_inc_prefix || after_root != before_root) &&
+            if (library && (next_inc_prefix != old_inc_prefix || after_root != before_root || can_rename_entry) &&
                 path.starts_with(before_pub_dir)) {
-                dest = after_pub_dir + path.substr(before_pub_dir.size());
+                auto rel = path.substr(before_pub_dir.size());
+                if (can_rename_entry) rel = rename_entry_leaf(rel, old_lib_stem, new_lib_stem);
+                dest = after_pub_dir + rel;
+            } else if (library && (after_root != before_root || can_rename_entry) &&
+                       path.starts_with(before_src_dir)) {
+                auto rel = path.substr(before_src_dir.size());
+                if (can_rename_entry) rel = rename_entry_leaf(rel, old_lib_stem, new_lib_stem);
+                dest = after_src_dir + rel;
             } else if (after_root != before_root && !before_root.empty() && path.starts_with(before_root)) {
                 dest = after_root + path.substr(before_root.size());
             }

@@ -44,6 +44,11 @@ const Json& target_ref(const Json& c, const std::string& name);
 std::string prefix(const Json& t);
 std::string include_prefix(const Json& t);
 std::string export_macro(const Json& t);
+std::string kit_entry_stem(const std::string& kit_name);
+std::string library_entry_stem(const std::string& target_name);
+std::string test_entry_stem(const std::string& test_name);
+bool is_class_owned_file(const Json& c, const std::string& path);
+std::string rename_entry_leaf(const std::string& rel, const std::string& old_stem, const std::string& new_stem);
 std::string file_base(const Json& t, const std::string& visibility, const std::string& kit);
 std::string include_name(const Json& c, const Json& file);
 
