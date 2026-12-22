@@ -115,6 +115,13 @@ std::string file_base(const Json& t, const std::string& visibility, const std::s
     return base;
 }
 
+std::string source_base(const Json& t, const std::string& visibility, const std::string& kit) {
+    if (visibility == "internal") return file_base(t, visibility, kit);
+    auto base = prefix(t) + "src/";
+    if (!kit.empty()) base += kit + "/";
+    return base;
+}
+
 std::string include_name(const Json& c, const Json& file) {
     const auto& t = target_ref(c, file.at("target"));
     const auto p = file.at("path").get<std::string>();
@@ -266,7 +273,7 @@ void initialize_tests(Json& c) {
     } else {
         const auto ns = c.at("namespace").get<std::string>();
         const auto core = std::find_if(c.at("targets").begin(), c.at("targets").end(),
-            [](const Json& t) { return t.at("root") == "" && t.at("kind") != "EXECUTABLE"; });
+            [&](const Json& t) { return detail::is_core_library(c, t); });
         if (core == c.at("targets").end()) {
             for (const auto& app : c.at("apps"))
                 c["testCases"].push_back(test_case(app.get<std::string>() + "_smoke", app));
@@ -372,23 +379,26 @@ void initialize_structure(Json& c) {
     c["kits"] = Json::array();
     c["classes"] = Json::array();
     const auto ns = c.at("namespace").get<std::string>();
-    if (c.at("layout") != "app") {
-        const auto core = ns + "_core";
+    const auto layout = c.at("layout").get<std::string>();
+    if (layout != "app") {
+        const std::string core = "core";
+        const auto core_root = layout == "workspace" ? std::string("libraries/core") : std::string("");
+        const auto core_prefix = core_root.empty() ? std::string("") : core_root + "/";
         const auto core_stem = library_entry_stem(core);
-        c["targets"].push_back(make_target(core, c.at("libraryType"), ns, ""));
-        add_file(c, "src/" + core_stem + source_extension(c), core);
-        add_file(c, "include/" + ns + "/" + core_stem + header_extension(c), core, "public");
-        add_file(c, "src/internal/message" + header_extension(c), core);
+        c["targets"].push_back(make_target(core, c.at("libraryType"), ns, core_root));
+        add_file(c, core_prefix + "src/" + core_stem + source_extension(c), core, "public");
+        add_file(c, core_prefix + "include/" + ns + "/" + core_stem + header_extension(c), core, "public");
+        add_file(c, core_prefix + "src/internal/message" + header_extension(c), core, "internal");
     }
     const auto apps = c.at("apps");
     bool assigned_root_app = false;
     for (const auto& app : apps) {
         const auto name = app.get<std::string>();
-        const bool use_empty_root = (c.at("layout") == "app" && !assigned_root_app);
+        const bool use_empty_root = (layout == "app" && !assigned_root_app);
         if (use_empty_root) assigned_root_app = true;
         const auto root = use_empty_root ? std::string("") : "apps/" + name;
         auto links = Json::array();
-        if (c.at("layout") != "app") links.push_back(ns + "_core");
+        if (layout != "app") links.push_back("core");
         c["targets"].push_back(make_target(name, "EXECUTABLE", ns, root, links));
         add_file(c, (root.empty() ? "src/main" : root + "/src/main") + source_extension(c), name);
     }
@@ -435,10 +445,8 @@ void reconcile_structure(Json& c) {
             auto links = Json::array();
             bool has_root_target = false;
             for (const auto& t : targets) {
-                if (t.at("root") == "") {
-                    has_root_target = true;
-                    if (t.at("kind") != "EXECUTABLE") links.push_back(t.at("name"));
-                }
+                if (t.at("root") == "") has_root_target = true;
+                if (detail::is_core_library(c, t)) links.push_back(t.at("name"));
             }
             const auto root = (c.at("layout") == "app" && !has_root_target) ? std::string("") : "apps/" + name;
             targets.push_back(make_target(name, "EXECUTABLE", ns, root, links));
@@ -446,7 +454,7 @@ void reconcile_structure(Json& c) {
         }
     }
     for (auto& t : targets)
-        if (t.at("root") == "" && t.at("kind") != "EXECUTABLE" && t.at("kind") != "INTERFACE")
+        if (detail::is_core_library(c, t) && t.at("kind") != "INTERFACE")
             t["kind"] = c.at("libraryType");
     initialize_tests(c);
 }
@@ -454,7 +462,7 @@ void reconcile_structure(Json& c) {
 void validate_structure(const Json& c) {
     using namespace structure_detail;
     require(c.at("targets").is_array() && !c.at("targets").empty(), "Project needs at least one target");
-    std::set<std::string> names, paths, kit_names, classes, roots, include_roots, export_names;
+    std::set<std::string> names, cmake_names, paths, kit_names, classes, roots, include_roots, export_names;
     static const std::regex name_re("[a-z][a-z0-9]*([_-][a-z0-9]+)*");
     static const std::regex slib_re(R"(((win|windows|macos|darwin|linux|unix|framework):)?[A-Za-z0-9_./+-]+)");
     static const std::regex angle_pch_re(R"(<[A-Za-z0-9_./+-]+>)");
@@ -627,9 +635,12 @@ void validate_structure(const Json& c) {
             require(include_roots.insert(include_prefix(t)).second,
                     "Libraries must have distinct public include prefixes");
             require(export_names.insert(export_macro(t)).second, "Libraries must have distinct export macros");
-            require(n != "core" || root.empty(),
-                    "Target name 'core' is reserved for the primary library alias");
+            require(n != "core" || detail::is_core_library(c, t),
+                    "Target name 'core' is reserved for the primary core library");
         }
+        const auto cm_name = detail::cmake_target_name(c, t);
+        require(cmake_names.insert(cm_name).second,
+                "Physical CMake target name collision: " + cm_name + " (from target '" + n + "')");
     }
 
     Json apps = Json::array();
@@ -637,7 +648,7 @@ void validate_structure(const Json& c) {
     for (const auto& t : c.at("targets")) {
         if (t.at("kind") == "EXECUTABLE" && !t.value("test", false))
             apps.push_back(t.at("name"));
-        else if (t.at("root") == "")
+        else if (detail::is_core_library(c, t))
             primary_library = true;
     }
     auto expected_apps = c.at("apps").get<std::vector<std::string>>();
@@ -813,20 +824,28 @@ void validate_structure(const Json& c) {
         const auto& t = target_ref(c, f.at("target"));
         require(f.at("visibility") == "public" || f.at("visibility") == "internal", "Invalid file visibility");
         const auto kit = f.at("kit").get<std::string>();
+        const auto vis = f.at("visibility").get<std::string>();
         if (!kit.empty()) {
             const auto found = std::find_if(c.at("kits").begin(), c.at("kits").end(), [&](const Json& entry) {
                 return entry.at("name") == kit && entry.at("target") == f.at("target") &&
-                       entry.at("visibility") == f.at("visibility");
+                       entry.at("visibility") == vis;
             });
             require(found != c.at("kits").end(), "File refers to an unknown or incompatible kit");
-            require(path.starts_with(file_base(t, f.at("visibility"), kit)) ||
-                        path.starts_with(prefix(t) + "src/" + kit + "/"),
-                    "Kit files must stay inside their kit directories");
+            if (vis == "internal") {
+                require(path.starts_with(file_base(t, "internal", kit)),
+                        "Internal kit headers and sources must be co-located inside their kit directory: " + path);
+            } else {
+                const auto expected_base = implementation(path)
+                    ? source_base(t, "public", kit)
+                    : file_base(t, "public", kit);
+                require(path.starts_with(expected_base),
+                        "Public kit files must stay inside their kit directories: " + path);
+            }
         }
         const auto p = prefix(t);
-        require(path.starts_with(p + "src/") || path.starts_with(p + "include/") ||
-                    (t.value("test", false) && t.at("root") == "tests/smoke" &&
-                     fs::path(path).parent_path() == "tests"),
+        const bool is_smoke_runner_file =
+            t.value("test", false) && t.at("root") == "tests/smoke" && fs::path(path).parent_path() == "tests";
+        require(path.starts_with(p + "src/") || path.starts_with(p + "include/") || is_smoke_runner_file,
                 "File must be inside its target's src/include directory: " + path);
         require(!implementation(path) || !path.starts_with(p + "include/"),
                 "Implementation files cannot be inside include directory: " + path);
@@ -839,8 +858,17 @@ void validate_structure(const Json& c) {
                 require(key != to_lower_copy(gen_export),
                         "Header collides with generated export header: " + path);
             }
+            if (kit.empty() && !is_smoke_runner_file) {
+                if (vis == "internal") {
+                    require(path.starts_with(p + "src/internal/"),
+                            "Library internal files must be inside " + p + "src/internal/: " + path);
+                } else if (implementation(path)) {
+                    require(path.starts_with(p + "src/") && !path.starts_with(p + "src/internal/"),
+                            "Public library implementation files must be inside " + p + "src/ (outside src/internal/): " + path);
+                }
+            }
         }
-        if (f.at("visibility") == "public") {
+        if (vis == "public") {
             require(t.at("kind") != "EXECUTABLE", "Executable files cannot be public");
             if (!implementation(path))
                 require(path.starts_with(p + "include/"),

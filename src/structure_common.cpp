@@ -454,6 +454,15 @@ void list_entries(const Json& c, const std::string& entity, const Json& opts) {
         return a.at(key).get<std::string>() < b.at(key).get<std::string>();
     });
     if (opts.value("json", false)) {
+        if (entity == "target" || entity == "library" || entity == "exe") {
+            const auto ns = c.at("namespace").get<std::string>();
+            for (auto& entry : entries) {
+                entry["cmakeTarget"] = detail::cmake_target_name(c, entry);
+                if (entry.at("kind") != "EXECUTABLE") {
+                    entry["alias"] = ns + "::" + entry.at("name").get<std::string>();
+                }
+            }
+        }
         std::cout << json_text(entries);
         return;
     }

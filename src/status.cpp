@@ -74,29 +74,56 @@ void status_command(const fs::path& destination, bool sync, bool yes, bool dry_r
                 }
             }
 
-            std::string vis = (kind != "EXECUTABLE" && rel.starts_with(inc_prefix)) ? "public" : "internal";
-            if (kind == "INTERFACE") vis = "public";
+            std::string vis;
             std::string matched_kit;
-            for (const auto& k : config.at("kits")) {
-                if (k.at("target") != tname) continue;
-                const auto kname = k.at("name").get<std::string>();
-                const auto kvis = k.at("visibility").get<std::string>();
-                if (kvis == "public") {
-                    if (rel.starts_with(file_base(t, "public", kname)) ||
-                        (implementation(rel) && rel.starts_with(prefix(t) + "src/" + kname + "/"))) {
+            const auto src_prefix = prefix(t) + "src/";
+            const auto int_prefix = src_prefix + "internal/";
+            if (kind == "EXECUTABLE") {
+                vis = "internal";
+                for (const auto& k : config.at("kits")) {
+                    if (k.at("target") != tname) continue;
+                    const auto kname = k.at("name").get<std::string>();
+                    if (rel.starts_with(file_base(t, "internal", kname))) {
                         matched_kit = kname;
-                        vis = "public";
-                        break;
-                    }
-                } else {
-                    if (!rel.starts_with(inc_prefix) &&
-                        (rel.starts_with(file_base(t, "internal", kname)) ||
-                         rel.starts_with(prefix(t) + "src/" + kname + "/"))) {
-                        matched_kit = kname;
-                        vis = "internal";
                         break;
                     }
                 }
+            } else if (rel.starts_with(inc_prefix)) {
+                vis = "public";
+                for (const auto& k : config.at("kits")) {
+                    if (k.at("target") != tname || k.at("visibility") != "public") continue;
+                    const auto kname = k.at("name").get<std::string>();
+                    if (rel.starts_with(file_base(t, "public", kname))) {
+                        matched_kit = kname;
+                        break;
+                    }
+                }
+            } else if (rel.starts_with(int_prefix)) {
+                vis = "internal";
+                for (const auto& k : config.at("kits")) {
+                    if (k.at("target") != tname || k.at("visibility") != "internal") continue;
+                    const auto kname = k.at("name").get<std::string>();
+                    if (rel.starts_with(file_base(t, "internal", kname))) {
+                        matched_kit = kname;
+                        break;
+                    }
+                }
+            } else if (rel.starts_with(src_prefix)) {
+                if (!implementation(rel)) {
+                    skipped.push_back({{"path", rel}, {"reason", "header-outside-include-or-internal"}});
+                    continue;
+                }
+                vis = "public";
+                for (const auto& k : config.at("kits")) {
+                    if (k.at("target") != tname || k.at("visibility") != "public") continue;
+                    const auto kname = k.at("name").get<std::string>();
+                    if (rel.starts_with(source_base(t, "public", kname))) {
+                        matched_kit = kname;
+                        break;
+                    }
+                }
+            } else {
+                continue;
             }
             untracked.push_back({{"path", rel}, {"target", tname}, {"visibility", vis}, {"kit", matched_kit}});
         }

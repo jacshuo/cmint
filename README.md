@@ -75,7 +75,7 @@ cmake --preset local && cmake --build --preset local
 
 ### Part 2: Projects From Simple to Complex
 - [Level 1 · Single Executable CLI (`app`)](#level-1--single-executable-cli-app)
-- [Level 2 · Core Library + Multiple Executables (`layered`)](#level-2--core-library--multiple-executables-layered)
+- [Level 2 · Multi-Target Workspace (`workspace`, Default)](#level-2--multi-target-workspace-workspace-default)
 - [Level 3 · Installable C++ SDK Library (`library`)](#level-3--installable-c-sdk-library-library)
 - [Level 4 · Multi-Module Engineering Governance](#level-4--multi-module-engineering-governance)
 
@@ -143,9 +143,9 @@ cmint help deps add             # Equivalent to: cmint deps add --help
 ### Creating a Project vs Cloning a Repository
 
 ```sh
-# Create a new C++23 project interactively or non-interactively (--layout app|layered|library)
+# Create a new C++23 project interactively or non-interactively (--layout workspace|library|app)
 cmint new ./hello
-cmint new ./hello --yes --layout layered --apps cli,daemon --tests --header-guard pragma --git
+cmint new ./hello --yes --layout workspace --apps cli,daemon --tests --header-guard pragma --git
 cmint new ./hello --yes --no-agents   # Skip generating AGENTS.md if unwanted
 
 # Onboarding on a new machine after `git clone`:
@@ -240,9 +240,9 @@ cmint edit target network --pch "<vector>,<string>" --unity-build true --excepti
 cmint edit target network --compile-options "clang:-Wno-unused-parameter,msvc:/wd4100" --link-options "unix:-Wl,--as-needed" --yes
 cmint edit target app --gui true --assets "assets,configs/app.json:configs/app.json" --yes
 cmint edit target app --add-asset "shaders:shaders" --remove-asset "configs/app.json" --yes
-cmint edit target app --remove-link demo_core --add-link network --yes
+cmint edit target app --remove-link core --add-link network --yes
 # Pass --namespace alongside --name under --yes to rename target, links, namespace, include/<ns>/, EXPORT/VERSION macros, PCH paths & guards:
-cmint edit target demo_core --name engine --namespace engine --yes
+cmint edit target core --name engine --namespace engine --yes
 # Forced target removal auto-unlinks dependent targets/kits and removes dependent tests:
 cmint remove target engine --force --yes
 
@@ -269,7 +269,7 @@ cmint status --sync                                              # Register IDE-
 cmint tree                          # Full UML component diagram (prompts print/save if exceeding --max-lines)
 cmint tree --target network         # Focus on one target and its dependency closure
 cmint tree --kit http               # Focus on one kit and its dependency closure
-cmint tree --file my_app_core.cxx   # Focus on one file, direct #includes, and owning target
+cmint tree --file core_lib.cxx      # Focus on one file, direct #includes, and owning target
 cmint tree --target network -o network-depmap.txt
 cmint tree --json
 ```
@@ -359,26 +359,29 @@ cmint deps add fmt --target wordcount --yes
 cmint run -- --file README.md
 ```
 
-## Level 2 · Core Library + Multiple Executables (`layered`)
+## Level 2 · Multi-Target Workspace (`workspace`, Default)
 
 ```sh
-cmint new ./suite --yes --layout layered --apps client,server --tests --git
+cmint new ./suite --yes --layout workspace --apps client,server --tests --git
 cd suite
-cmint add kit protocol --target suite_core --visibility public --yes
+cmint add kit protocol --target core --visibility public --yes
+cmint add kit mempool --target core --visibility internal --yes
 cmint add class Packet --kit protocol --yes
 cmint deps add nlohmann-json --kit protocol --scope PUBLIC --yes
 cmint run client -- --connect 127.0.0.1:9000
 cmint test
 ```
 
+> **Directory & naming model**: `workspace` puts every target under `libraries/<name>/` or `apps/<name>/` (zero business code at repo root). Logical target names match directory names (`core`, `net`), while physical CMake targets and artifacts are automatically namespaced (`suite_core`, `suite_net`) with aliases `suite::core` / `suite::net` so multiple `cmint` workspaces can be composed via `add_subdirectory` or installed into the same prefix with zero collisions. Public files split `<root>include/<prefix>/[<kit>/]` and `<root>src/[<kit>/]`; internal headers and sources are co-located in `<root>src/internal/[<kit>/]` (executables use `<root>src/[<kit>/]`).
+
 ## Level 3 · Installable C++ SDK Library (`library`)
 
 ```sh
 cmint new ./math-kit --yes --layout library --namespace math_kit --tests
 cd math-kit
-cmint add kit geometry --target math_kit_core --visibility public --yes
+cmint add kit geometry --target core --visibility public --yes
 cmint add class Vector3 --kit geometry --yes
-cmint deps add fmt --target math_kit_core --scope PUBLIC --yes
+cmint deps add fmt --target core --scope PUBLIC --yes
 cmint set library-type SHARED
 cmint test
 cmint install --prefix ./dist/math-kit-sdk
@@ -394,13 +397,13 @@ target_link_libraries(consumer PRIVATE math_kit::core)
 ## Level 4 · Multi-Module Engineering Governance
 
 ```sh
-cmint new ./engine --yes --layout layered --apps editor,headless --tests --git
+cmint new ./engine --yes --layout workspace --apps editor,headless --tests --git
 cd engine
 cmint local --yes --launcher auto
 cmint add target storage --type STATIC --namespace engine::storage --yes
 cmint add target network --type SHARED --namespace engine::net --links storage --scope PRIVATE --yes
 cmint add target proto --type INTERFACE --defines ENGINE_PROTO=1 --yes
-cmint edit target editor --links engine_core,network,proto --warnings-as-errors true --yes
+cmint edit target editor --links core,network,proto --warnings-as-errors true --yes
 cmint add kit rpc --target network --visibility public --yes
 cmint deps add "spdlog[fmt]" --target storage --scope PRIVATE --yes
 cmint deps add nlohmann-json --kit rpc --scope PUBLIC --yes
@@ -421,7 +424,7 @@ cmint format --check && cmint lint && cmint test
 | **Environment** | `cmint doctor [--check-update]` | Inspect compilers, CMake/Ninja/Git, launcher, vcpkg & latest cmint release |
 | | `cmint upgrade [--check] [--version] [--install-dir] [--force]` | Check or install a cmint release in-place (pinned tag, SHA-256 + staged check) |
 | | `cmint local [dir]` | Configure local toolchain, build type, sanitizer, LTO, `--launcher`, vcpkg |
-| **Project** | `cmint new [dir]` | Create a project (`--layout app\|layered\|library`, `--no-agents`) |
+| **Project** | `cmint new [dir]` | Create a project (`--layout workspace\|library\|app`, `--no-agents`) |
 | | `cmint show [dir]` / `edit [dir]` | Inspect JSON settings / edit via wizard |
 | | `cmint set <key> <value>` | Update one shared setting (`header-guard --migrate` supported) |
 | | `cmint ci init` | Generate GitHub Actions cross-platform CI workflow (wizard or CLI) |

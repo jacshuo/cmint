@@ -307,6 +307,39 @@ inline const Json* find_kit(const Json& config, const std::string& name) {
     return nullptr;
 }
 
+inline bool is_core_library(const Json& config, const Json& target) {
+    if (target.at("kind") == "EXECUTABLE" || target.value("test", false)) return false;
+    const auto root = target.value("root", std::string());
+    const auto layout = config.value("layout", std::string());
+    return root.empty() || (layout == "workspace" && root == "libraries/core");
+}
+
+inline std::string cmake_target_name(const Json& config, const Json& target) {
+    const auto name = target.at("name").get<std::string>();
+    if (target.at("kind") == "EXECUTABLE" || target.value("test", false)) return name;
+    const auto ns = config.at("namespace").get<std::string>();
+    if (name == ns || name.starts_with(ns + "_")) return name;
+    return ns + "_" + name;
+}
+
+inline std::string cmake_target_name_by_logical(const Json& config, const std::string& logical_name) {
+    if (const auto* t = find_target(config, logical_name)) return cmake_target_name(config, *t);
+    return logical_name;
+}
+
+inline std::string default_link_target_name(const Json& config) {
+    if (!config.contains("targets") || config.at("targets").empty())
+        throw CmintError(ErrorCode::ValidationError, "Project has no targets to link dependency");
+    for (const auto& t : config.at("targets")) {
+        if (is_core_library(config, t)) return t.at("name").get<std::string>();
+    }
+    for (const auto& t : config.at("targets")) {
+        if (!t.value("test", false) && t.at("kind") != "EXECUTABLE")
+            return t.at("name").get<std::string>();
+    }
+    return config.at("targets").at(0).at("name").get<std::string>();
+}
+
 void atomic_write_file(const fs::path& path, const std::string& content);
 fs::path normalize_root_path(const fs::path& input);
 std::string random_hex_128();

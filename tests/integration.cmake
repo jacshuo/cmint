@@ -19,7 +19,7 @@ function(execute_checked_in dir)
     endif()
 endfunction()
 
-foreach(layout app layered library)
+foreach(layout app workspace library)
     set(project "${WORK}/${layout}")
     if(EXISTS "${project}")
         message(FATAL_ERROR "Integration fixture already exists: ${project}")
@@ -38,7 +38,7 @@ foreach(layout app layered library)
     if(NOT EXISTS "${project}/build/check/compile_commands.json")
         message(FATAL_ERROR "Compile database not generated")
     endif()
-    if(layout STREQUAL "layered")
+    if(layout STREQUAL "workspace")
         execute_checked("${CLI}" add target net -C "${project}" --type SHARED --yes)
         execute_checked("${CLI}" add test network-check -C "${project}" --target net --yes)
         file(WRITE "${project}/tests/network-check/src/network_check_test.cpp"
@@ -67,18 +67,18 @@ foreach(layout app layered library)
         execute_checked("${CLI}" edit kit http -C "${project}" --name transport --namespace demo::net::transport --yes)
         execute_checked("${CLI}" edit target net -C "${project}" --name network --namespace demo::network --yes)
         execute_checked("${CLI}" edit test network-check -C "${project}" --name network-tests --yes)
-        execute_checked("${CLI}" edit target demo -C "${project}" --links demo_core,network --yes)
+        execute_checked("${CLI}" edit target demo -C "${project}" --links core,network --yes)
         file(WRITE "${project}/apps/demo/src/main.cpp"
             "#include <demo/network/transport/http_request.hpp>\n#include <demo/network/transport/cache.hpp>\n#include <demo/network/session/session.hpp>\n#include \"worker.hpp\"\nint main() { demo::network::transport::HttpRequest request; demo::network::transport::Cache<int> cache; demo::network::session::Session session; demo::Worker worker; return 0; }\n")
-        execute_checked("${CLI}" edit file "src/demo_core.cpp" -C "${project}" --name src/greeting.cpp --yes)
-        execute_checked("${CLI}" edit file "include/demo/demo_core.hpp" -C "${project}" --name include/demo/greeting.hpp --yes)
-        execute_checked("${CLI}" edit file "src/internal/message.hpp" -C "${project}" --name src/internal/text.hpp --yes)
+        execute_checked("${CLI}" edit file "libraries/core/src/core_lib.cpp" -C "${project}" --name libraries/core/src/greeting.cpp --yes)
+        execute_checked("${CLI}" edit file "libraries/core/include/demo/core_lib.hpp" -C "${project}" --name libraries/core/include/demo/greeting.hpp --yes)
+        execute_checked("${CLI}" edit file "libraries/core/src/internal/message.hpp" -C "${project}" --name libraries/core/src/internal/text.hpp --yes)
         execute_checked("${CLI}" tree "${project}" --files)
         execute_checked("${CLI}" local "${project}" --yes)
         execute_checked("${CLI}" test "${project}")
         execute_checked("${CLI}" test "${project}" --name network-tests --yes)
         execute_checked("${CLI}" edit test app-check -C "${project}" --enabled false --yes)
-        if(EXISTS "${project}/src/demo_core.cpp" OR EXISTS "${project}/include/demo/demo_core.hpp")
+        if(EXISTS "${project}/libraries/core/src/core_lib.cpp" OR EXISTS "${project}/libraries/core/include/demo/core_lib.hpp")
             message(FATAL_ERROR "Renamed seed files were recreated")
         endif()
         file(READ "${project}/compile_commands.json" database)
@@ -100,10 +100,10 @@ foreach(layout app layered library)
         file(MAKE_DIRECTORY "${project}/consumer")
         file(WRITE "${project}/consumer/CMakeLists.txt"
             "cmake_minimum_required(VERSION 3.28)\nproject(consumer LANGUAGES CXX)\nfind_package(demo CONFIG REQUIRED)\nadd_executable(consumer main.cpp)\ntarget_link_libraries(consumer PRIVATE demo::core)\n")
-        if(layout STREQUAL "layered")
+        if(layout STREQUAL "workspace")
             set(public_header greeting)
         else()
-            set(public_header demo_core)
+            set(public_header core_lib)
         endif()
         file(WRITE "${project}/consumer/main.cpp"
             "#include <demo/${public_header}.hpp>\nint main() { return demo::greeting().empty() ? 1 : 0; }\n")
@@ -111,9 +111,9 @@ foreach(layout app layered library)
             -G Ninja "-DCMAKE_CXX_COMPILER=${COMPILER}" "-DCMAKE_MAKE_PROGRAM=${NINJA}"
             "-DCMAKE_PREFIX_PATH=${project}/installed" -DCMAKE_BUILD_TYPE=Debug)
         execute_checked("${CMAKE_COMMAND}" --build "${project}/consumer/build")
-        if(layout STREQUAL "layered")
+        if(layout STREQUAL "workspace")
             file(WRITE "${project}/apps/demo/src/main.cpp" "int main() { return 0; }\n")
-            execute_checked("${CLI}" edit target demo -C "${project}" --links demo_core --yes)
+            execute_checked("${CLI}" edit target demo -C "${project}" --links core --yes)
             execute_checked("${CLI}" remove test network-tests -C "${project}" --yes)
             execute_checked("${CLI}" remove test app-check -C "${project}" --yes)
             execute_checked("${CLI}" remove target network -C "${project}" --yes)
@@ -152,7 +152,7 @@ foreach(layout app layered library)
             file(WRITE "${project}/consumer-ejected/CMakeLists.txt"
                 "cmake_minimum_required(VERSION 3.28)\nproject(consumer_ejected LANGUAGES CXX)\nfind_package(demo CONFIG REQUIRED)\nadd_executable(consumer main.cpp)\ntarget_link_libraries(consumer PRIVATE demo::core)\n")
             file(WRITE "${project}/consumer-ejected/main.cpp"
-                "#include <demo/demo_core.hpp>\nint main() { return demo::greeting().empty() ? 1 : 0; }\n")
+                "#include <demo/core_lib.hpp>\nint main() { return demo::greeting().empty() ? 1 : 0; }\n")
             execute_checked("${CMAKE_COMMAND}" -S "${project}/consumer-ejected" -B "${project}/consumer-ejected/build"
                 -G Ninja "-DCMAKE_CXX_COMPILER=${COMPILER}" "-DCMAKE_MAKE_PROGRAM=${NINJA}"
                 "-DCMAKE_PREFIX_PATH=${project}/installed-ejected" -DCMAKE_BUILD_TYPE=Debug)
@@ -172,19 +172,19 @@ foreach(pair hxx-cxx h-cc hh-cpp)
         list(APPEND options --header-extension ".${header_ext}" --source-extension ".${source_ext}")
     endif()
     execute_checked("${CLI}" new "${project}" --name demo --yes --no-local --tests ${options})
-    execute_checked("${CLI}" add kit ordinary -C "${project}" --target demo_core --visibility public --yes)
-    execute_checked("${CLI}" add kit generic -C "${project}" --target demo_core --template --yes)
+    execute_checked("${CLI}" add kit ordinary -C "${project}" --target core --visibility public --yes)
+    execute_checked("${CLI}" add kit generic -C "${project}" --target core --template --yes)
     execute_checked("${CLI}" add class Request -C "${project}" --kit ordinary --yes)
     execute_checked("${CLI}" add class Cache -C "${project}" --kit generic --template --yes)
     execute_checked("${CLI}" add target extra -C "${project}" --yes)
     execute_checked("${CLI}" set "${project}" apps demo,worker)
     execute_checked("${CLI}" edit kit generic -C "${project}" --visibility public --yes)
     execute_checked("${CLI}" edit kit ordinary -C "${project}" --name transport --yes)
-    execute_checked("${CLI}" edit file "demo/demo_core.${header_ext}" -C "${project}" --name "greeting.${header_ext}" --yes)
+    execute_checked("${CLI}" edit file "demo/core_lib.${header_ext}" -C "${project}" --name "greeting.${header_ext}" --yes)
     file(WRITE "${project}/apps/demo/src/main.${source_ext}"
         "#include <demo/transport/request.${header_ext}>\n#include <demo/generic/cache.${header_ext}>\nint main() { demo::ordinary::Request request; demo::generic::Cache<int> cache; return 0; }\n")
-    if(EXISTS "${project}/src/generic/generic_kit.${source_ext}" OR
-       NOT EXISTS "${project}/src/transport/transport_kit.${source_ext}" OR
+    if(EXISTS "${project}/libraries/core/src/generic/generic_kit.${source_ext}" OR
+       NOT EXISTS "${project}/libraries/core/src/transport/transport_kit.${source_ext}" OR
        NOT EXISTS "${project}/apps/worker/src/main.${source_ext}")
         message(FATAL_ERROR "Wrong extensions or template kit emitted an implementation")
     endif()
@@ -198,6 +198,24 @@ foreach(pair hxx-cxx h-cc hh-cpp)
         message(FATAL_ERROR "Custom extension headers were not installed")
     endif()
 endforeach()
+
+# Choice X composition: two cmint workspace projects BOTH having libraries/core (logical target 'core'),
+# one built SHARED, composed via cmint vendor add --type cmake with zero target/DLL collision!
+set(ws_lib "${WORK}/ws-sub")
+set(ws_host "${WORK}/ws-host")
+execute_checked("${CLI}" new "${ws_lib}" --name subws --namespace subws --layout workspace --library-type SHARED --yes --no-local)
+execute_checked("${CLI}" new "${ws_host}" --name hostws --namespace hostws --layout workspace --library-type SHARED --yes --no-local --tests)
+execute_checked("${CLI}" vendor add subws -C "${ws_host}" --type CMAKE --source-dir "${ws_lib}" --cmake-target subws::core --target hostws --yes)
+file(WRITE "${ws_host}/apps/hostws/src/main.cxx"
+    "#include <iostream>\n#include <hostws/core_lib.hxx>\n#include <subws/core_lib.hxx>\nint main() { std::cout << hostws::greeting() << \"|\" << subws::greeting() << '\\n'; return 0; }\n")
+execute_checked("${CLI}" local "${ws_host}" --yes)
+execute_checked("${CLI}" build "${ws_host}")
+execute_checked("${CLI}" test "${ws_host}")
+execute_process(COMMAND "${CLI}" run -C "${ws_host}"
+    RESULT_VARIABLE ws_run_status OUTPUT_VARIABLE ws_run_out ERROR_VARIABLE ws_run_err)
+if(NOT ws_run_status EQUAL 0 OR NOT ws_run_out MATCHES "Hello from hostws!\\|Hello from subws!")
+    message(FATAL_ERROR "Composed workspace run failed:\n${ws_run_out}\n${ws_run_err}")
+endif()
 
 # Incremental & affected-module cmint build + --json auto-install failure resilience verification.
 set(inc_proj "${WORK}/incremental-build")
@@ -216,7 +234,7 @@ if(NOT noop_status EQUAL 0 OR NOT noop_out MATCHES "Everything up to date")
     message(FATAL_ERROR "Expected 'Everything up to date' on clean second build:\n${noop_out}${noop_err}")
 endif()
 
-# Modify ONLY util_a; util_b and incproj_core must NOT be passed as dirty targets.
+# Modify ONLY util_a; util_b and core must NOT be passed as dirty targets.
 file(READ "${inc_proj}/libraries/util_a/src/util_a_lib.cxx" util_a_src)
 file(WRITE "${inc_proj}/libraries/util_a/src/util_a_lib.cxx" "${util_a_src}\nint util_a_bump() { return 42; }\n")
 execute_process(COMMAND "${CLI}" build "${inc_proj}"
@@ -224,7 +242,7 @@ execute_process(COMMAND "${CLI}" build "${inc_proj}"
 if(NOT aff_status EQUAL 0)
     message(FATAL_ERROR "Affected build after editing util_a failed:\n${aff_out}${aff_err}")
 endif()
-if(NOT aff_out MATCHES "--target util_a worker_a" OR aff_out MATCHES "util_b" OR aff_out MATCHES "incproj_core")
+if(NOT aff_out MATCHES "--target incproj_util_a worker_a" OR aff_out MATCHES "util_b" OR aff_out MATCHES "incproj_core")
     message(FATAL_ERROR "cmint build rebuilt unaffected modules! Output:\n${aff_out}${aff_err}")
 endif()
 

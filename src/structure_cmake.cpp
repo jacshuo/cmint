@@ -27,22 +27,32 @@ Files render_structure(const Json& c) {
     validate_structure(c);
     Files files;
     std::ostringstream root;
-    root << managed_banner << "cmake_minimum_required(VERSION 3.28)\nproject(" << c.at("name").get<std::string>()
-         << " VERSION " << c.at("version").get<std::string>() << " LANGUAGES CXX)\n"
-         << "include(GNUInstallDirs)\ninclude(CMakePackageConfigHelpers)\n"
-            "set(CMAKE_EXPORT_COMPILE_COMMANDS ON)\n"
-            "set(CMAKE_RUNTIME_OUTPUT_DIRECTORY \"${CMAKE_BINARY_DIR}/bin\")\n"
-            "set(CMAKE_LIBRARY_OUTPUT_DIRECTORY \"${CMAKE_BINARY_DIR}/${CMAKE_INSTALL_LIBDIR}\")\n"
-            "set(CMAKE_ARCHIVE_OUTPUT_DIRECTORY \"${CMAKE_BINARY_DIR}/${CMAKE_INSTALL_LIBDIR}\")\n"
-            "if(APPLE)\n    set(CMAKE_INSTALL_RPATH \"@loader_path/../${CMAKE_INSTALL_LIBDIR}\")\n"
-            "elseif(UNIX)\n    set(CMAKE_BUILD_RPATH_USE_ORIGIN ON)\n"
-            "    set(CMAKE_INSTALL_RPATH \"$ORIGIN/../${CMAKE_INSTALL_LIBDIR}\")\nendif()\n"
-            "if(PROJECT_IS_TOP_LEVEL)\n    option(BUILD_TESTING \"Build tests\" "
-         << (c.at("tests").get<bool>() ? "ON" : "OFF") << ")\nendif()\n"
-         << "include(.cmint/cmake/ProjectOptions.cmake)\ninclude(.cmint/cmake/Dependencies.cmake)\n";
+    root << managed_banner << "cmake_minimum_required(VERSION 3.28)\n"
+         << "project(" << c.at("name").get<std::string>()
+         << " VERSION " << c.at("version").get<std::string>() << " LANGUAGES CXX)\n\n"
+         << "include(GNUInstallDirs)\n"
+         << "include(CMakePackageConfigHelpers)\n"
+         << "set(CMAKE_EXPORT_COMPILE_COMMANDS ON)\n\n"
+         << "# --- Output directories & RPATH (top-level only to avoid clobbering parent projects) ---\n"
+         << "if(PROJECT_IS_TOP_LEVEL)\n"
+         << "    set(CMAKE_RUNTIME_OUTPUT_DIRECTORY \"${CMAKE_BINARY_DIR}/bin\")\n"
+         << "    set(CMAKE_LIBRARY_OUTPUT_DIRECTORY \"${CMAKE_BINARY_DIR}/${CMAKE_INSTALL_LIBDIR}\")\n"
+         << "    set(CMAKE_ARCHIVE_OUTPUT_DIRECTORY \"${CMAKE_BINARY_DIR}/${CMAKE_INSTALL_LIBDIR}\")\n"
+         << "    if(APPLE)\n"
+         << "        set(CMAKE_INSTALL_RPATH \"@loader_path/../${CMAKE_INSTALL_LIBDIR}\")\n"
+         << "    elseif(UNIX)\n"
+         << "        set(CMAKE_BUILD_RPATH_USE_ORIGIN ON)\n"
+         << "        set(CMAKE_INSTALL_RPATH \"$ORIGIN/../${CMAKE_INSTALL_LIBDIR}\")\n"
+         << "    endif()\n"
+         << "    option(BUILD_TESTING \"Build tests\" " << (c.at("tests").get<bool>() ? "ON" : "OFF") << ")\n"
+         << "endif()\n\n"
+         << "# --- Project options & dependencies ---\n"
+         << "include(.cmint/cmake/ProjectOptions.cmake)\n"
+         << "include(.cmint/cmake/Dependencies.cmake)\n";
     if (!c.value("vendors", Json::array()).empty()) {
         root << "include(.cmint/cmake/Vendors.cmake)\n";
     }
+    root << "\n# --- Targets ---\n";
 
     const auto ns = c.at("namespace").get<std::string>();
     std::string package = std::string(managed_banner) + "@PACKAGE_INIT@\ninclude(CMakeFindDependencyMacro)\n";
@@ -98,44 +108,49 @@ Files render_structure(const Json& c) {
     std::string test_targets;
     for (const auto& t : c.at("targets")) {
         const auto n = t.at("name").get<std::string>();
+        const auto cm_name = detail::cmake_target_name(c, t);
         const auto kind = t.at("kind").get<std::string>();
         const auto library = kind != "EXECUTABLE";
         const auto header_only = kind == "INTERFACE";
-        const auto alias = t.at("root") == "" && library ? "core" : n;
+        const auto alias = n;
         const auto location = "cmake/targets/" + n + ".cmake";
         if (t.value("test", false)) {
             test_targets += "include(.cmint/" + location + ")\n";
         } else {
-            if (!library) root << "if(PROJECT_IS_TOP_LEVEL)\n";
+            if (!library) root << "if(PROJECT_IS_TOP_LEVEL)\n    ";
             root << "include(.cmint/" << location << ")\n";
             if (!library) root << "endif()\n";
         }
 
         std::ostringstream out;
         out << managed_banner;
+        out << "# Target: " << n << " (" << kind << ")";
+        if (library) out << "  |  CMake: " << cm_name << "  |  Alias: " << ns << "::" << alias;
+        out << "\n\n";
         if (header_only) {
-            out << "add_library(" << n << " INTERFACE)\n";
-            out << "target_compile_features(" << n << " INTERFACE cxx_std_"
+            out << "add_library(" << cm_name << " INTERFACE)\n";
+            out << "target_compile_features(" << cm_name << " INTERFACE cxx_std_"
                 << c.at("standard").get<int>() << ")\n";
         } else {
             if (library)
-                out << "add_library(" << n << " " << kind;
+                out << "add_library(" << cm_name << " " << kind;
             else
-                out << "add_executable(" << n;
-            out << target_sources(c, n) << ")\n";
-            out << "target_compile_features(" << n << (library ? " PUBLIC" : " PRIVATE") << " cxx_std_"
-                << c.at("standard").get<int>() << ")\ncmint_options(" << n << ")\n";
+                out << "add_executable(" << cm_name;
+            out << target_sources(c, n) << ")\n\n";
+            out << "target_compile_features(" << cm_name << (library ? " PUBLIC" : " PRIVATE") << " cxx_std_"
+                << c.at("standard").get<int>() << ")\ncmint_options(" << cm_name << ")\n";
         }
 
         for (const auto& link : t.at("links")) {
             const auto link_str = link.get<std::string>();
+            const auto resolved_link = detail::cmake_target_name_by_logical(c, link_str);
             const auto scope = header_only
                 ? std::string("INTERFACE")
                 : t.at("linkScopes").value(link_str, library ? "PUBLIC" : "PRIVATE");
             const std::string link_expr = (library && !t.value("test", false) && cmake_vendor_targets.contains(link_str))
-                ? ("$<BUILD_INTERFACE:" + link_str + ">")
-                : link_str;
-            out << "target_link_libraries(" << n << " " << scope << " " << link_expr << ")\n";
+                ? ("$<BUILD_INTERFACE:" + resolved_link + ">")
+                : resolved_link;
+            out << "target_link_libraries(" << cm_name << " " << scope << " " << link_expr << ")\n";
         }
 
         const auto def_scopes = t.value("defineScopes", Json::object());
@@ -148,7 +163,7 @@ Files render_structure(const Json& c) {
                 : ("$<$<CONFIG:" + detail::cmake_config_name(parsed.config) + ">:" +
                    detail::escape_cmake_genex_payload(parsed.raw_def()) + ">");
             const auto emit_def = [&](const std::string& indent = "") {
-                out << indent << "target_compile_definitions(" << n << " " << scope << " \"" << expr << "\")\n";
+                out << indent << "target_compile_definitions(" << cm_name << " " << scope << " \"" << expr << "\")\n";
             };
             if (parsed.platform.empty()) {
                 emit_def();
@@ -176,7 +191,7 @@ Files render_structure(const Json& c) {
             const auto scope = header_only ? std::string("INTERFACE") : std::string("PRIVATE");
             const auto colon = raw.find(':');
             const auto emit_link = [&](const std::string& lib_expr, const std::string& indent = "") {
-                out << indent << "target_link_libraries(" << n << " " << scope << " " << lib_expr << ")\n";
+                out << indent << "target_link_libraries(" << cm_name << " " << scope << " " << lib_expr << ")\n";
             };
             if (colon == std::string::npos) {
                 emit_link(raw);
@@ -208,33 +223,33 @@ Files render_structure(const Json& c) {
         }
 
         if (!header_only && t.value("warningsAsErrors", false)) {
-            out << "if(MSVC)\n    target_compile_options(" << n << " PRIVATE /WX)\n"
+            out << "if(MSVC)\n    target_compile_options(" << cm_name << " PRIVATE /WX)\n"
                 << "elseif(CMAKE_CXX_COMPILER_ID MATCHES \"GNU|Clang\")\n    target_compile_options("
-                << n << " PRIVATE -Werror)\nendif()\n";
+                << cm_name << " PRIVATE -Werror)\nendif()\n";
         }
         if (!header_only && t.value("unityBuild", false)) {
-            out << "set_target_properties(" << n << " PROPERTIES UNITY_BUILD ON)\n";
+            out << "set_target_properties(" << cm_name << " PROPERTIES UNITY_BUILD ON)\n";
         }
         if (kind == "EXECUTABLE" && t.value("gui", false)) {
-            out << "set_target_properties(" << n << " PROPERTIES WIN32_EXECUTABLE ON)\n";
+            out << "set_target_properties(" << cm_name << " PROPERTIES WIN32_EXECUTABLE ON)\n";
         }
         if (!header_only && t.contains("exceptions") && !t.at("exceptions").get<bool>()) {
             out << "if(MSVC)\n"
-                << "    target_compile_options(" << n << " PRIVATE /EHs-c-)\n"
-                << "    target_compile_definitions(" << n << " PRIVATE _HAS_EXCEPTIONS=0)\n"
+                << "    target_compile_options(" << cm_name << " PRIVATE /EHs-c-)\n"
+                << "    target_compile_definitions(" << cm_name << " PRIVATE _HAS_EXCEPTIONS=0)\n"
                 << "elseif(CMAKE_CXX_COMPILER_ID MATCHES \"GNU|Clang\")\n"
-                << "    target_compile_options(" << n << " PRIVATE -fno-exceptions)\n"
+                << "    target_compile_options(" << cm_name << " PRIVATE -fno-exceptions)\n"
                 << "endif()\n";
         }
         if (!header_only && t.contains("rtti") && !t.at("rtti").get<bool>()) {
             out << "if(MSVC)\n"
-                << "    target_compile_options(" << n << " PRIVATE /GR-)\n"
+                << "    target_compile_options(" << cm_name << " PRIVATE /GR-)\n"
                 << "elseif(CMAKE_CXX_COMPILER_ID MATCHES \"GNU|Clang\")\n"
-                << "    target_compile_options(" << n << " PRIVATE -fno-rtti)\n"
+                << "    target_compile_options(" << cm_name << " PRIVATE -fno-rtti)\n"
                 << "endif()\n";
         }
         if (!header_only && !t.value("pch", Json::array()).empty()) {
-            out << "target_precompile_headers(" << n << " PRIVATE";
+            out << "target_precompile_headers(" << cm_name << " PRIVATE";
             for (const auto& hdr : t.at("pch")) {
                 const auto hval = trim(hdr.get<std::string>());
                 if (hval.starts_with('<') && hval.ends_with('>')) {
@@ -253,7 +268,7 @@ Files render_structure(const Json& c) {
         auto emit_conditioned_flag = [&](const std::string& cmake_cmd, const std::string& raw) {
             const auto scope = header_only ? std::string("INTERFACE") : std::string("PRIVATE");
             auto emit_line = [&](const std::string& flag, const std::string& indent = "") {
-                out << indent << cmake_cmd << "(" << n << " " << scope << " \""
+                out << indent << cmake_cmd << "(" << cm_name << " " << scope << " \""
                     << detail::escape_cmake_literal(flag) << "\")\n";
             };
             const auto colon = raw.find(':');
@@ -287,8 +302,12 @@ Files render_structure(const Json& c) {
             emit_conditioned_flag("target_link_options", opt.get<std::string>());
 
         if (!header_only) {
-            out << "target_include_directories(" << n << " PRIVATE \"${PROJECT_SOURCE_DIR}/" << prefix(t)
-                << "src\" \"${PROJECT_SOURCE_DIR}/" << prefix(t) << "src/internal\")\n";
+            out << "target_include_directories(" << cm_name << " PRIVATE\n"
+                << "    \"${PROJECT_SOURCE_DIR}/" << prefix(t) << "src\"";
+            if (library) {
+                out << "\n    \"${PROJECT_SOURCE_DIR}/" << prefix(t) << "src/internal\"";
+            }
+            out << ")\n";
         }
         if (library) {
             libraries = true;
@@ -319,34 +338,34 @@ Files render_structure(const Json& c) {
             }
             files[version_tmpl] = std::move(ver_header);
 
-            out << "add_library(" << ns << "::" << alias << " ALIAS " << n << ")\n"
+            out << "\nadd_library(" << ns << "::" << alias << " ALIAS " << cm_name << ")\n"
                 << "configure_file(\n"
                 << "    \"${PROJECT_SOURCE_DIR}/.cmint/" << version_tmpl << "\"\n"
                 << "    \"${PROJECT_BINARY_DIR}/include/" << version_rel << "\"\n"
                 << "    @ONLY)\n";
             if (header_only) {
-                out << "set_target_properties(" << n << " PROPERTIES EXPORT_NAME " << alias << ")\n"
-                    << "target_include_directories(" << n << " INTERFACE\n"
+                out << "set_target_properties(" << cm_name << " PROPERTIES EXPORT_NAME " << alias << ")\n"
+                    << "target_include_directories(" << cm_name << " INTERFACE\n"
                     << "    \"$<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/" << prefix(t) << "include>\"\n"
                     << "    \"$<BUILD_INTERFACE:${PROJECT_BINARY_DIR}/include>\"\n"
                     << "    \"$<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>\")\n"
-                    << "install(TARGETS " << n << " EXPORT " << ns << "Targets)\n";
+                    << "install(TARGETS " << cm_name << " EXPORT " << ns << "Targets)\n";
             } else {
-                out << "set_target_properties(" << n << " PROPERTIES EXPORT_NAME " << alias
+                out << "set_target_properties(" << cm_name << " PROPERTIES EXPORT_NAME " << alias
                     << " VERSION ${PROJECT_VERSION} SOVERSION ${PROJECT_VERSION_MAJOR} POSITION_INDEPENDENT_CODE "
                        "ON)\n"
                     << "include(GenerateExportHeader)\n"
-                    << "generate_export_header(" << n << " EXPORT_MACRO_NAME " << export_macro(t)
+                    << "generate_export_header(" << cm_name << " EXPORT_MACRO_NAME " << export_macro(t)
                     << " STATIC_DEFINE " << export_macro(t) << "_STATIC"
                     << " EXPORT_FILE_NAME \"${PROJECT_BINARY_DIR}/include/" << include_prefix(t)
                     << "/export" << header_extension(c) << "\")\n";
                 if (kind == "STATIC")
-                    out << "target_compile_definitions(" << n << " PUBLIC " << export_macro(t) << "_STATIC)\n";
-                out << "target_include_directories(" << n << " PUBLIC\n"
+                    out << "target_compile_definitions(" << cm_name << " PUBLIC " << export_macro(t) << "_STATIC)\n";
+                out << "target_include_directories(" << cm_name << " PUBLIC\n"
                     << "    \"$<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/" << prefix(t) << "include>\"\n"
                     << "    \"$<BUILD_INTERFACE:${PROJECT_BINARY_DIR}/include>\"\n"
                     << "    \"$<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>\")\n"
-                    << "install(TARGETS " << n << " EXPORT " << ns << "Targets\n"
+                    << "install(TARGETS " << cm_name << " EXPORT " << ns << "Targets\n"
                     << "    RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}\n"
                     << "    LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}\n"
                     << "    ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR})\n";
@@ -370,7 +389,7 @@ Files render_structure(const Json& c) {
             out << "install(FILES \"${PROJECT_BINARY_DIR}/include/" << version_rel
                 << "\" DESTINATION \"${CMAKE_INSTALL_INCLUDEDIR}/" << include_prefix(t) << "\")\n";
         } else if (!t.value("test", false)) {
-            out << "install(TARGETS " << n << " RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})\n";
+            out << "install(TARGETS " << cm_name << " RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})\n";
         }
         files[location] = out.str();
     }
@@ -378,7 +397,8 @@ Files render_structure(const Json& c) {
     if (libraries) {
         package += "include(\"${CMAKE_CURRENT_LIST_DIR}/" + ns + "Targets.cmake\")\n";
         files["cmake/PackageConfig.cmake.in"] = package;
-        root << "set(_package_dir \"${CMAKE_INSTALL_LIBDIR}/cmake/" << ns << "\")\n"
+        root << "\n# --- Install & Package Config ---\n"
+             << "set(_package_dir \"${CMAKE_INSTALL_LIBDIR}/cmake/" << ns << "\")\n"
              << "configure_package_config_file(.cmint/cmake/PackageConfig.cmake.in \"${PROJECT_BINARY_DIR}/"
              << ns << "Config.cmake\" INSTALL_DESTINATION \"${_package_dir}\")\n"
              << "write_basic_package_version_file(\"${PROJECT_BINARY_DIR}/" << ns
@@ -389,7 +409,8 @@ Files render_structure(const Json& c) {
              << ns << "ConfigVersion.cmake\" DESTINATION \"${_package_dir}\")\n";
     }
 
-    root << "if(PROJECT_IS_TOP_LEVEL)\n";
+    root << "\n# --- Testing ---\n"
+         << "if(PROJECT_IS_TOP_LEVEL)\n";
     if (c.at("tests") == true) {
         root << "    include(CTest)\n    if(BUILD_TESTING)\n        include(.cmint/cmake/Tests.cmake)\n    "
                 "endif()\n";
@@ -398,8 +419,10 @@ Files render_structure(const Json& c) {
             const auto name = test.at("name").get<std::string>();
             const auto owner = test.at("target").get<std::string>();
             const auto runner = test.at("runner").get<std::string>();
-            if (!runner.empty()) tests += "add_dependencies(" + runner + " " + owner + ")\n";
-            tests += "add_test(NAME " + name + " COMMAND " + (runner.empty() ? owner : runner);
+            const auto cm_owner = detail::cmake_target_name_by_logical(c, owner);
+            const auto cm_runner = runner.empty() ? std::string{} : detail::cmake_target_name_by_logical(c, runner);
+            if (!cm_runner.empty()) tests += "add_dependencies(" + cm_runner + " " + cm_owner + ")\n";
+            tests += "add_test(NAME " + name + " COMMAND " + (cm_runner.empty() ? cm_owner : cm_runner);
             for (const auto& argument : test.at("arguments")) {
                 // A leading newline in a bracket argument is discarded by CMake.
                 tests += " " + detail::cmake_bracket_argument(argument.get<std::string>());

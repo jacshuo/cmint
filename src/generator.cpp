@@ -412,10 +412,11 @@ Files render_seeds(const Json& c) {
             seeds[app_main] = "#include <iostream>\n\nint main() {\n"
                 "    std::cout << \"Hello from " + ns + "!\\n\";\n    return 0;\n}\n";
     } else {
-        const auto core_stem = ns + "_core";
-        const auto core_hdr = "include/" + ns + "/" + core_stem + h;
-        const auto core_src = "src/" + core_stem + s;
-        const auto msg_hdr = "src/internal/message" + h;
+        const auto core_prefix = layout == "workspace" ? std::string("libraries/core/") : std::string("");
+        const auto core_stem = std::string("core_lib");
+        const auto core_hdr = core_prefix + "include/" + ns + "/" + core_stem + h;
+        const auto core_src = core_prefix + "src/" + core_stem + s;
+        const auto msg_hdr = core_prefix + "src/internal/message" + h;
         if (should_seed_source(core_hdr))
             seeds[core_hdr] =
                 "#include <string_view>\n#include <" + ns + "/export" + h + ">\n\nnamespace " + ns +
@@ -427,12 +428,7 @@ Files render_seeds(const Json& c) {
             seeds[core_src] = "#include <" + ns + "/" + core_stem + h + ">\n#include \"internal/message" + h + "\"\n\nnamespace " +
                 ns + " {\nstd::string_view greeting() noexcept { return detail::message; }\n}\n";
         if (c.at("tests").get<bool>() && should_seed_source("tests/smoke" + s)) {
-            const auto legacy_hdr = "include/" + ns + "/library" + h;
-            const auto smoke_inc_hdr = (c.contains("files") && !should_seed_source(core_hdr) &&
-                                        should_seed_source(legacy_hdr))
-                ? (ns + "/library" + h)
-                : (ns + "/" + core_stem + h);
-            seeds["tests/smoke" + s] = "#include <" + smoke_inc_hdr + ">\n\nint main() {\n"
+            seeds["tests/smoke" + s] = "#include <" + ns + "/" + core_stem + h + ">\n\nint main() {\n"
                 "    return " + ns + "::greeting().empty() ? 1 : 0;\n}\n";
         }
     }
@@ -448,8 +444,15 @@ Files render_seeds(const Json& c) {
             const auto dir = t.at("root").get<std::string>();
             const auto path = (dir.empty() ? "" : dir + "/") + "src/main" + s;
             if (!seeds.contains(path) && should_seed_source(path)) {
-                seeds[path] = owned_source_banner() +
-                    "#include <iostream>\n\nint main() {\n    std::cout << \"Hello!\\n\";\n    return 0;\n}\n";
+                const bool links_core = std::find(t.at("links").begin(), t.at("links").end(), "core") != t.at("links").end();
+                if (links_core) {
+                    seeds[path] = owned_source_banner() +
+                        "#include <iostream>\n#include <" + ns + "/core_lib" + h + ">\n\nint main() {\n"
+                        "    std::cout << " + ns + "::greeting() << '\\n';\n    return 0;\n}\n";
+                } else {
+                    seeds[path] = owned_source_banner() +
+                        "#include <iostream>\n\nint main() {\n    std::cout << \"Hello!\\n\";\n    return 0;\n}\n";
+                }
             }
         }
     }

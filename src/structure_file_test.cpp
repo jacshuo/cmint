@@ -15,10 +15,11 @@ void check_test_runner_collision(const Json& c, const std::string& candidate,
                                  const std::string& current_runner = "") {
     for (const auto& t : c.at("targets")) {
         const auto tname = t.at("name").get<std::string>();
-        if (tname == candidate && tname != current_runner) {
+        const auto cm_name = detail::cmake_target_name(c, t);
+        if ((tname == candidate || cm_name == candidate) && tname != current_runner) {
             throw CmintError(
                 ErrorCode::Conflict,
-                "Test name collides with existing target '" + candidate +
+                "Test name collides with existing target '" + tname +
                     "' (unit test runners use the test name as a CMake target)");
         }
     }
@@ -70,15 +71,24 @@ void apply_file_entity(StructureContext& ctx, const std::string& action, const s
                 });
                 if (!kit.empty()) {
                     std::erase_if(candidates, [&](const std::string& path) {
-                        return !path.starts_with(file_base(t, visibility, kit)) &&
-                               !path.starts_with(prefix(t) + "src/" + kit + "/");
+                        const auto expected_dir = implementation(path)
+                            ? source_base(t, visibility, kit)
+                            : file_base(t, visibility, kit);
+                        return !path.starts_with(expected_dir);
+                    });
+                } else if (t.at("kind") == "EXECUTABLE") {
+                    const auto src_dir = prefix(t) + "src/";
+                    std::erase_if(candidates, [&](const std::string& path) {
+                        return !path.starts_with(src_dir);
                     });
                 } else {
                     const auto inc_dir = prefix(t) + "include/";
+                    const auto int_dir = prefix(t) + "src/internal/";
+                    const auto src_dir = prefix(t) + "src/";
                     std::erase_if(candidates, [&](const std::string& path) {
-                        if (visibility == "public" && !implementation(path))
-                            return !path.starts_with(inc_dir);
-                        return path.starts_with(inc_dir);
+                        if (visibility == "internal") return !path.starts_with(int_dir);
+                        if (implementation(path)) return !path.starts_with(src_dir) || path.starts_with(int_dir);
+                        return !path.starts_with(inc_dir);
                     });
                 }
                 std::vector<std::string> matches;
@@ -102,7 +112,7 @@ void apply_file_entity(StructureContext& ctx, const std::string& action, const s
             const auto path = filename.find('/') != std::string::npos
                 ? filename
                 : (implementation(filename)
-                       ? prefix(t) + "src/" + (kit.empty() ? "" : kit + "/")
+                       ? source_base(t, visibility, kit)
                        : file_base(t, visibility, kit)) + filename;
             add_file(c, path, owner, visibility, kit);
             registered_lower.insert(to_lower_copy(path));

@@ -75,7 +75,7 @@ cmake --preset local && cmake --build --preset local
 
 ### 第二部分：项目从简单到复杂实战用例
 - [Level 1 · 极简单程序命令行工具（`app`）](#level-1--极简单程序命令行工具app)
-- [Level 2 · 核心库 + 多可执行程序（`layered`）](#level-2--核心库--多可执行程序layered)
+- [Level 2 · 多目标工作区（`workspace`，默认）](#level-2--多目标工作区workspace默认)
 - [Level 3 · 可安装分发给外部工程消费的 C++ 库（`library`）](#level-3--可安装分发给外部工程消费的-c-库library)
 - [Level 4 · 中大型多模块工程治理](#level-4--中大型多模块工程治理)
 
@@ -143,9 +143,9 @@ cmint help deps add             # 等价于 cmint deps add --help
 ### 创建新项目 vs 拉取团队项目
 
 ```sh
-# 创建新项目（支持交互向导或纯命令行；--layout 可选 app | layered | library）
+# 创建新项目（支持交互向导或纯命令行；--layout 可选 workspace | library | app）
 cmint new ./hello
-cmint new ./hello --yes --layout layered --apps cli,daemon --tests --header-guard pragma --git
+cmint new ./hello --yes --layout workspace --apps cli,daemon --tests --header-guard pragma --git
 cmint new ./hello --yes --no-agents   # 不生成 AGENTS.md
 
 # 换机器或新同事 git clone 已有项目后，一行初始化本机工具链：
@@ -240,9 +240,9 @@ cmint edit target network --pch "<vector>,<string>" --unity-build true --excepti
 cmint edit target network --compile-options "clang:-Wno-unused-parameter,msvc:/wd4100" --link-options "unix:-Wl,--as-needed" --yes
 cmint edit target app --gui true --assets "assets,configs/app.json:configs/app.json" --yes
 cmint edit target app --add-asset "shaders:shaders" --remove-asset "configs/app.json" --yes
-cmint edit target app --remove-link demo_core --add-link network --yes
+cmint edit target app --remove-link core --add-link network --yes
 # 使用 --yes 改名 target 时可同时传 --namespace，一键联动命名空间、include/<ns>/、EXPORT/VERSION 宏、PCH 与守卫宏：
-cmint edit target demo_core --name engine --namespace engine --yes
+cmint edit target core --name engine --namespace engine --yes
 # 强制删除 target 会自动解除其他 target/kit 的依赖链接并连带清理关联测试：
 cmint remove target engine --force --yes
 
@@ -269,7 +269,7 @@ cmint status --sync                                              # 自动登记 
 cmint tree                          # 完整 UML 架构与依赖图（超出 --max-lines 时自动提示打印或导出）
 cmint tree --target network         # 聚焦单个 target 及其依赖闭包
 cmint tree --kit http               # 聚焦单个 kit 及其依赖闭包
-cmint tree --file my_app_core.cxx   # 聚焦单个文件、直接 #include 与所属 target
+cmint tree --file core_lib.cxx      # 聚焦单个文件、直接 #include 与所属 target
 cmint tree --target network -o network-depmap.txt
 cmint tree --json
 ```
@@ -359,26 +359,29 @@ cmint deps add fmt --target wordcount --yes
 cmint run -- --file README.md
 ```
 
-## Level 2 · 核心库 + 多可执行程序（`layered`）
+## Level 2 · 多目标工作区（`workspace`，默认）
 
 ```sh
-cmint new ./suite --yes --layout layered --apps client,server --tests --git
+cmint new ./suite --yes --layout workspace --apps client,server --tests --git
 cd suite
-cmint add kit protocol --target suite_core --visibility public --yes
+cmint add kit protocol --target core --visibility public --yes
+cmint add kit mempool --target core --visibility internal --yes
 cmint add class Packet --kit protocol --yes
 cmint deps add nlohmann-json --kit protocol --scope PUBLIC --yes
 cmint run client -- --connect 127.0.0.1:9000
 cmint test
 ```
 
+> **目录与命名模型**：`workspace` 将全部 target 统一放在 `libraries/<name>/` 与 `apps/<name>/` 下（根目录不散落业务源码）。逻辑 target 名与目录名严格一致（`core`、`net`），底层 CMake target 与产物名自动加命名空间前缀（`suite_core`、`suite_net`）并导出别名 `suite::core` / `suite::net`，多 `cmint` 工作区通过 `add_subdirectory` 或安装到同一前缀时零冲突。`public` 拆分 `<root>include/<prefix>/[<kit>/]` 与 `<root>src/[<kit>/]`；`internal` 头文件与源码统一共置在 `<root>src/internal/[<kit>/]`（可执行目标放在 `<root>src/[<kit>/]`）。
+
 ## Level 3 · 可安装分发给外部工程消费的 C++ 库（`library`）
 
 ```sh
 cmint new ./math-kit --yes --layout library --namespace math_kit --tests
 cd math-kit
-cmint add kit geometry --target math_kit_core --visibility public --yes
+cmint add kit geometry --target core --visibility public --yes
 cmint add class Vector3 --kit geometry --yes
-cmint deps add fmt --target math_kit_core --scope PUBLIC --yes
+cmint deps add fmt --target core --scope PUBLIC --yes
 cmint set library-type SHARED
 cmint test
 cmint install --prefix ./dist/math-kit-sdk
@@ -394,13 +397,13 @@ target_link_libraries(consumer PRIVATE math_kit::core)
 ## Level 4 · 中大型多模块工程治理
 
 ```sh
-cmint new ./engine --yes --layout layered --apps editor,headless --tests --git
+cmint new ./engine --yes --layout workspace --apps editor,headless --tests --git
 cd engine
 cmint local --yes --launcher auto
 cmint add target storage --type STATIC --namespace engine::storage --yes
 cmint add target network --type SHARED --namespace engine::net --links storage --scope PRIVATE --yes
 cmint add target proto --type INTERFACE --defines ENGINE_PROTO=1 --yes
-cmint edit target editor --links engine_core,network,proto --warnings-as-errors true --yes
+cmint edit target editor --links core,network,proto --warnings-as-errors true --yes
 cmint add kit rpc --target network --visibility public --yes
 cmint deps add "spdlog[fmt]" --target storage --scope PRIVATE --yes
 cmint deps add nlohmann-json --kit rpc --scope PUBLIC --yes
@@ -421,7 +424,7 @@ cmint format --check && cmint lint && cmint test
 | **环境与工具链** | `cmint doctor [--check-update]` | 检查编译器、CMake/Ninja/Git、launcher、vcpkg 及 cmint 最新版本 |
 | | `cmint upgrade [--check] [--version] [--install-dir] [--force]` | 原地检查或升级 cmint（固定 tag 下载、SHA-256 与可执行预检） |
 | | `cmint local [目录]` | 配置本机工具链、构建模式、Sanitizer、LTO、`--launcher` 与 vcpkg |
-| **工程创建与配置** | `cmint new [目录]` | 创建工程（`--layout app\|layered\|library`，支持 `--no-agents`） |
+| **工程创建与配置** | `cmint new [目录]` | 创建工程（`--layout workspace\|library\|app`，支持 `--no-agents`） |
 | | `cmint show [目录]` / `edit [目录]` | 查看配置 JSON / 向导式修改共享配置 |
 | | `cmint set <字段> <值>` | 精确修改单个共享配置（`header-guard` 支持 `--migrate`） |
 | | `cmint ci init` | 一键生成跨平台 GitHub Actions CI 工作流（向导或纯 CLI） |

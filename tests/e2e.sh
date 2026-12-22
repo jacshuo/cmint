@@ -450,6 +450,8 @@ invoke_check -- add target worker -C "$PROJECT" --type EXECUTABLE --yes
 invoke_check -- add kit http -C "$PROJECT" --target net --visibility public --yes
 invoke_check -- add kit cache -C "$PROJECT" --target net --yes
 [[ -f "$PROJECT/libraries/net/src/http/http_kit.cpp" ]] && assert_true 1 "kit cpp" || assert_true 0 "Ordinary kit omitted implementation"
+[[ -f "$PROJECT/libraries/net/src/internal/cache/cache_kit.hpp" && -f "$PROJECT/libraries/net/src/internal/cache/cache_kit.cpp" && ! -d "$PROJECT/libraries/net/src/cache" ]] \
+    && assert_true 1 "internal kit co-located" || assert_true 0 "Internal kit headers and sources must be co-located under src/internal/<kit>/"
 
 invoke_check --input $'\ny\n' -- add kit exegeneric -C "$PROJECT" --target sample --depends -
 assert_true "$([[ "$(regex_match "$LAST_OUT" "Visibility")" == "0" ]] && echo 1 || echo 0)" "EXE kit asked for visibility"
@@ -460,15 +462,15 @@ invoke_check -- remove kit exegeneric -C "$PROJECT" --yes
 invoke_check -- add class Request -C "$PROJECT" --kit http --yes
 invoke_check -- add class Cache -C "$PROJECT" --kit cache --template --yes
 invoke_check --input $'\n\n\ny\n\n\n' -- add class Box -C "$PROJECT"
-[[ ! -f "$PROJECT/src/box.cpp" ]] && assert_true 1 "template class" || assert_true 0 "Template has a cpp"
+[[ ! -f "$PROJECT/libraries/core/src/internal/box.cpp" ]] && assert_true 1 "template class" || assert_true 0 "Template has a cpp"
 check_unchanged --error "already exists" -- add class Request -C "$PROJECT" --kit http --yes
 check_unchanged --error "Source path" -- add file ../outside.cpp -C "$PROJECT" --yes
-check_unchanged --error "Reserved" -- add file src/con.cpp -C "$PROJECT" --yes
-check_unchanged --error "Duplicate file" -- add file src/SAMPLE_CORE.cpp -C "$PROJECT" --yes
-check_unchanged --error "visibility must match" -- add file libraries/net/src/cache/bad.hpp -C "$PROJECT" --kit cache --visibility public --yes
-check_unchanged --error "Only library" -- edit target sample_core -C "$PROJECT" --links sample --yes
-invoke_check -- edit target net -C "$PROJECT" --links sample_core --scope PRIVATE --yes
-check_unchanged --error "cycle" -- edit target sample_core -C "$PROJECT" --links net --yes
+check_unchanged --error "Reserved" -- add file libraries/core/src/internal/con.cpp -C "$PROJECT" --yes
+check_unchanged --error "Duplicate file" -- add file libraries/core/src/CORE_LIB.cpp -C "$PROJECT" --yes
+check_unchanged --error "visibility must match" -- add file libraries/net/src/internal/cache/bad.hpp -C "$PROJECT" --kit cache --visibility public --yes
+check_unchanged --error "Only library" -- edit target core -C "$PROJECT" --links sample --yes
+invoke_check -- edit target net -C "$PROJECT" --links core --scope PRIVATE --yes
+check_unchanged --error "cycle" -- edit target core -C "$PROJECT" --links net --yes
 invoke_check -- edit kit http -C "$PROJECT" --depends cache --yes
 check_unchanged --error "cycle" -- edit kit cache -C "$PROJECT" --depends http --yes
 invoke_check -- add kit client -C "$PROJECT" --target sample --depends http --yes
@@ -479,24 +481,28 @@ check_unchanged --error "Cancelled" --input $'n\n' -- remove class Request -C "$
 check_unchanged --error "remove class" -- remove file libraries/net/include/sample/net/http/request.hpp -C "$PROJECT" --yes
 
 invoke_check -- edit kit cache -C "$PROJECT" --visibility public --yes
+[[ -f "$PROJECT/libraries/net/include/sample/net/cache/cache_kit.hpp" && -f "$PROJECT/libraries/net/src/cache/cache_kit.cpp" ]] \
+    && assert_true 1 "internal -> public kit moved" || assert_true 0 "Promoting internal kit failed to split into include/ and src/"
 invoke_check -- edit kit cache -C "$PROJECT" --visibility internal --yes
+[[ -f "$PROJECT/libraries/net/src/internal/cache/cache_kit.hpp" && -f "$PROJECT/libraries/net/src/internal/cache/cache_kit.cpp" && ! -d "$PROJECT/libraries/net/src/cache" ]] \
+    && assert_true 1 "public -> internal kit co-located" || assert_true 0 "Demoting kit failed to co-locate in src/internal/<kit>/"
 invoke_check -- edit class Request -C "$PROJECT" --name HttpRequest --yes
 invoke_check -- edit kit http -C "$PROJECT" --name transport --namespace sample::net::transport --yes
 invoke_check -- edit target net -C "$PROJECT" --name network --yes
-invoke_check -- edit target sample_core -C "$PROJECT" --name engine --yes
-invoke_check -- edit file include/sample/engine_lib.hpp -C "$PROJECT" --name include/sample/greeting.hh --yes
-invoke_check -- edit file src/engine_lib.cpp -C "$PROJECT" --name src/greeting.cc --yes
+invoke_check -- edit target core -C "$PROJECT" --name engine --yes
+invoke_check -- edit file libraries/engine/include/sample/engine_lib.hpp -C "$PROJECT" --name libraries/engine/include/sample/greeting.hh --yes
+invoke_check -- edit file libraries/engine/src/engine_lib.cpp -C "$PROJECT" --name libraries/engine/src/greeting.cc --yes
 
-EXTRA="$PROJECT/src/existing.cpp"
+EXTRA="$PROJECT/libraries/engine/src/internal/existing.cpp"
 ORIGINAL_EXTRA=$'// User source must survive registration.\nint existing() { return 7; }\n'
 write_fixture "$EXTRA" "$ORIGINAL_EXTRA"
-invoke_check -- add file src/existing.cpp -C "$PROJECT" --target engine --yes
+invoke_check -- add file libraries/engine/src/internal/existing.cpp -C "$PROJECT" --target engine --visibility internal --yes
 [[ "$(cat "$EXTRA")" == "$(printf '%s' "$ORIGINAL_EXTRA")" ]] && assert_true 1 "existing preserved" || assert_true 0 "Registration replaced existing source"
-check_unchanged --error "already exists" -- edit file src/greeting.cc -C "$PROJECT" --name src/existing.cpp --yes
-check_unchanged --error "role" -- edit file src/existing.cpp -C "$PROJECT" --name src/existing.hpp --yes
-invoke_check -- edit file src/existing.cpp -C "$PROJECT" --name src/renamed.cxx --yes
-check_unchanged --error "still includes" -- remove file include/sample/greeting.hh -C "$PROJECT" --yes
-invoke_check -- remove file src/renamed.cxx -C "$PROJECT" --yes
+check_unchanged --error "already exists" -- edit file libraries/engine/src/greeting.cc -C "$PROJECT" --name libraries/engine/src/internal/existing.cpp --yes
+check_unchanged --error "role" -- edit file libraries/engine/src/internal/existing.cpp -C "$PROJECT" --name libraries/engine/src/internal/existing.hpp --yes
+invoke_check -- edit file libraries/engine/src/internal/existing.cpp -C "$PROJECT" --name libraries/engine/src/internal/renamed.cxx --yes
+check_unchanged --error "still includes" -- remove file libraries/engine/include/sample/greeting.hh -C "$PROJECT" --yes
+invoke_check -- remove file libraries/engine/src/internal/renamed.cxx -C "$PROJECT" --yes
 invoke_check -- add file pickable.cpp -C "$PROJECT" --target sample --yes
 invoke_check -- edit file PICKABLE -C "$PROJECT" --name picked.cpp --yes
 [[ -f "$PROJECT/apps/sample/src/picked.cpp" ]] && assert_true 1 "filename rename" || assert_true 0 "Filename-only rename changed directory"
@@ -546,12 +552,12 @@ for index in $(seq 1 14); do
     invoke_check -- add target "choice$index" -C "$PICKER_PROJECT" --yes
     invoke_check -- add kit "choice$index" -C "$PICKER_PROJECT" --target browse --yes
 done
-invoke_check --input $'/choice\nn\n13\n' -- edit target browse_core -C "$PICKER_PROJECT" \
-    --name browse_core --namespace browse --type STATIC --links browse
+invoke_check --input $'/choice\nn\n13\n' -- edit target core -C "$PICKER_PROJECT" \
+    --name core --namespace browse --type STATIC --links browse
 assert_true "$(regex_match "$LAST_OUT" "Only library targets can be linked")" "Library retry failed"
 assert_true "$(regex_match "$LAST_OUT" "page 2/2")" "Library paging failed"
 invoke_check --input $'-\n' -- edit target choice13 -C "$PICKER_PROJECT" \
-    --name choice13 --namespace browse::choice13 --type STATIC --links browse_core
+    --name choice13 --namespace browse::choice13 --type STATIC --links core
 assert_true "$(regex_match "$LAST_OUT" "Target dependency cycle")" "Cyclic links did not retry"
 invoke_check -- edit kit choice1 -C "$PICKER_PROJECT" --depends choice2 --yes
 invoke_check --input $'-\n' -- edit kit choice2 -C "$PICKER_PROJECT" \
@@ -570,8 +576,8 @@ for kind in target kit class; do
     invoke_check --error "Cancelled" --input $'q\n' -- remove "$kind" -C "$PICKER_PROJECT"
     invoke_check --error "Input ended" --input "" -- edit "$kind" -C "$PICKER_PROJECT"
 done
-invoke_check --error "Cancelled" --input $'q\n' -- edit target browse_core -C "$PICKER_PROJECT" \
-    --name browse_core --namespace browse --type STATIC --links browse
+invoke_check --error "Cancelled" --input $'q\n' -- edit target core -C "$PICKER_PROJECT" \
+    --name core --namespace browse --type STATIC --links browse
 [[ "$(snapshot_dir "$PICKER_PROJECT")" == "$BEFORE_CANCEL" ]] && assert_true 1 "cancel clean" || assert_true 0 "Cancelled/EOF selections wrote project changes"
 
 invoke_check -- list file -C "$PROJECT" --page-size 2
@@ -596,13 +602,13 @@ if [[ -n "$TOOLCHAIN_ID" ]]; then
 else
     invoke_check -- local "$DEFAULTS" --yes
 fi
-invoke_check -- add kit normal -C "$DEFAULTS" --target defaults_core --yes
-invoke_check -- add kit generic -C "$DEFAULTS" --target defaults_core --template --yes
+invoke_check -- add kit normal -C "$DEFAULTS" --target core --yes
+invoke_check -- add kit generic -C "$DEFAULTS" --target core --template --yes
 invoke_check -- add class Item -C "$DEFAULTS" --kit normal --yes
-[[ -f "$DEFAULTS/include/defaults/defaults_core.hxx" ]] && assert_true 1 "default hxx" || assert_true 0 "Default header suffix is not hxx"
-[[ -f "$DEFAULTS/src/normal/normal_kit.cxx" ]] && assert_true 1 "default cxx" || assert_true 0 "Default kit implementation suffix is not cxx"
-[[ -f "$DEFAULTS/src/normal/item.cxx" ]] && assert_true 1 "class inherits cxx" || assert_true 0 "Class did not inherit project suffixes"
-[[ ! -f "$DEFAULTS/src/generic/generic_kit.cxx" ]] && assert_true 1 "generic header-only" || assert_true 0 "Generic kit should be header-only"
+[[ -f "$DEFAULTS/libraries/core/include/defaults/core_lib.hxx" ]] && assert_true 1 "default hxx" || assert_true 0 "Default header suffix is not hxx"
+[[ -f "$DEFAULTS/libraries/core/src/internal/normal/normal_kit.cxx" ]] && assert_true 1 "default cxx" || assert_true 0 "Default internal kit implementation suffix/path mismatch"
+[[ -f "$DEFAULTS/libraries/core/src/internal/normal/item.cxx" ]] && assert_true 1 "class inherits cxx" || assert_true 0 "Class did not inherit project suffixes"
+[[ ! -f "$DEFAULTS/libraries/core/src/internal/generic/generic_kit.cxx" ]] && assert_true 1 "generic header-only" || assert_true 0 "Generic kit should be header-only"
 invoke_check -- test "$DEFAULTS"
 invoke_check --error "Unsupported sourceExtension" -- new "$WORK/invalid-suffix" --yes --no-local --source-extension txt
 
@@ -654,7 +660,7 @@ CMAKE_FILE="$PROJECT/CMakeLists.txt"
 VIEW_FILE="$PROJECT/.cmint/project.json"
 STATE_FILE="$PROJECT/.cmint/state.json"
 LOCAL_STATE_FILE="$PROJECT/.cmint/local-state.json"
-BUSINESS="$PROJECT/src/greeting.cc"
+BUSINESS="$PROJECT/libraries/engine/src/greeting.cc"
 BUSINESS_TEXT="$(cat "$BUSINESS")"$'\n// Preserved custom code.\n'
 write_fixture "$BUSINESS" "$BUSINESS_TEXT"
 write_fixture "$CMAKE_FILE" "broken generated cmake"
@@ -717,11 +723,11 @@ write_fixture "$STATE_FILE" "$SAVED_STATE"
 OUTSIDE="$WORK/symlink-target"
 mkdir -p "$OUTSIDE"
 write_fixture "$OUTSIDE/sentinel.txt" "untouched"
-ln -s "$OUTSIDE" "$PROJECT/src/redirect"
-invoke_check --error "symlink/reparse" -- add file src/redirect/blocked.cpp -C "$PROJECT" --target engine --yes
+ln -s "$OUTSIDE" "$PROJECT/libraries/engine/src/redirect"
+invoke_check --error "symlink/reparse" -- add file libraries/engine/src/redirect/blocked.cpp -C "$PROJECT" --target engine --yes
 [[ "$(cat "$OUTSIDE/sentinel.txt")" == "untouched" ]] && assert_true 1 "symlink untouched" || assert_true 0 "Symlink target changed"
 [[ ! -e "$OUTSIDE/blocked.cpp" ]] && assert_true 1 "no write via symlink" || assert_true 0 "Wrote through symlink"
-rm -f "$PROJECT/src/redirect"
+rm -f "$PROJECT/libraries/engine/src/redirect"
 
 LOCK_DIR="$PROJECT/.cmint/lock"
 mkdir -p "$LOCK_DIR"
@@ -865,10 +871,10 @@ invoke_check -- test "$PROJECT"
 # 10. Real vcpkg manifest installation via deps add (auto-install) + deps edit + compilation.
 invoke_check -- deps add nlohmann-json -C "$PROJECT" --target engine --scope PUBLIC --yes
 invoke_check -- baseline "$PROJECT"
-invoke_check -- add file src/json_probe.cpp -C "$PROJECT" --target engine --yes
-write_fixture "$PROJECT/src/json_probe.cpp" $'#include <nlohmann/json.hpp>\nint json_probe() { return nlohmann::json::array().empty() ? 0 : 1; }\n'
+invoke_check -- add file libraries/engine/src/internal/json_probe.cpp -C "$PROJECT" --target engine --visibility internal --yes
+write_fixture "$PROJECT/libraries/engine/src/internal/json_probe.cpp" $'#include <nlohmann/json.hpp>\nint json_probe() { return nlohmann::json::array().empty() ? 0 : 1; }\n'
 invoke_check -- test "$PROJECT"
-invoke_check -- remove file src/json_probe.cpp -C "$PROJECT" --yes
+invoke_check -- remove file libraries/engine/src/internal/json_probe.cpp -C "$PROJECT" --yes
 invoke_check -- deps remove nlohmann-json -C "$PROJECT" --yes
 invoke_check -- set "$PROJECT" vcpkg false
 invoke_check -- set "$PROJECT" baseline -
@@ -877,11 +883,11 @@ invoke_check -- remove target network -C "$PROJECT" --yes
 invoke_check -- test "$PROJECT"
 
 # 11. Header referenced only by smoke test + compile_commands.json corruption guard.
-invoke_check -- add file include/sample/only_test.hpp -C "$PROJECT" --target engine --visibility public --yes
+invoke_check -- add file libraries/engine/include/sample/only_test.hpp -C "$PROJECT" --target engine --visibility public --yes
 write_fixture "$SMOKE" $'#include <sample/only_test.hpp>\n'"$SMOKE_TEXT"
-check_unchanged --error "still includes" -- remove file include/sample/only_test.hpp -C "$PROJECT" --yes
+check_unchanged --error "still includes" -- remove file libraries/engine/include/sample/only_test.hpp -C "$PROJECT" --yes
 write_fixture "$SMOKE" "$SMOKE_TEXT"
-invoke_check -- remove file include/sample/only_test.hpp -C "$PROJECT" --yes
+invoke_check -- remove file libraries/engine/include/sample/only_test.hpp -C "$PROJECT" --yes
 
 DATABASE_PATH="$PROJECT/build/local/compile_commands.json"
 SAVED_DB="$(cat "$DATABASE_PATH")"
@@ -913,6 +919,53 @@ invoke_check -- install -C "$PROJECT" --prefix "$WORK/sdk-out"
 [[ -f "$WORK/sdk-out/bin/sample" ]] && assert_true 1 "installed executable" || assert_true 0 "install missed executable"
 rm -f "$PROJECT/apps/sample/src/ide_created.cpp"
 invoke_check -- status -C "$PROJECT" --sync --yes
+
+# Option A status --sync: co-located internal files + internal kit + stray header skipped + logical target build (-t engine).
+invoke_check -- add kit scratch_int -C "$PROJECT" --target engine --visibility internal --yes
+write_fixture "$PROJECT/libraries/engine/src/internal/manual_util.hpp" $'#pragma once\ninline int manual_util_fn() { return 11; }\n'
+write_fixture "$PROJECT/libraries/engine/src/internal/manual_util.cpp" $'#include "manual_util.hpp"\nint manual_util_cpp() { return manual_util_fn(); }\n'
+write_fixture "$PROJECT/libraries/engine/src/internal/scratch_int/kit_extra.hpp" $'#pragma once\ninline int kit_extra_fn() { return 22; }\n'
+write_fixture "$PROJECT/libraries/engine/src/stray.hpp" $'#pragma once\n'
+invoke_check -- status -C "$PROJECT" --json
+assert_true "$(python3 - "$LAST_OUT" <<'PY'
+import json, sys
+data = json.loads(sys.argv[1])
+untracked = {e["path"] for e in data.get("untrackedFiles", [])}
+skipped = {e["path"]: e.get("reason", "") for e in data.get("skippedFiles", [])}
+need = {
+    "libraries/engine/src/internal/manual_util.hpp",
+    "libraries/engine/src/internal/manual_util.cpp",
+    "libraries/engine/src/internal/scratch_int/kit_extra.hpp",
+}
+ok = need.issubset(untracked) and skipped.get("libraries/engine/src/stray.hpp") == "header-outside-include-or-internal"
+print(1 if ok else 0)
+PY
+)" "Option A status --json mismatch: $LAST_OUT"
+invoke_check -- status -C "$PROJECT" --sync --yes
+assert_true "$(python3 - "$PROJECT/.cmint/project.json" <<'PY'
+import json, sys
+data = json.load(open(sys.argv[1], encoding="utf-8"))
+files = {f["path"]: f for f in data.get("files", [])}
+mu_h = files.get("libraries/engine/src/internal/manual_util.hpp")
+mu_c = files.get("libraries/engine/src/internal/manual_util.cpp")
+ke_h = files.get("libraries/engine/src/internal/scratch_int/kit_extra.hpp")
+ok = (
+    mu_h is not None and mu_h.get("visibility") == "internal" and not mu_h.get("kit")
+    and mu_c is not None and mu_c.get("visibility") == "internal" and not mu_c.get("kit")
+    and ke_h is not None and ke_h.get("visibility") == "internal" and ke_h.get("kit") == "scratch_int"
+    and "libraries/engine/src/stray.hpp" not in files
+)
+print(1 if ok else 0)
+PY
+)" "Option A status --sync registration mismatch"
+invoke_check -- build "$PROJECT" -t engine
+rm -f "$PROJECT/libraries/engine/src/internal/manual_util.hpp" \
+      "$PROJECT/libraries/engine/src/internal/manual_util.cpp" \
+      "$PROJECT/libraries/engine/src/internal/scratch_int/kit_extra.hpp" \
+      "$PROJECT/libraries/engine/src/stray.hpp"
+invoke_check -- status -C "$PROJECT" --sync --yes
+invoke_check -- remove kit scratch_int -C "$PROJECT" --yes
+
 invoke_check -- edit target sample -C "$PROJECT" --links engine --warnings-as-errors false --yes
 invoke_check -- remove target hdrlib -C "$PROJECT" --yes
 
@@ -932,30 +985,30 @@ invoke_check -- add kit algos -C "$PROJECT" --target engine --visibility public 
 invoke_check -- edit kit algos -C "$PROJECT" --no-template --yes
 invoke_check -- edit kit algos -C "$PROJECT" --template --yes
 invoke_check -- add class RingBuf -C "$PROJECT" --kit algos --template-params "typename T, int N" --split-template --yes
-[[ -f "$PROJECT/include/sample/algos/ring_buf.hpp" && -f "$PROJECT/include/sample/algos/ring_buf.tpp" ]] \
+[[ -f "$PROJECT/libraries/engine/include/sample/algos/ring_buf.hpp" && -f "$PROJECT/libraries/engine/include/sample/algos/ring_buf.tpp" ]] \
     && assert_true 1 "split template class created .hpp and .tpp" || assert_true 0 "missing split template files"
 invoke_check -- add file helper.inl -C "$PROJECT" --kit algos --yes
-[[ -f "$PROJECT/include/sample/algos/helper.inl" ]] && assert_true 1 "tracked .inl file" || assert_true 0 "missing .inl file"
+[[ -f "$PROJECT/libraries/engine/include/sample/algos/helper.inl" ]] && assert_true 1 "tracked .inl file" || assert_true 0 "missing .inl file"
 invoke_check -- edit class RingBuf -C "$PROJECT" --no-template --yes
-[[ -f "$PROJECT/src/algos/ring_buf.cpp" && ! -f "$PROJECT/include/sample/algos/ring_buf.tpp" ]] \
+[[ -f "$PROJECT/libraries/engine/src/algos/ring_buf.cpp" && ! -f "$PROJECT/libraries/engine/include/sample/algos/ring_buf.tpp" ]] \
     && assert_true 1 "template -> non-template conversion" || assert_true 0 "template -> non-template failed"
 invoke_check -- edit class RingBuf -C "$PROJECT" --template --template-params "typename Item" --yes
-[[ ! -f "$PROJECT/src/algos/ring_buf.cpp" ]] && assert_true 1 "non-template -> template conversion" || assert_true 0 "non-template -> template failed"
+[[ ! -f "$PROJECT/libraries/engine/src/algos/ring_buf.cpp" ]] && assert_true 1 "non-template -> template conversion" || assert_true 0 "non-template -> template failed"
 invoke_check -- edit target engine -C "$PROJECT" --add-define 'unix:E2E_UNIX=1,debug:E2E_DBG=1,PUBLIC:E2E_LABEL="ok"' --yes
 invoke_check -- edit target engine -C "$PROJECT" --define-scope 'unix:E2E_UNIX=PUBLIC' --yes
 check_unchanged --error "Unsupported compile macro prefix|Invalid target define" -- edit target engine -C "$PROJECT" --add-define 'bogus:BAD=1' --yes
 check_unchanged --error "Unclosed double quote|Invalid target define" -- edit target engine -C "$PROJECT" --add-define 'BAD_STR="unterminated' --yes
 check_unchanged --error "Define not found" -- edit target engine -C "$PROJECT" --define-scope 'NO_SUCH=PUBLIC' --yes
 invoke_check -- set header-guard pragma --migrate -C "$PROJECT"
-grep -q "#pragma once" "$PROJECT/include/sample/algos/ring_buf.hpp" && assert_true 1 "header-guard migrated to pragma" || assert_true 0 "migrate to pragma failed"
+grep -q "#pragma once" "$PROJECT/libraries/engine/include/sample/algos/ring_buf.hpp" && assert_true 1 "header-guard migrated to pragma" || assert_true 0 "migrate to pragma failed"
 invoke_check -- set header-guard guard --migrate -C "$PROJECT"
-grep -q "#ifndef CMINT_INCLUDE_SAMPLE_ALGOS_RING_BUF_HPP_INCLUDED" "$PROJECT/include/sample/algos/ring_buf.hpp" \
+grep -q "#ifndef CMINT_LIBRARIES_ENGINE_INCLUDE_SAMPLE_ALGOS_RING_BUF_HPP_INCLUDED" "$PROJECT/libraries/engine/include/sample/algos/ring_buf.hpp" \
     && assert_true 1 "header-guard migrated back to readable guard" || assert_true 0 "migrate to guard failed"
 check_unchanged --error "--migrate is only supported" -- set version 1.0.0 --migrate -C "$PROJECT"
 invoke_check -- build "$PROJECT"
 invoke_check -- edit target engine -C "$PROJECT" --remove-define unix:E2E_UNIX,debug:E2E_DBG,E2E_LABEL --yes
 invoke_check -- remove class RingBuf -C "$PROJECT" --yes
-invoke_check -- remove file include/sample/algos/helper.inl -C "$PROJECT" --yes
+invoke_check -- remove file libraries/engine/include/sample/algos/helper.inl -C "$PROJECT" --yes
 invoke_check -- remove kit algos -C "$PROJECT" --yes
 
 # 11d. Real local/prebuilt vendor libraries (SHARED, STATIC, INTERFACE, CMAKE) + real vcpkg coexistence
@@ -1105,10 +1158,16 @@ check_unchanged --error "project-relative" -- edit target sample -C "$PROJECT" -
 check_unchanged --error "Only EXECUTABLE targets can enable gui" -- edit target engine -C "$PROJECT" --gui true --yes
 invoke_check -- edit target engine -C "$PROJECT" --exceptions false --rtti false --yes
 
-write_fixture "$PROJECT/apps/sample/src/main.cpp" $'#include <fstream>\n#include <iostream>\n#include <string>\n#include <math_sdk/math_sdk_core.hxx>\nint main(int, char** argv) {\n    const std::string exe(argv[0]);\n    const auto slash = exe.find_last_of("/\\\\");\n    const std::string dir = slash == std::string::npos ? "." : exe.substr(0, slash);\n    std::ifstream a(dir + "/assets/hello.txt"), c(dir + "/configs/app.cfg");\n    std::string av, cv;\n    std::getline(a, av); std::getline(c, cv);\n    std::cout << math_sdk::greeting() << "|" << av << "|" << cv << "\\n";\n    return (av == "ASSET_OK_42" && cv == "MODE=PROD") ? 0 : 3;\n}\n'
+# Choice X composition: second workspace SHARED project (also with libraries/core) via 'vendor add --type CMAKE'.
+SUB_WS="$WORK/subws-producer"
+invoke_check -- new "$SUB_WS" --name subws --layout workspace --library-type SHARED --yes --no-local
+invoke_check -- vendor add subws -C "$PROJECT" --type CMAKE --source-dir "$SUB_WS" \
+    --cmake-target subws::core --copy --target sample --scope PRIVATE --yes
+
+write_fixture "$PROJECT/apps/sample/src/main.cpp" $'#include <fstream>\n#include <iostream>\n#include <string>\n#include <math_sdk/core_lib.hxx>\n#include <subws/core_lib.hxx>\nint main(int, char** argv) {\n    const std::string exe(argv[0]);\n    const auto slash = exe.find_last_of("/\\\\");\n    const std::string dir = slash == std::string::npos ? "." : exe.substr(0, slash);\n    std::ifstream a(dir + "/assets/hello.txt"), c(dir + "/configs/app.cfg");\n    std::string av, cv;\n    std::getline(a, av); std::getline(c, cv);\n    std::cout << math_sdk::greeting() << "|" << subws::greeting() << "|" << av << "|" << cv << "\\n";\n    return (av == "ASSET_OK_42" && cv == "MODE=PROD") ? 0 : 3;\n}\n'
 invoke_check -- build "$PROJECT"
 invoke_check -- run -C "$PROJECT" sample
-assert_true "$(regex_match "$LAST_OUT" 'ASSET_OK_42\|MODE=PROD')" "PREFIX SDK + runtime assets run failed: $LAST_OUT"
+assert_true "$(regex_match "$LAST_OUT" 'Hello from subws!\|ASSET_OK_42\|MODE=PROD')" "PREFIX SDK + Choice X CMAKE workspace + runtime assets run failed: $LAST_OUT"
 invoke_check -- install -C "$PROJECT" --prefix "$WORK/assets-sdk-out"
 [[ -f "$WORK/assets-sdk-out/bin/assets/hello.txt" && -f "$WORK/assets-sdk-out/bin/configs/app.cfg" ]] \
     && assert_true 1 "install staged runtime assets" || assert_true 0 "install missed runtime assets"
@@ -1175,6 +1234,7 @@ write_fixture "$PROJECT/apps/sample/src/main.cpp" "$SAVED_SAMPLE_MAIN"
 invoke_check -- edit target sample -C "$PROJECT" --pch - --unity-build false --compile-options - --assets - --yes
 invoke_check -- edit target engine -C "$PROJECT" --exceptions true --rtti true --yes
 invoke_check -- vendor remove math_sdk -C "$PROJECT" --delete-files --yes
+invoke_check -- vendor remove subws -C "$PROJECT" --delete-files --yes
 rm -rf "$PROJECT/assets" "$PROJECT/configs" "$PROJECT/.github"
 invoke_check -- build "$PROJECT"
 

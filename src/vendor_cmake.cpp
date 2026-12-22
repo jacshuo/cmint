@@ -473,37 +473,46 @@ std::string render_vendors(const Json& c) {
     }
 
     out << "\nfunction(cmint_vendor_runtime_setup)\n";
+    auto emit_shared_target_runtime_copy = [&](const std::string& ctarget, const std::string& plat) {
+        const std::string pind = plat.empty() ? "    " : "        ";
+        if (!plat.empty()) {
+            out << "    ";
+            emit_platform_guard_begin(out, plat);
+        }
+        for (const auto& t : c.at("targets")) {
+            if (t.at("kind") != "EXECUTABLE") continue;
+            const auto exe_name = t.at("name").get<std::string>();
+            if (!target_transitively_depends_on(c, exe_name, ctarget)) continue;
+            const auto exe_cm_name = detail::cmake_target_name(c, t);
+            out << pind << "if(TARGET " << exe_cm_name << " AND TARGET " << ctarget << ")\n"
+                << pind << "    get_target_property(_cmint_vtype " << ctarget << " TYPE)\n"
+                << pind << "    if(_cmint_vtype STREQUAL \"SHARED_LIBRARY\")\n"
+                << pind << "        if(APPLE)\n"
+                << pind << "            set_property(TARGET " << exe_cm_name << " APPEND PROPERTY BUILD_RPATH \"@loader_path\")\n"
+                << pind << "        elseif(UNIX)\n"
+                << pind << "            set_property(TARGET " << exe_cm_name << " APPEND PROPERTY BUILD_RPATH \"$ORIGIN\")\n"
+                << pind << "        endif()\n"
+                << pind << "        add_custom_command(TARGET " << exe_cm_name << " POST_BUILD\n"
+                << pind << "            COMMAND ${CMAKE_COMMAND} -E copy_if_different\n"
+                << pind << "                \"$<TARGET_FILE:" << ctarget << ">\"\n"
+                << pind << "                \"$<TARGET_FILE_DIR:" << exe_cm_name << ">\"\n"
+                << pind << "            VERBATIM)\n"
+                << pind << "    endif()\n"
+                << pind << "endif()\n";
+        }
+        if (!plat.empty()) out << "    endif()\n";
+    };
     for (const auto& v : vendors) {
         const auto vtype = v.at("type").get<std::string>();
         const auto ctarget = v.at("cmakeTarget").get<std::string>();
         if (vtype == "PREFIX") {
             const auto pdir = parse_conditioned_path(v.at("prefixDir").get<std::string>());
-            const std::string pind = pdir.platform.empty() ? "    " : "        ";
-            if (!pdir.platform.empty()) {
-                out << "    ";
-                emit_platform_guard_begin(out, pdir.platform);
-            }
-            for (const auto& t : c.at("targets")) {
-                if (t.at("kind") != "EXECUTABLE") continue;
-                const auto exe_name = t.at("name").get<std::string>();
-                if (!target_transitively_depends_on(c, exe_name, ctarget)) continue;
-                out << pind << "if(TARGET " << exe_name << " AND TARGET " << ctarget << ")\n"
-                    << pind << "    get_target_property(_cmint_vtype " << ctarget << " TYPE)\n"
-                    << pind << "    if(_cmint_vtype STREQUAL \"SHARED_LIBRARY\")\n"
-                    << pind << "        if(APPLE)\n"
-                    << pind << "            set_property(TARGET " << exe_name << " APPEND PROPERTY BUILD_RPATH \"@loader_path\")\n"
-                    << pind << "        elseif(UNIX)\n"
-                    << pind << "            set_property(TARGET " << exe_name << " APPEND PROPERTY BUILD_RPATH \"$ORIGIN\")\n"
-                    << pind << "        endif()\n"
-                    << pind << "        add_custom_command(TARGET " << exe_name << " POST_BUILD\n"
-                    << pind << "            COMMAND ${CMAKE_COMMAND} -E copy_if_different\n"
-                    << pind << "                \"$<TARGET_FILE:" << ctarget << ">\"\n"
-                    << pind << "                \"$<TARGET_FILE_DIR:" << exe_name << ">\"\n"
-                    << pind << "            VERBATIM)\n"
-                    << pind << "    endif()\n"
-                    << pind << "endif()\n";
-            }
-            if (!pdir.platform.empty()) out << "    endif()\n";
+            emit_shared_target_runtime_copy(ctarget, pdir.platform);
+            continue;
+        }
+        if (vtype == "CMAKE") {
+            const auto sdir = parse_conditioned_path(v.at("sourceDir").get<std::string>());
+            emit_shared_target_runtime_copy(ctarget, sdir.platform);
             continue;
         }
         if (vtype != "SHARED") continue;

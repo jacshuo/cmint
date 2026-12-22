@@ -202,8 +202,16 @@ void tree_command(const fs::path& input_root, const Json& options) {
     if (tree_json) {
         Json out_targets = Json::array(), out_kits = Json::array(), out_classes = Json::array(),
              out_files = Json::array(), out_tests = Json::array();
-        for (const auto& t : config.at("targets"))
-            if (visible_targets.contains(t.at("name"))) out_targets.push_back(t);
+        const auto ns = config.at("namespace").get<std::string>();
+        for (const auto& t : config.at("targets")) {
+            if (!visible_targets.contains(t.at("name"))) continue;
+            auto copy = t;
+            copy["cmakeTarget"] = detail::cmake_target_name(config, t);
+            if (t.at("kind") != "EXECUTABLE") {
+                copy["alias"] = ns + "::" + t.at("name").get<std::string>();
+            }
+            out_targets.push_back(std::move(copy));
+        }
         for (const auto& k : config.at("kits"))
             if (visible_kits.empty() ? visible_targets.contains(k.at("target")) : visible_kits.contains(k.at("name")))
                 out_kits.push_back(k);
@@ -272,9 +280,14 @@ void tree_command(const fs::path& input_root, const Json& options) {
         const auto kind = t.at("kind").get<std::string>();
         const auto path_info = target_paths_summary(t);
 
+        const auto cm_name = detail::cmake_target_name(config, t);
+        const auto ns = config.at("namespace").get<std::string>();
+        const auto cmake_meta = kind != "EXECUTABLE"
+            ? "   cmake: " + cm_name + " (" + ns + "::" + tname + ")"
+            : "";
         std::vector<std::string> box_lines{
             "<<" + kind + (t.value("test", false) ? ":TEST" : "") + ">> " + tname + " [" + kind + "]",
-            "ns: " + t.at("namespace").get<std::string>() + "   path: " + path_info
+            "ns: " + t.at("namespace").get<std::string>() + "   path: " + path_info + cmake_meta
         };
 
         std::vector<std::string> opts_section;

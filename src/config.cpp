@@ -34,7 +34,7 @@ Json default_config(const std::string& name) {
     auto ns = name;
     std::replace(ns.begin(), ns.end(), '-', '_');
     return {{"schema", 2}, {"name", name}, {"namespace", ns}, {"version", "0.1.0"},
-        {"layout", "layered"}, {"standard", 23}, {"libraryType", "STATIC"},
+        {"layout", "workspace"}, {"standard", 23}, {"libraryType", "STATIC"},
         {"apps", Json::array({name})}, {"tests", false}, {"vcpkg", false},
         {"baseline", ""}, {"dependencies", Json::array()},
         {"headerExtension", "hxx"}, {"sourceExtension", "cxx"}, {"headerGuard", "guard"}};
@@ -152,8 +152,8 @@ void validate_config(const Json& c) {
     require(std::regex_match(c.at("version").get<std::string>(), version_re),
             "Version must be major.minor.patch");
     const auto layout = c.at("layout").get<std::string>();
-    require(layout == "app" || layout == "layered" || layout == "library",
-            "Layout must be app, layered or library");
+    require(layout == "app" || layout == "workspace" || layout == "library",
+            "Layout must be app, workspace or library");
     const auto standard = c.at("standard").get<int>();
     require(standard == 17 || standard == 20 || standard == 23, "Standard must be 17, 20 or 23");
     require(c.at("libraryType") == "STATIC" || c.at("libraryType") == "SHARED",
@@ -162,7 +162,7 @@ void validate_config(const Json& c) {
     if (!c.contains("targets")) {
         require(layout != "app" || c.at("apps").size() == 1, "App layout requires exactly one executable");
         require(layout != "library" || c.at("apps").empty(), "Library layout cannot contain executables");
-        require(layout != "layered" || !c.at("apps").empty(), "Layered layout requires at least one executable");
+        require(layout != "workspace" || !c.at("apps").empty(), "Workspace layout requires at least one executable");
     }
     std::set<std::string> app_names;
     const auto& reserved = detail::reserved_target_and_device_names();
@@ -170,6 +170,7 @@ void validate_config(const Json& c) {
     for (const auto& app : c.at("apps")) {
         const auto value = app.get<std::string>();
         require(std::regex_match(value, name_re) && !reserved.contains(value) &&
+                (layout == "app" || value != "core") &&
                 value != ns + "_core" && value != ns + "_tests" &&
                 app_names.insert(value).second, "Invalid, duplicate or reserved executable name: " + value);
     }
@@ -311,11 +312,11 @@ Json wizard_once(Json c, bool editing) {
         if (c.at("apps") == Json::array({old_name})) c["apps"] = Json::array({c.at("name")});
     }
     if (level >= 2 && !editing) {
-        c["layout"] = input_value("Layout", c.at("layout"), {"app", "layered", "library"},
+        c["layout"] = input_value("Layout", c.at("layout"), {"workspace", "library", "app"},
                                   {}, false, std::nullopt, false,
-                                  {{"app", "Single executable"},
-                                   {"layered", "Core library + executable(s)"},
-                                   {"library", "Installable library (no executable)"}});
+                                  {{"workspace", "Workspace: libraries/core + apps/ + tests/"},
+                                   {"library", "Single library at repository root"},
+                                   {"app", "Single executable at repository root"}});
         if (c.at("layout") == "library") c["apps"] = Json::array();
         else if (c.at("apps").empty() || (c.at("layout") == "app" && c.at("apps").size() != 1))
             c["apps"] = Json::array({c.at("name")});

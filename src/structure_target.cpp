@@ -497,7 +497,7 @@ void apply_target_entity(StructureContext& ctx, const std::string& action, const
                 ctx.reserve(header, guarded_header(c, header, "namespace " + ns + " {\ninline void initialize() {}\n}\n"));
             } else {
                 const auto path = dir + "/src/" + (library ? lib_stem : std::string("main")) + source_extension(c);
-                add_file(c, path, tname);
+                add_file(c, path, tname, library ? "public" : "internal");
                 if (library) {
                     const auto& t = c["targets"].back();
                     const auto header = dir + "/include/" + include_prefix(t) + "/" + lib_stem + header_extension(c);
@@ -693,12 +693,12 @@ void apply_target_entity(StructureContext& ctx, const std::string& action, const
         std::string default_ns = old_ns;
         if (library && renamed != name && !yes) {
             const auto proj_ns = c.at("namespace").get<std::string>();
-            if (old_root.empty() && old_ns == proj_ns) {
+            if (detail::is_core_library(c, t) && old_ns == proj_ns) {
                 std::string cand = identifier(renamed);
-                if (name == proj_ns + "_core" && renamed.size() > 5 && renamed.ends_with("_core")) {
+                if (renamed.size() > 5 && renamed.ends_with("_core")) {
                     cand = identifier(renamed.substr(0, renamed.size() - 5));
                 }
-                if (detail::is_valid_namespace_segment(cand)) default_ns = cand;
+                if (cand != "core" && detail::is_valid_namespace_segment(cand)) default_ns = cand;
             } else if (old_ns == proj_ns + "::" + identifier(name)) {
                 const auto cand = identifier(renamed);
                 if (detail::is_valid_namespace_segment(cand)) default_ns = proj_ns + "::" + cand;

@@ -180,16 +180,7 @@ std::string pick_scope_for_target(const Json& config, const std::string& target_
 }
 
 std::string default_link_target_name(const Json& config) {
-    require(!config.at("targets").empty(), "Project has no targets to link vendor", ErrorCode::ValidationError);
-    for (const auto& t : config.at("targets")) {
-        if (t.value("root", std::string()).empty() && t.at("kind") != "EXECUTABLE")
-            return t.at("name").get<std::string>();
-    }
-    for (const auto& t : config.at("targets")) {
-        if (!t.value("test", false) && t.at("kind") != "EXECUTABLE")
-            return t.at("name").get<std::string>();
-    }
-    return config.at("targets").at(0).at("name").get<std::string>();
+    return detail::default_link_target_name(config);
 }
 
 std::vector<std::string> build_link_target_choices(const Json& config,

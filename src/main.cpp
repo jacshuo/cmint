@@ -79,8 +79,8 @@ int dispatch(int argc, char** argv) {
     new_cmd.add_option("--name", create.name, "Project name")->type_name("NAME")->check(option_value);
     new_cmd.add_option("--namespace", create.name_space, "Public C++ namespace")
         ->type_name("NAME")->check(option_value);
-    new_cmd.add_option("--layout", create.layout, "One app, core with apps, or library only")
-        ->check(CLI::IsMember({"app", "layered", "library"}))->type_name("LAYOUT");
+    new_cmd.add_option("--layout", create.layout, "Workspace (libraries/core + apps/), single library, or single app")
+        ->check(CLI::IsMember({"app", "workspace", "library"}))->type_name("LAYOUT");
     new_cmd.add_option("--apps", create.apps, "Comma-separated executable names")
         ->type_name("NAMES")->check(option_value);
     new_cmd.add_option("--standard", create.standard, "C++ standard (default: 23)")
@@ -162,7 +162,7 @@ int dispatch(int argc, char** argv) {
                         cmd->add_option("--add-link", options->add_link,
                                         "Add library link(s) without replacing others (e.g. my_lib,fmt::fmt)");
                         cmd->add_option("--remove-link", options->remove_link,
-                                        "Remove library link(s) by target name (e.g. app_core)");
+                                        "Remove library link(s) by target name (e.g. core)");
                     }
                     cmd->add_option("--include-prefix", options->include_prefix,
                                     "Public include prefix under include/ (default: derived from --namespace, e.g. app/net)");

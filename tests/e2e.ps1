@@ -201,16 +201,16 @@ try {
     $null = Invoke-Check @('add', 'class', 'Request', '-C', $project, '--kit', 'http', '--yes')
     $null = Invoke-Check @('add', 'class', 'Cache', '-C', $project, '--kit', 'cache', '--template', '--yes')
     $null = Invoke-Check @('add', 'class', 'Box', '-C', $project) -InputText "`n`n`ny`n`n`n"
-    Assert (-not (Test-Path -LiteralPath (Join-Path $project 'src\box.cpp'))) 'Template has a cpp'
+    Assert (-not (Test-Path -LiteralPath (Join-Path $project 'libraries\core\src\internal\box.cpp'))) 'Template has a cpp'
     Check-Unchanged @('add', 'class', 'Request', '-C', $project, '--kit', 'http', '--yes') 'already exists'
     Check-Unchanged @('add', 'file', '..\outside.cpp', '-C', $project, '--yes') 'Source path'
-    Check-Unchanged @('add', 'file', 'src\con.cpp', '-C', $project, '--yes') 'Reserved'
-    Check-Unchanged @('add', 'file', 'src\SAMPLE_CORE.cpp', '-C', $project, '--yes') 'Duplicate file'
-    Check-Unchanged @('add', 'file', 'libraries\net\src\cache\bad.hpp', '-C', $project,
+    Check-Unchanged @('add', 'file', 'libraries\core\src\internal\con.cpp', '-C', $project, '--yes') 'Reserved'
+    Check-Unchanged @('add', 'file', 'libraries\core\src\CORE_LIB.cpp', '-C', $project, '--yes') 'Duplicate file'
+    Check-Unchanged @('add', 'file', 'libraries\net\src\internal\cache\bad.hpp', '-C', $project,
                      '--kit', 'cache', '--visibility', 'public', '--yes') 'visibility must match'
-    Check-Unchanged @('edit', 'target', 'sample_core', '-C', $project, '--links', 'sample', '--yes') 'Only library'
-    $null = Invoke-Check @('edit', 'target', 'net', '-C', $project, '--links', 'sample_core', '--scope', 'PRIVATE', '--yes')
-    Check-Unchanged @('edit', 'target', 'sample_core', '-C', $project, '--links', 'net', '--yes') 'cycle'
+    Check-Unchanged @('edit', 'target', 'core', '-C', $project, '--links', 'sample', '--yes') 'Only library'
+    $null = Invoke-Check @('edit', 'target', 'net', '-C', $project, '--links', 'core', '--scope', 'PRIVATE', '--yes')
+    Check-Unchanged @('edit', 'target', 'core', '-C', $project, '--links', 'net', '--yes') 'cycle'
     $null = Invoke-Check @('edit', 'kit', 'http', '-C', $project, '--depends', 'cache', '--yes')
     Check-Unchanged @('edit', 'kit', 'cache', '-C', $project, '--depends', 'http', '--yes') 'cycle'
     $null = Invoke-Check @('add', 'kit', 'client', '-C', $project, '--target', 'sample', '--depends', 'http', '--yes')
@@ -226,20 +226,21 @@ try {
     $null = Invoke-Check @('edit', 'kit', 'http', '-C', $project, '--name', 'transport',
                           '--namespace', 'sample::net::transport', '--yes')
     $null = Invoke-Check @('edit', 'target', 'net', '-C', $project, '--name', 'network', '--yes')
-    $null = Invoke-Check @('edit', 'target', 'sample_core', '-C', $project, '--name', 'engine', '--yes')
-    $null = Invoke-Check @('edit', 'file', 'include\sample\engine_lib.hpp', '-C', $project,
-                          '--name', 'include\sample\greeting.hh', '--yes')
-    $null = Invoke-Check @('edit', 'file', 'src\engine_lib.cpp', '-C', $project, '--name', 'src\greeting.cc', '--yes')
-    $extra = Join-Path $project 'src\existing.cpp'
+    $null = Invoke-Check @('edit', 'target', 'core', '-C', $project, '--name', 'engine', '--yes')
+    $null = Invoke-Check @('edit', 'file', 'libraries\engine\include\sample\engine_lib.hpp', '-C', $project,
+                          '--name', 'libraries\engine\include\sample\greeting.hh', '--yes')
+    $null = Invoke-Check @('edit', 'file', 'libraries\engine\src\engine_lib.cpp', '-C', $project,
+                          '--name', 'libraries\engine\src\greeting.cc', '--yes')
+    $extra = Join-Path $project 'libraries\engine\src\internal\existing.cpp'
     Write-Fixture $extra "// User source must survive registration.`nint existing() { return 7; }`n"
     $original = [IO.File]::ReadAllText($extra)
-    $null = Invoke-Check @('add', 'file', 'src\existing.cpp', '-C', $project, '--target', 'engine', '--yes')
+    $null = Invoke-Check @('add', 'file', 'libraries\engine\src\internal\existing.cpp', '-C', $project, '--target', 'engine', '--visibility', 'internal', '--yes')
     Assert ([IO.File]::ReadAllText($extra) -ceq $original) 'Registration replaced existing source'
-    Check-Unchanged @('edit', 'file', 'src\greeting.cc', '-C', $project, '--name', 'src\existing.cpp', '--yes') 'already exists'
-    Check-Unchanged @('edit', 'file', 'src\existing.cpp', '-C', $project, '--name', 'src\existing.hpp', '--yes') 'role'
-    $null = Invoke-Check @('edit', 'file', 'src\existing.cpp', '-C', $project, '--name', 'src\renamed.cxx', '--yes')
-    Check-Unchanged @('remove', 'file', 'include\sample\greeting.hh', '-C', $project, '--yes') 'still includes'
-    $null = Invoke-Check @('remove', 'file', 'src\renamed.cxx', '-C', $project, '--yes')
+    Check-Unchanged @('edit', 'file', 'libraries\engine\src\greeting.cc', '-C', $project, '--name', 'libraries\engine\src\internal\existing.cpp', '--yes') 'already exists'
+    Check-Unchanged @('edit', 'file', 'libraries\engine\src\internal\existing.cpp', '-C', $project, '--name', 'libraries\engine\src\internal\existing.hpp', '--yes') 'role'
+    $null = Invoke-Check @('edit', 'file', 'libraries\engine\src\internal\existing.cpp', '-C', $project, '--name', 'libraries\engine\src\internal\renamed.cxx', '--yes')
+    Check-Unchanged @('remove', 'file', 'libraries\engine\include\sample\greeting.hh', '-C', $project, '--yes') 'still includes'
+    $null = Invoke-Check @('remove', 'file', 'libraries\engine\src\internal\renamed.cxx', '-C', $project, '--yes')
     $null = Invoke-Check @('add', 'file', 'pickable.cpp', '-C', $project, '--target', 'sample', '--yes')
     $null = Invoke-Check @('edit', 'file', 'PICKABLE', '-C', $project, '--name', 'picked.cpp', '--yes')
     Assert (Test-Path -LiteralPath (Join-Path $project 'apps\sample\src\picked.cpp')) 'Filename-only rename changed directory'
@@ -290,11 +291,11 @@ try {
         $null = Invoke-Check @('add', 'target', "choice$index", '-C', $pickerProject, '--yes')
         $null = Invoke-Check @('add', 'kit', "choice$index", '-C', $pickerProject, '--target', 'browse', '--yes')
     }
-    $retryLinks = Invoke-Check @('edit', 'target', 'browse_core', '-C', $pickerProject,
-        '--name', 'browse_core', '--namespace', 'browse', '--type', 'STATIC', '--links', 'browse') -InputText "/choice`nn`n13`n"
+    $retryLinks = Invoke-Check @('edit', 'target', 'core', '-C', $pickerProject,
+        '--name', 'core', '--namespace', 'browse', '--type', 'STATIC', '--links', 'browse') -InputText "/choice`nn`n13`n"
     Assert ($retryLinks.Out -match 'Only library targets can be linked' -and $retryLinks.Out -match 'page 2/2') 'Library retry/paging failed'
     $cycle = Invoke-Check @('edit', 'target', 'choice13', '-C', $pickerProject,
-        '--name', 'choice13', '--namespace', 'browse::choice13', '--type', 'STATIC', '--links', 'browse_core') -InputText "-`n"
+        '--name', 'choice13', '--namespace', 'browse::choice13', '--type', 'STATIC', '--links', 'core') -InputText "-`n"
     Assert ($cycle.Out -match 'Target dependency cycle') 'Cyclic links did not retry'
     $null = Invoke-Check @('edit', 'kit', 'choice1', '-C', $pickerProject, '--depends', 'choice2', '--yes')
     $cycle = Invoke-Check @('edit', 'kit', 'choice2', '-C', $pickerProject,
@@ -313,8 +314,8 @@ try {
         $null = Invoke-Check @('remove', $kind, '-C', $pickerProject) 'Cancelled' "q`n"
         $null = Invoke-Check @('edit', $kind, '-C', $pickerProject) 'Input ended' ''
     }
-    $null = Invoke-Check @('edit', 'target', 'browse_core', '-C', $pickerProject,
-        '--name', 'browse_core', '--namespace', 'browse', '--type', 'STATIC', '--links', 'browse') 'Cancelled' "q`n"
+    $null = Invoke-Check @('edit', 'target', 'core', '-C', $pickerProject,
+        '--name', 'core', '--namespace', 'browse', '--type', 'STATIC', '--links', 'browse') 'Cancelled' "q`n"
     Assert ((Snapshot $pickerProject) -ceq $beforeCancel) 'Cancelled/EOF selections wrote project changes'
     $page = Invoke-Check @('list', 'file', '-C', $project, '--page-size', '2')
     Assert (([regex]::Matches($page.Out, '(?m)^  +[0-9]+  ')).Count -eq 2) 'List ignored page size'
@@ -327,13 +328,13 @@ try {
 
     $defaults = Join-Path $work 'extension-defaults'
     $null = Invoke-Check @('new', $defaults, '--name', 'defaults', '--yes', '--tests')
-    $null = Invoke-Check @('add', 'kit', 'normal', '-C', $defaults, '--target', 'defaults_core', '--yes')
-    $null = Invoke-Check @('add', 'kit', 'generic', '-C', $defaults, '--target', 'defaults_core', '--template', '--yes')
+    $null = Invoke-Check @('add', 'kit', 'normal', '-C', $defaults, '--target', 'core', '--yes')
+    $null = Invoke-Check @('add', 'kit', 'generic', '-C', $defaults, '--target', 'core', '--template', '--yes')
     $null = Invoke-Check @('add', 'class', 'Item', '-C', $defaults, '--kit', 'normal', '--yes')
-    Assert (Test-Path -LiteralPath (Join-Path $defaults 'include\defaults\defaults_core.hxx')) 'Default header suffix is not hxx'
-    Assert (Test-Path -LiteralPath (Join-Path $defaults 'src\normal\normal_kit.cxx')) 'Default kit implementation suffix is not cxx'
-    Assert (Test-Path -LiteralPath (Join-Path $defaults 'src\normal\item.cxx')) 'Class did not inherit project suffixes'
-    Assert (-not (Test-Path -LiteralPath (Join-Path $defaults 'src\generic\generic_kit.cxx'))) 'Generic kit should be header-only'
+    Assert (Test-Path -LiteralPath (Join-Path $defaults 'libraries\core\include\defaults\core_lib.hxx')) 'Default header suffix is not hxx'
+    Assert (Test-Path -LiteralPath (Join-Path $defaults 'libraries\core\src\internal\normal\normal_kit.cxx')) 'Default internal kit implementation suffix/path mismatch'
+    Assert (Test-Path -LiteralPath (Join-Path $defaults 'libraries\core\src\internal\normal\item.cxx')) 'Class did not inherit project suffixes'
+    Assert (-not (Test-Path -LiteralPath (Join-Path $defaults 'libraries\core\src\internal\generic\generic_kit.cxx'))) 'Generic kit should be header-only'
     $null = Invoke-Check @('test', $defaults)
     $null = Invoke-Check @('new', (Join-Path $work 'invalid-suffix'), '--yes', '--no-local', '--source-extension', 'txt') 'Unsupported sourceExtension'
 
@@ -387,7 +388,7 @@ try {
     $view = Join-Path $project '.cmint\project.json'
     $state = Join-Path $project '.cmint\state.json'
     $localState = Join-Path $project '.cmint\local-state.json'
-    $business = Join-Path $project 'src\greeting.cc'
+    $business = Join-Path $project 'libraries\engine\src\greeting.cc'
     $businessText = [IO.File]::ReadAllText($business) + "// Preserved custom code.`n"
     Write-Fixture $business $businessText
     Write-Fixture $cmake 'broken generated cmake'
@@ -427,12 +428,12 @@ try {
         Check-Unchanged @('set', $project, 'version', '9.9.9') 'Not a managed'
     } finally { Write-Fixture $state $saved }
     $outside = Join-Path $work 'junction-target'
-    $junction = Join-Path $project 'src\redirect'
+    $junction = Join-Path $project 'libraries\engine\src\redirect'
     [IO.Directory]::CreateDirectory($outside) | Out-Null
     Write-Fixture (Join-Path $outside 'sentinel.txt') 'untouched'
     $null = New-Item -ItemType Junction -Path $junction -Target $outside
     try {
-        $null = Invoke-Check @('add', 'file', 'src\redirect\blocked.cpp', '-C', $project,
+        $null = Invoke-Check @('add', 'file', 'libraries\engine\src\redirect\blocked.cpp', '-C', $project,
                               '--target', 'engine', '--yes') 'symlink/reparse'
         Assert ([IO.File]::ReadAllText((Join-Path $outside 'sentinel.txt')) -ceq 'untouched') 'Junction target changed'
         Assert (-not (Test-Path -LiteralPath (Join-Path $outside 'blocked.cpp'))) 'Wrote through junction'
@@ -572,10 +573,10 @@ int main(int argc, char** argv) {
     # Real vcpkg manifest installation and imported target compilation.
     $null = Invoke-Check @('deps', 'add', 'nlohmann-json', '-C', $project, '--target', 'engine', '--scope', 'PUBLIC', '--yes')
     $null = Invoke-Check @('baseline', $project)
-    $null = Invoke-Check @('add', 'file', 'src\json_probe.cpp', '-C', $project, '--target', 'engine', '--yes')
-    Write-Fixture (Join-Path $project 'src\json_probe.cpp') "#include <nlohmann/json.hpp>`nint json_probe() { return nlohmann::json::array().empty() ? 0 : 1; }`n"
+    $null = Invoke-Check @('add', 'file', 'libraries\engine\src\internal\json_probe.cpp', '-C', $project, '--target', 'engine', '--visibility', 'internal', '--yes')
+    Write-Fixture (Join-Path $project 'libraries\engine\src\internal\json_probe.cpp') "#include <nlohmann/json.hpp>`nint json_probe() { return nlohmann::json::array().empty() ? 0 : 1; }`n"
     $null = Invoke-Check @('test', $project)
-    $null = Invoke-Check @('remove', 'file', 'src\json_probe.cpp', '-C', $project, '--yes')
+    $null = Invoke-Check @('remove', 'file', 'libraries\engine\src\internal\json_probe.cpp', '-C', $project, '--yes')
     $null = Invoke-Check @('deps', 'remove', 'nlohmann-json', '-C', $project, '--yes')
     $null = Invoke-Check @('set', $project, 'vcpkg', 'false')
     $null = Invoke-Check @('set', $project, 'baseline', '-')
@@ -584,13 +585,13 @@ int main(int argc, char** argv) {
     $null = Invoke-Check @('test', $project)
 
     # A header referenced only by the generated smoke test must not be deleted.
-    $null = Invoke-Check @('add', 'file', 'include\sample\only_test.hpp', '-C', $project,
+    $null = Invoke-Check @('add', 'file', 'libraries\engine\include\sample\only_test.hpp', '-C', $project,
                           '--target', 'engine', '--visibility', 'public', '--yes')
     Write-Fixture $smoke ("#include <sample/only_test.hpp>`n" + $smokeText)
     try {
-        Check-Unchanged @('remove', 'file', 'include\sample\only_test.hpp', '-C', $project, '--yes') 'still includes'
+        Check-Unchanged @('remove', 'file', 'libraries\engine\include\sample\only_test.hpp', '-C', $project, '--yes') 'still includes'
     } finally { Write-Fixture $smoke $smokeText }
-    $null = Invoke-Check @('remove', 'file', 'include\sample\only_test.hpp', '-C', $project, '--yes')
+    $null = Invoke-Check @('remove', 'file', 'libraries\engine\include\sample\only_test.hpp', '-C', $project, '--yes')
     $databasePath = Join-Path $project 'build\local\compile_commands.json'
     $saved = [IO.File]::ReadAllText($databasePath)
     $rootDatabase = [IO.File]::ReadAllText((Join-Path $project 'compile_commands.json'))
@@ -623,6 +624,39 @@ int main(int argc, char** argv) {
     Assert (Test-Path -LiteralPath (Join-Path $sdkOut 'bin\sample.exe')) 'install missed executable'
     [IO.File]::Delete($ideCreated)
     $null = Invoke-Check @('status', '-C', $project, '--sync', '--yes')
+
+    # Option A status --sync: co-located internal files + internal kit + stray header skipped + logical target build (-t engine).
+    $null = Invoke-Check @('add', 'kit', 'scratch_int', '-C', $project, '--target', 'engine', '--visibility', 'internal', '--yes')
+    $manH = Join-Path $project 'libraries\engine\src\internal\manual_util.hpp'
+    $manC = Join-Path $project 'libraries\engine\src\internal\manual_util.cpp'
+    $kitH = Join-Path $project 'libraries\engine\src\internal\scratch_int\kit_extra.hpp'
+    $strayH = Join-Path $project 'libraries\engine\src\stray.hpp'
+    Write-Fixture $manH "#pragma once`ninline int manual_util_fn() { return 11; }`n"
+    Write-Fixture $manC "#include `"manual_util.hpp`"`nint manual_util_cpp() { return manual_util_fn(); }`n"
+    Write-Fixture $kitH "#pragma once`ninline int kit_extra_fn() { return 22; }`n"
+    Write-Fixture $strayH "#pragma once`n"
+    $optAStatus = (Invoke-Check @('status', '-C', $project, '--json')).Out | ConvertFrom-Json
+    $untrackedPaths = @($optAStatus.untrackedFiles | ForEach-Object { $_.path })
+    $straySkip = @($optAStatus.skippedFiles | Where-Object { $_.path -eq 'libraries/engine/src/stray.hpp' })
+    Assert (($untrackedPaths -contains 'libraries/engine/src/internal/manual_util.hpp') -and
+            ($untrackedPaths -contains 'libraries/engine/src/internal/manual_util.cpp') -and
+            ($untrackedPaths -contains 'libraries/engine/src/internal/scratch_int/kit_extra.hpp') -and
+            ($straySkip.Count -eq 1 -and $straySkip[0].reason -eq 'header-outside-include-or-internal')) 'Option A status --json mismatch'
+    $null = Invoke-Check @('status', '-C', $project, '--sync', '--yes')
+    $regFiles = @((Metadata).files)
+    $muHReg = $regFiles | Where-Object { $_.path -eq 'libraries/engine/src/internal/manual_util.hpp' } | Select-Object -First 1
+    $muCReg = $regFiles | Where-Object { $_.path -eq 'libraries/engine/src/internal/manual_util.cpp' } | Select-Object -First 1
+    $keHReg = $regFiles | Where-Object { $_.path -eq 'libraries/engine/src/internal/scratch_int/kit_extra.hpp' } | Select-Object -First 1
+    $strayReg = $regFiles | Where-Object { $_.path -eq 'libraries/engine/src/stray.hpp' }
+    Assert (($null -ne $muHReg -and $muHReg.visibility -eq 'internal' -and -not $muHReg.kit) -and
+            ($null -ne $muCReg -and $muCReg.visibility -eq 'internal' -and -not $muCReg.kit) -and
+            ($null -ne $keHReg -and $keHReg.visibility -eq 'internal' -and $keHReg.kit -eq 'scratch_int') -and
+            (-not $strayReg)) 'Option A status --sync registration mismatch'
+    $null = Invoke-Check @('build', $project, '-t', 'engine')
+    Remove-Item -Force -LiteralPath $manH, $manC, $kitH, $strayH
+    $null = Invoke-Check @('status', '-C', $project, '--sync', '--yes')
+    $null = Invoke-Check @('remove', 'kit', 'scratch_int', '-C', $project, '--yes')
+
     $null = Invoke-Check @('edit', 'target', 'sample', '-C', $project, '--links', 'engine', '--warnings-as-errors', 'false', '--yes')
     $null = Invoke-Check @('remove', 'target', 'hdrlib', '-C', $project, '--yes')
 
@@ -640,28 +674,28 @@ int main(int argc, char** argv) {
     $null = Invoke-Check @('edit', 'kit', 'algos', '-C', $project, '--no-template', '--yes')
     $null = Invoke-Check @('edit', 'kit', 'algos', '-C', $project, '--template', '--yes')
     $null = Invoke-Check @('add', 'class', 'RingBuf', '-C', $project, '--kit', 'algos', '--template-params', 'typename T, int N', '--split-template', '--yes')
-    Assert ((Test-Path -LiteralPath (Join-Path $project 'include\sample\algos\ring_buf.hpp')) -and
-            (Test-Path -LiteralPath (Join-Path $project 'include\sample\algos\ring_buf.tpp'))) 'split template class missing .hpp/.tpp'
+    Assert ((Test-Path -LiteralPath (Join-Path $project 'libraries\engine\include\sample\algos\ring_buf.hpp')) -and
+            (Test-Path -LiteralPath (Join-Path $project 'libraries\engine\include\sample\algos\ring_buf.tpp'))) 'split template class missing .hpp/.tpp'
     $null = Invoke-Check @('add', 'file', 'helper.inl', '-C', $project, '--kit', 'algos', '--yes')
     $null = Invoke-Check @('edit', 'class', 'RingBuf', '-C', $project, '--no-template', '--yes')
-    Assert ((Test-Path -LiteralPath (Join-Path $project 'src\algos\ring_buf.cpp')) -and
-            -not (Test-Path -LiteralPath (Join-Path $project 'include\sample\algos\ring_buf.tpp'))) 'template -> non-template conversion failed'
+    Assert ((Test-Path -LiteralPath (Join-Path $project 'libraries\engine\src\algos\ring_buf.cpp')) -and
+            -not (Test-Path -LiteralPath (Join-Path $project 'libraries\engine\include\sample\algos\ring_buf.tpp'))) 'template -> non-template conversion failed'
     $null = Invoke-Check @('edit', 'class', 'RingBuf', '-C', $project, '--template', '--template-params', 'typename Item', '--yes')
-    Assert (-not (Test-Path -LiteralPath (Join-Path $project 'src\algos\ring_buf.cpp'))) 'non-template -> template conversion failed'
+    Assert (-not (Test-Path -LiteralPath (Join-Path $project 'libraries\engine\src\algos\ring_buf.cpp'))) 'non-template -> template conversion failed'
     $null = Invoke-Check @('edit', 'target', 'engine', '-C', $project, '--add-define', 'win:E2E_WIN=1,debug:E2E_DBG=1,PUBLIC:E2E_LABEL="ok"', '--yes')
     $null = Invoke-Check @('edit', 'target', 'engine', '-C', $project, '--define-scope', 'win:E2E_WIN=PUBLIC', '--yes')
     Check-Unchanged @('edit', 'target', 'engine', '-C', $project, '--add-define', 'bogus:BAD=1', '--yes') 'Unsupported compile macro prefix|Invalid target define'
     Check-Unchanged @('edit', 'target', 'engine', '-C', $project, '--add-define', 'BAD_STR="unterminated', '--yes') 'Unclosed double quote|Invalid target define'
     Check-Unchanged @('edit', 'target', 'engine', '-C', $project, '--define-scope', 'NO_SUCH=PUBLIC', '--yes') 'Define not found'
     $null = Invoke-Check @('set', 'header-guard', 'pragma', '--migrate', '-C', $project)
-    Assert (([IO.File]::ReadAllText((Join-Path $project 'include\sample\algos\ring_buf.hpp'))) -match '#pragma once') 'migrate to pragma failed'
+    Assert (([IO.File]::ReadAllText((Join-Path $project 'libraries\engine\include\sample\algos\ring_buf.hpp'))) -match '#pragma once') 'migrate to pragma failed'
     $null = Invoke-Check @('set', 'header-guard', 'guard', '--migrate', '-C', $project)
-    Assert (([IO.File]::ReadAllText((Join-Path $project 'include\sample\algos\ring_buf.hpp'))) -match '#ifndef CMINT_INCLUDE_SAMPLE_ALGOS_RING_BUF_HPP_INCLUDED') 'migrate to guard failed'
+    Assert (([IO.File]::ReadAllText((Join-Path $project 'libraries\engine\include\sample\algos\ring_buf.hpp'))) -match '#ifndef CMINT_LIBRARIES_ENGINE_INCLUDE_SAMPLE_ALGOS_RING_BUF_HPP_INCLUDED') 'migrate to guard failed'
     Check-Unchanged @('set', 'version', '1.0.0', '--migrate', '-C', $project) '--migrate is only supported'
     $null = Invoke-Check @('build', $project)
     $null = Invoke-Check @('edit', 'target', 'engine', '-C', $project, '--remove-define', 'win:E2E_WIN,debug:E2E_DBG,E2E_LABEL', '--yes')
     $null = Invoke-Check @('remove', 'class', 'RingBuf', '-C', $project, '--yes')
-    $null = Invoke-Check @('remove', 'file', 'include/sample/algos/helper.inl', '-C', $project, '--yes')
+    $null = Invoke-Check @('remove', 'file', 'libraries/engine/include/sample/algos/helper.inl', '-C', $project, '--yes')
     $null = Invoke-Check @('remove', 'kit', 'algos', '-C', $project, '--yes')
 
     # Real local/prebuilt vendor libraries (SHARED DLL+LIB, STATIC LIB, INTERFACE, CMAKE) + real vcpkg coexistence
@@ -803,11 +837,18 @@ int main() {
     Check-Unchanged @('edit', 'target', 'engine', '-C', $project, '--gui', 'true', '--yes') 'Only EXECUTABLE targets can enable gui'
     $null = Invoke-Check @('edit', 'target', 'engine', '-C', $project, '--exceptions', 'false', '--rtti', 'false', '--yes')
 
+    # Choice X composition: second workspace SHARED project (also with libraries/core) via 'vendor add --type CMAKE'.
+    $subWs = Join-Path $work 'subws-producer'
+    $null = Invoke-Check @('new', $subWs, '--name', 'subws', '--layout', 'workspace', '--library-type', 'SHARED', '--yes', '--no-local')
+    $null = Invoke-Check @('vendor', 'add', 'subws', '-C', $project, '--type', 'CMAKE', '--source-dir', $subWs,
+        '--cmake-target', 'subws::core', '--copy', '--target', 'sample', '--scope', 'PRIVATE', '--yes')
+
     Write-Fixture $sampleMain @"
 #include <fstream>
 #include <iostream>
 #include <string>
-#include <math_sdk/math_sdk_core.hxx>
+#include <math_sdk/core_lib.hxx>
+#include <subws/core_lib.hxx>
 int main(int, char** argv) {
     const std::string exe(argv[0]);
     const auto slash = exe.find_last_of("/\\");
@@ -815,13 +856,13 @@ int main(int, char** argv) {
     std::ifstream a(dir + "/assets/hello.txt"), c(dir + "/configs/app.cfg");
     std::string av, cv;
     std::getline(a, av); std::getline(c, cv);
-    std::cout << math_sdk::greeting() << "|" << av << "|" << cv << "\n";
+    std::cout << math_sdk::greeting() << "|" << subws::greeting() << "|" << av << "|" << cv << "\n";
     return (av == "ASSET_OK_42" && cv == "MODE=PROD") ? 0 : 3;
 }
 "@
     $null = Invoke-Check @('build', $project)
     $arun = Invoke-Check @('run', '-C', $project, 'sample')
-    Assert ($arun.Out -match 'ASSET_OK_42\|MODE=PROD') "PREFIX SDK + runtime assets run failed: $($arun.Out)"
+    Assert ($arun.Out -match 'Hello from subws!\|ASSET_OK_42\|MODE=PROD') "PREFIX SDK + Choice X CMAKE workspace + runtime assets run failed: $($arun.Out)"
     $assetsSdkOut = Join-Path $work 'assets-sdk-out'
     $null = Invoke-Check @('install', '-C', $project, '--prefix', $assetsSdkOut)
     Assert ((Test-Path -LiteralPath (Join-Path $assetsSdkOut 'bin\assets\hello.txt')) -and
@@ -901,6 +942,7 @@ int main(int, char** argv) {
     $null = Invoke-Check @('edit', 'target', 'sample', '-C', $project, '--pch', '-', '--unity-build', 'false', '--compile-options', '-', '--assets', '-', '--yes')
     $null = Invoke-Check @('edit', 'target', 'engine', '-C', $project, '--exceptions', 'true', '--rtti', 'true', '--yes')
     $null = Invoke-Check @('vendor', 'remove', 'math_sdk', '-C', $project, '--delete-files', '--yes')
+    $null = Invoke-Check @('vendor', 'remove', 'subws', '-C', $project, '--delete-files', '--yes')
     Remove-Item -Recurse -Force -ErrorAction SilentlyContinue (Join-Path $project 'assets'), (Join-Path $project 'configs'), (Join-Path $project '.github')
     $null = Invoke-Check @('build', $project)
 

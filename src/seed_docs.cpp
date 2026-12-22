@@ -36,22 +36,25 @@ Files render_seed_docs(const Json& c) {
             "├── cmake/User.cmake    # User-owned CMake extension point\n"
             "├── AGENTS.md           # Concise instructions for AI coding agents\n"
             "└── src/main" + s + "       # Application entry point\n";
-    } else if (layout == "layered") {
+    } else if (layout == "workspace") {
         tree_diagram = name + "/\n"
-            "├── .cmint/             # Managed metadata (commit project.json, state.json, cmake/)\n"
-            "├── cmake/User.cmake    # User-owned CMake extension point\n"
-            "├── AGENTS.md           # Concise instructions for AI coding agents\n"
-            "├── include/" + ns + "/  # Core library public headers (+ version" + h + ", export" + h + ")\n"
-            "├── src/                # Core library private headers & sources\n"
-            "├── apps/               # Executable targets linking the core library\n"
-            "└── tests/              # Unit test runners\n";
+            "├── .cmint/                 # Managed metadata (commit project.json, state.json, cmake/)\n"
+            "├── cmake/User.cmake        # User-owned CMake extension point\n"
+            "├── AGENTS.md               # Concise instructions for AI coding agents\n"
+            "├── libraries/\n"
+            "│   └── core/               # Logical target 'core' (CMake: " + ns + "_core, alias: " + ns + "::core)\n"
+            "│       ├── include/" + ns + "/  # Public headers (+ version" + h + ", export" + h + ")\n"
+            "│       └── src/            # Public sources & src/internal/[<kit>/] co-located private files\n"
+            "├── apps/                   # Executable targets linking 'core'\n"
+            "├── third_party/            # Optional local/vendored dependencies\n"
+            "└── tests/                  # Unit test runners\n";
     } else {
         tree_diagram = name + "/\n"
             "├── .cmint/             # Managed metadata (commit project.json, state.json, cmake/)\n"
             "├── cmake/User.cmake    # User-owned CMake extension point\n"
             "├── AGENTS.md           # Concise instructions for AI coding agents\n"
             "├── include/" + ns + "/  # Public headers (+ version" + h + ", export" + h + ")\n"
-            "├── src/                # Implementation sources\n"
+            "├── src/                # Public sources & src/internal/[<kit>/] co-located private files\n"
             "└── tests/              # Unit test runners\n";
     }
     return {
@@ -88,6 +91,10 @@ Files render_seed_docs(const Json& c) {
             "- Never hand-edit `CMakeLists.txt`, `CMakePresets.json`, `vcpkg.json`, or anything under `.cmint/` (overwritten automatically).\n"
             "- Put custom CMake logic in `cmake/User.cmake`. Edit business code normally.\n"
             "- Run `cmint local --yes --json` first if `.cmint/local.json` or `CMakeUserPresets.json` is missing after cloning.\n\n"
+            "## Directory & Target Model\n"
+            "- Hierarchy: `workspace` -> `target` (`libraries/<name>/`, `apps/<name>/`) -> `kit` (cohesive directory + sub-namespace).\n"
+            "- Logical vs CMake names: libraries use short logical names (`core`, `net`) matching `libraries/<name>/`, while CMake target/artifact names are prefixed (`" + ns + "_core`, `" + ns + "_net`) with alias `" + ns + "::core` / `" + ns + "::net`.\n"
+            "- Visibility layout (strict): `public` splits `<root>include/<prefix>/[<kit>/]` and `<root>src/[<kit>/]`; `internal` co-locates headers and sources inside `<root>src/internal/[<kit>/]` (executables use `<root>src/[<kit>/]`).\n\n"
             "## Inspect First\n"
             "- Structure & graph: `cmint tree --json` (or `cmint show`) before reading source trees.\n"
             "- Paginated lookup: `cmint list target|kit|class|file|test --json` (also `cmint deps list --json`, `cmint vendor list --json`).\n\n"
@@ -167,7 +174,7 @@ cmint edit class HttpClient --name Client --yes
 # Rename a target together with its namespace, include/<prefix>/, and EXPORT/VERSION macros.
 cmint edit target networking --name transport --namespace demo::transport --yes
 # Rename a registered source file ()" + h + "/" + s + R"(/.tpp/.inl/.ipp) and update CMake and direct #includes.
-cmint edit file )" + (layout == "app" ? std::string("main") : ns + "_core") + s + " --name greeting" + s + R"( --yes
+cmint edit file )" + (layout == "app" ? std::string("main") : std::string("core_lib")) + s + " --name greeting" + s + R"( --yes
 # Preview structural removals before writing changes (supports batch names and --force).
 cmint remove class Client --dry-run
 cmint remove file old_a)" + h + " old_b" + s + R"( --yes --force
@@ -207,7 +214,7 @@ Run `cmint <command> --help` for full option lists.
 cmint set tests true        # Enable managed CTest targets
 # Add Catch2/GTest dependency first when using --framework catch2|gtest:
 cmint deps add catch2 --no-install --yes
-cmint add test my-unit --target )" + name + R"(_core --type unit --framework catch2 --yes
+cmint add test my-unit --target core --type unit --framework catch2 --yes
 cmint list test             # List configured tests
 cmint edit test <name> --enabled false --timeout 60 --yes
 cmint edit test <name> --args '["--check","hello world"]' --yes

@@ -452,7 +452,9 @@ void build_lifecycle(const fs::path& input_root, const BuildOptions& options) {
 
         if (!targets_to_build.empty()) {
             std::vector<std::string> build_cmd{"cmake", "--build", "--preset", "local", "--target"};
-            build_cmd.insert(build_cmd.end(), targets_to_build.begin(), targets_to_build.end());
+            for (const auto& logical : targets_to_build) {
+                build_cmd.push_back(detail::cmake_target_name_by_logical(config, logical));
+            }
             try {
                 run_build_tool(build_cmd, root);
             } catch (...) {

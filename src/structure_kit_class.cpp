@@ -48,10 +48,10 @@ void apply_kit_entity(StructureContext& ctx, const std::string& action, const st
             add_file(c, path, owner, visibility, kname);
             ctx.reserve(path, guarded_header(c, path, "namespace " + ns + " {\n}\n"));
             if (!templated) {
-                const auto source = prefix(t) + "src/" + kname + "/" + stem + source_extension(c);
+                const auto source = source_base(t, visibility, kname) + stem + source_extension(c);
                 const auto include = visibility == "public"
                     ? include_prefix(t) + "/" + kname + "/" + stem + header_extension(c)
-                    : fs::path(path).lexically_relative(fs::path(source).parent_path()).generic_string();
+                    : stem + header_extension(c);
                 add_file(c, source, owner, visibility, kname);
                 ctx.reserve(source, owned_source_banner() + "#include " + (visibility == "public" ? "<" : "\"") +
                                         include + (visibility == "public" ? ">\n\n" : "\"\n\n") +
@@ -137,9 +137,12 @@ void apply_kit_entity(StructureContext& ctx, const std::string& action, const st
                 if (kns.starts_with(ctx.old_class + "::")) ctx.protected_ns_prefixes.push_back(kns);
             }
         }
-        const auto visibility = select_visibility(c, owner, opts, ctx.edit_yes("visibility"), kit.at("visibility"));
-        const auto before = file_base(t, kit.at("visibility"), name);
-        const auto after = file_base(t, visibility, renamed);
+        const auto old_vis = kit.at("visibility").get<std::string>();
+        const auto visibility = select_visibility(c, owner, opts, ctx.edit_yes("visibility"), old_vis);
+        const auto before_hdr = file_base(t, old_vis, name);
+        const auto after_hdr = file_base(t, visibility, renamed);
+        const auto before_src = source_base(t, old_vis, name);
+        const auto after_src = source_base(t, visibility, renamed);
         kit["name"] = renamed;
         kit["visibility"] = visibility;
         if (t.at("kind") == "INTERFACE") {
@@ -160,24 +163,36 @@ void apply_kit_entity(StructureContext& ctx, const std::string& action, const st
             f["kit"] = renamed;
             f["visibility"] = visibility;
             const bool can_rename_entry = (renamed != name) && !is_class_owned_file(ctx.old, p);
-            if (p.starts_with(before)) {
-                auto rel = p.substr(before.size());
-                if (can_rename_entry) rel = rename_entry_leaf(rel, old_stem, new_stem);
-                ctx.move(p, after + rel);
-            } else {
-                const auto from = prefix(t) + "src/" + name + "/";
-                if (p.starts_with(from)) {
-                    auto rel = p.substr(from.size());
+            if (implementation(p)) {
+                if (p.starts_with(before_src)) {
+                    auto rel = p.substr(before_src.size());
                     if (can_rename_entry) rel = rename_entry_leaf(rel, old_stem, new_stem);
-                    ctx.move(p, prefix(t) + "src/" + renamed + "/" + rel);
+                    ctx.move(p, after_src + rel);
+                }
+            } else {
+                if (p.starts_with(before_hdr)) {
+                    auto rel = p.substr(before_hdr.size());
+                    if (can_rename_entry) rel = rename_entry_leaf(rel, old_stem, new_stem);
+                    ctx.move(p, after_hdr + rel);
                 }
             }
         }
-        for (auto& cls : c["classes"])
-            if (cls.at("kit") == name) {
-                cls["kit"] = renamed;
-                cls["visibility"] = visibility;
+        for (auto& cls : c["classes"]) {
+            if (cls.at("kit") != name) continue;
+            if (visibility != old_vis && !cls.value("template", false) && t.at("kind") != "EXECUTABLE") {
+                const auto hdr = cls.at("header").get<std::string>();
+                const auto full_hdr = project_path(ctx.root, hdr);
+                if (fs::is_regular_file(full_hdr)) {
+                    const auto orig_h = read_text(full_hdr);
+                    if (!ctx.expected_sources.contains(hdr)) ctx.expected_sources[hdr] = orig_h;
+                    const auto updated_h = change_class_export(
+                        orig_h, cls, t, visibility == "public", header_extension(c));
+                    if (updated_h != orig_h) ctx.changes[hdr] = updated_h;
+                }
             }
+            cls["kit"] = renamed;
+            cls["visibility"] = visibility;
+        }
         for (auto& other : c["kits"])
             for (auto& dependency : other["depends"])
                 if (dependency == name) dependency = renamed;
@@ -281,7 +296,7 @@ void apply_class_entity(StructureContext& ctx, const std::string& action, const 
             const auto header = file_base(t, visibility, kit) + base + header_extension(c);
             const auto source = templated
                 ? (split_tpp ? file_base(t, visibility, kit) + base + ".tpp" : std::string())
-                : prefix(t) + "src/" + (kit.empty() ? "" : kit + "/") + base + source_extension(c);
+                : source_base(t, visibility, kit) + base + source_extension(c);
             std::string content;
             if (visibility == "public" && !templated)
                 content += "#include <" + include_prefix(t) + "/export" + header_extension(c) + ">\n\n";
@@ -441,7 +456,7 @@ void apply_class_entity(StructureContext& ctx, const std::string& action, const 
                 if (visibility == "public") {
                     htext = change_class_export(htext, cls, t, true, header_extension(c));
                 }
-                const auto new_src = prefix(t) + "src/" + (kit.empty() ? "" : kit + "/") + base + source_extension(c);
+                const auto new_src = source_base(t, visibility, kit) + base + source_extension(c);
                 add_file(c, new_src, owner, visibility, kit);
                 const auto include =
                     visibility == "public"

@@ -2,8 +2,8 @@ Output docs/demo.gif
 
 Set Shell "zsh"
 Set FontSize 15
-Set Width 1060
-Set Height 680
+Set Width 1200
+Set Height 720
 Set Padding 20
 Set BorderRadius 10
 Set WindowBar Colorful
@@ -21,8 +21,8 @@ Type 'rm -rf /tmp/cmint-demo && mkdir -p /tmp/cmint-demo/ext-sdk/include && prin
 Enter
 Sleep 600ms
 
-# Scene 1: Quick Start — Scaffold C++23 project & run immediately
-Type 'step "1/5  Quick Start — Scaffold C++23 project & run immediately"'
+# Scene 1: Quick Start — Scaffold C++23 workspace & run immediately
+Type 'step "1/5  Quick Start — Scaffold C++23 workspace & run immediately"'
 Enter
 Sleep 150ms
 Show
@@ -32,16 +32,19 @@ Enter
 Sleep 1200ms
 Type "cd demo && cmint run"
 Enter
-Sleep 5500ms
+Sleep 8500ms
 
-# Scene 2: Modular Architecture & Dual Dependencies (kit + class + vcpkg + vendor)
+# Scene 2: Workspace / Target / Kit & Co-located Internal Modules
 Hide
-Type 'step "2/5  Modular Architecture & Dual Dependencies (kit + class + vcpkg + vendor)"'
+Type 'step "2/5  Workspace / Target / Kit & Co-located Internal Modules"'
 Enter
 Sleep 150ms
 Show
 Sleep 400ms
-Type "cmint add kit http --target demo_core --visibility public --yes"
+Type "cmint add kit http --target core --visibility public --yes"
+Enter
+Sleep 1100ms
+Type "cmint add kit mempool --target core --visibility internal --yes"
 Enter
 Sleep 1100ms
 Type "cmint add class HttpClient --kit http --yes"
@@ -100,4 +103,4 @@ Enter
 Sleep 1800ms
 Type "cmake --build --preset local"
 Enter
-Sleep 4500ms
+Sleep 8500ms
