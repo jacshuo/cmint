@@ -334,17 +334,23 @@ void exercise(const fs::path& root) {
     check(!fs::exists(root), "Dry-run must not create destination");
     save_project(root, config, Json::object(), true, false);
     const auto clangd = root / ".clangd";
-    const auto root_database = "CompileFlags:\n  CompilationDatabase: .\n";
-    check(read_text(clangd) == root_database, "New clangd configuration must use the project root");
+    const auto initial_clangd = read_text(clangd);
+    check(initial_clangd.find("CompilationDatabase: .") != std::string::npos &&
+              initial_clangd.find("AngledHeaders:") != std::string::npos &&
+              initial_clangd.find("UnusedIncludes: Strict") != std::string::npos,
+          "New clangd configuration must use project root, AngledHeaders, and UnusedIncludes: Strict");
     write(clangd, "CompileFlags:\r\n  CompilationDatabase: build/local\r\n");
     const auto source = root / "libraries/core/src/core_lib.cpp";
     const auto user_code = read_text(source) + "\n// User-owned code\n";
     write(source, user_code);
     config["standard"] = 20;
     save_project(root, config, Json::object(), false, false);
-    check(read_text(clangd) == root_database, "Refresh must migrate the untouched legacy clangd config");
+    check(read_text(clangd) == initial_clangd, "Refresh must migrate the untouched legacy build/local clangd config");
     check(read_text(source) == user_code, "Source overwritten by reconfiguration");
     check(read_text(root / ".cmint/cmake/targets/core.cmake").find("cxx_std_20") != std::string::npos, "Standard not updated");
+    write(clangd, "CompileFlags:\n  CompilationDatabase: .\n");
+    save_project(root, config, Json::object(), false, false);
+    check(read_text(clangd) == initial_clangd, "Refresh must migrate the untouched legacy root clangd config");
     const auto custom_clangd = "CompileFlags:\n  CompilationDatabase: build/my-preset\n";
     write(clangd, custom_clangd);
     config["apps"] = {"client", "server"};
@@ -413,16 +419,16 @@ void structure(const fs::path& root) {
     command("edit", "file", "libraries/core/src/core_lib.cpp", {{"name", "libraries/core/src/greeting.cpp"}});
     command("edit", "file", "libraries/core/include/demo/core_lib.hpp", {{"name", "libraries/core/include/demo/greeting.hpp"}});
     command("edit", "file", "libraries/core/src/internal/message.hpp", {{"name", "libraries/core/src/internal/text.hpp"}});
-    check(read_text(root / "libraries/core/src/greeting.cpp").find("#include <demo/greeting.hpp>") != std::string::npos &&
+    check(read_text(root / "libraries/core/src/greeting.cpp").find("#include \"demo/greeting.hpp\"") != std::string::npos &&
           read_text(root / "libraries/core/src/greeting.cpp").find("text.hpp") != std::string::npos, "Rename must rewrite resolved includes");
-    check(read_text(root / "tests/smoke.cpp").find("<demo/greeting.hpp>") != std::string::npos, "Smoke includes updated");
+    check(read_text(root / "tests/smoke.cpp").find("\"demo/greeting.hpp\"") != std::string::npos, "Smoke includes updated");
     c = project_config(root);
     save_project(root, c, Json::object(), false, false);
     check(!fs::exists(root / "libraries/core/src/core_lib.cpp") && !fs::exists(root / "libraries/core/include/demo/core_lib.hpp"),
           "Renamed seed files must not be recreated");
     command("add", "target", "net", {{"type", "SHARED"}});
     command("add", "kit", "http", {{"target", "net"}, {"visibility", "public"}});
-    check(read_text(root / "libraries/net/src/http/http_kit.cpp").find("<demo/net/http/http_kit.hpp>") != std::string::npos,
+    check(read_text(root / "libraries/net/src/http/http_kit.cpp").find("\"demo/net/http/http_kit.hpp\"") != std::string::npos,
           "Ordinary kits need a registered implementation including their header");
     command("add", "kit", "generic", {{"target", "demo"}, {"template", true}});
     check(fs::exists(root / "apps/demo/src/generic/generic_kit.hpp") &&
@@ -442,7 +448,7 @@ void structure(const fs::path& root) {
           read_text(root / "libraries/net/src/internal/storage/store.cpp").find("#include \"store.hpp\"") != std::string::npos,
           "Internal kit class header and source must be co-located in src/internal/<kit>/");
     command("edit", "kit", "storage", {{"visibility", "public"}});
-    check(read_text(root / "libraries/net/src/storage/storage_kit.cpp").find("<demo/net/storage/storage_kit.hpp>") != std::string::npos,
+    check(read_text(root / "libraries/net/src/storage/storage_kit.cpp").find("\"demo/net/storage/storage_kit.hpp\"") != std::string::npos,
           "Changing kit visibility must update its implementation include");
     check(read_text(root / "libraries/net/include/demo/net/storage/store.hpp").find("class DEMO_NET_EXPORT Store") != std::string::npos,
           "Promoting a kit must export ordinary library classes");
@@ -505,7 +511,7 @@ void structure(const fs::path& root) {
           "Kit namespace rename updates business code");
     const auto renamed_kit_src = read_text(root / "libraries/net/src/transport/transport_kit.cpp");
     check(renamed_kit_src.find("namespace demo::net::transport") != std::string::npos &&
-          renamed_kit_src.find("#include <demo/net/transport/transport_kit.hpp>") != std::string::npos,
+          renamed_kit_src.find("#include \"demo/net/transport/transport_kit.hpp\"") != std::string::npos,
           "Kit rename must move and rewrite its implementation and include");
     check(read_text(root / "libraries/net/include/demo/net/transport/transport_kit.hpp")
               .find("CMINT_LIBRARIES_NET_INCLUDE_DEMO_NET_TRANSPORT_TRANSPORT_KIT_HPP_INCLUDED") != std::string::npos,
@@ -1143,10 +1149,10 @@ void regression_hardening(const fs::path& root) {
     const auto plain_hpp = read_text(root / "libraries/core/include/reg/plain_store.hpp");
     const auto plain_cpp = read_text(root / "libraries/core/src/plain_store.cpp");
     const auto guard_def_pos = plain_hpp.find("#define CMINT_LIBRARIES_CORE_INCLUDE_REG_PLAIN_STORE_HPP_INCLUDED");
-    const auto exp_inc_pos = plain_hpp.find("#include <reg/export.hpp>");
+    const auto exp_inc_pos = plain_hpp.find("#include \"reg/export.hpp\"");
     check(guard_def_pos != std::string::npos && exp_inc_pos != std::string::npos &&
               exp_inc_pos > guard_def_pos &&
-              plain_cpp.find("#include <reg/plain_store.hpp>") != std::string::npos &&
+              plain_cpp.find("#include \"reg/plain_store.hpp\"") != std::string::npos &&
               plain_cpp.find("PlainStore::PlainStore()") != std::string::npos,
           "Simultaneous template->non-template + rename failed:\n" + plain_hpp + "\n---\n" + plain_cpp);
 
@@ -1284,7 +1290,7 @@ void force_remove_and_target_rename(const fs::path& root) {
     save_project(rename_proj, cfg, Json::object(), true, false);
     const auto lib_hdr_orig = read_text(rename_proj / "libraries/core/include/cpplearn/core_lib.hxx");
     write(rename_proj / "libraries/core/include/cpplearn/core_lib.hxx",
-          "#include <cpplearn/version.hxx>\n" + lib_hdr_orig +
+          "#include \"cpplearn/version.hxx\"\n" + lib_hdr_orig +
           "\ninline int ver_probe() { return CPPLEARN_VERSION_MAJOR; }\n");
     structure_command(rename_proj, "add", "kit", "utils",
                       {{"target", "core"}, {"visibility", "public"}}, true, false);
@@ -1304,20 +1310,20 @@ void force_remove_and_target_rename(const fs::path& root) {
     const auto moved_hdr = read_text(rename_proj / "libraries/engine/include/engine/engine_lib.hxx");
     check(moved_hdr.find("CMINT_LIBRARIES_ENGINE_INCLUDE_ENGINE_ENGINE_LIB_HXX_INCLUDED") != std::string::npos &&
               moved_hdr.find("CMINT_LIBRARIES_CORE_INCLUDE_CPPLEARN_CORE_LIB_HXX_INCLUDED") == std::string::npos &&
-              moved_hdr.find("#include <engine/export.hxx>") != std::string::npos &&
-              moved_hdr.find("#include <engine/version.hxx>") != std::string::npos &&
+              moved_hdr.find("#include \"engine/export.hxx\"") != std::string::npos &&
+              moved_hdr.find("#include \"engine/version.hxx\"") != std::string::npos &&
               moved_hdr.find("ENGINE_EXPORT") != std::string::npos &&
               moved_hdr.find("ENGINE_VERSION_MAJOR") != std::string::npos &&
               moved_hdr.find("namespace engine") != std::string::npos,
           "Renamed core header must update include guard, export/version includes, macros, and namespace:\n" + moved_hdr);
     const auto moved_cls_hdr = read_text(rename_proj / "libraries/engine/include/engine/utils/widget.hxx");
-    check(moved_cls_hdr.find("#include <engine/export.hxx>") != std::string::npos &&
+    check(moved_cls_hdr.find("#include \"engine/export.hxx\"") != std::string::npos &&
               moved_cls_hdr.find("class ENGINE_EXPORT Widget") != std::string::npos &&
               moved_cls_hdr.find("namespace engine::utils") != std::string::npos &&
               moved_cls_hdr.find("CMINT_LIBRARIES_ENGINE_INCLUDE_ENGINE_UTILS_WIDGET_HXX_INCLUDED") != std::string::npos,
           "Renamed core kit class header must update export macro, namespace, and include guard:\n" + moved_cls_hdr);
     const auto smoke_after = read_text(rename_proj / "tests/smoke.cxx");
-    check(smoke_after.find("#include <engine/engine_lib.hxx>") != std::string::npos &&
+    check(smoke_after.find("#include \"engine/engine_lib.hxx\"") != std::string::npos &&
               smoke_after.find("engine::greeting()") != std::string::npos,
           "Smoke test must rewrite #include and namespace qualification after core rename:\n" + smoke_after);
 
@@ -1793,8 +1799,8 @@ void entry_file_naming_and_option_a_rules(const fs::path& root) {
     check(fs::exists(proj / "libraries/core/include/naming/shared-fixtures/shared_fixtures_kit.hxx") &&
               fs::exists(proj / "libraries/core/src/shared-fixtures/shared_fixtures_kit.cxx") &&
               read_text(proj / "libraries/core/src/shared-fixtures/shared_fixtures_kit.cxx")
-                  .find("#include <naming/shared-fixtures/shared_fixtures_kit.hxx>") != std::string::npos,
-          "Hyphenated public kit must normalize stem and use angle-bracket include");
+                  .find("#include \"naming/shared-fixtures/shared_fixtures_kit.hxx\"") != std::string::npos,
+          "Hyphenated public kit must normalize stem and use quoted project include");
     check(fs::exists(proj / "libraries/core/src/internal/paged-kit/paged_kit.hxx") &&
               fs::exists(proj / "libraries/core/src/internal/paged-kit/paged_kit.cxx") &&
               !fs::exists(proj / "libraries/core/src/internal/paged-kit/paged_kit_kit.hxx"),
@@ -1974,6 +1980,56 @@ void tui_and_tree_tests(const fs::path& root) {
     // 5. CMINT_PLAIN_UI disables TUI mode even on TTY-capable checks.
     check(!terminal::use_tui(), "Non-TTY test runner must report terminal::use_tui() == false");
 }
+
+void style_a_includes_and_clangd(const fs::path& root) {
+    // 1. Freshly generated workspace sources follow Style A with clang-format-compatible blank lines.
+    auto cfg = default_config("stylea");
+    cfg["tests"] = true;
+    save_project(root, cfg, Json::object(), true, false);
+    const auto core_hdr = read_text(root / "libraries/core/include/stylea/core_lib.hxx");
+    const auto core_src = read_text(root / "libraries/core/src/core_lib.cxx");
+    const auto app_main = read_text(root / "apps/stylea/src/main.cxx");
+    const auto smoke = read_text(root / "tests/smoke.cxx");
+    check(core_hdr.find("#include \"stylea/export.hxx\"\n\n#include <string_view>") != std::string::npos,
+          "Generated public header must quote project export include before stdlib:\n" + core_hdr);
+    check(core_src.find("#include \"stylea/core_lib.hxx\"\n\n#include \"internal/message.hxx\"") != std::string::npos,
+          "Generated library source must quote main header and separate project includes:\n" + core_src);
+    check(app_main.find("#include \"stylea/core_lib.hxx\"\n\n#include <iostream>") != std::string::npos,
+          "Generated app main must quote project header before stdlib:\n" + app_main);
+    check(smoke.find("#include \"stylea/core_lib.hxx\"") != std::string::npos,
+          "Generated smoke test must quote project header:\n" + smoke);
+
+    // 2. Demoting a public class whose header uses legacy <.../export.hxx> strips the export include cleanly.
+    structure_command(root, "add", "kit", "legacy", {{"target", "core"}, {"visibility", "public"}}, true, false);
+    structure_command(root, "add", "class", "OldExport", {{"kit", "legacy"}}, true, false);
+    const auto legacy_hdr = root / "libraries/core/include/stylea/legacy/old_export.hxx";
+    write(legacy_hdr,
+          "#pragma once\n\n"
+          "#include <stylea/export.hxx>\n\n"
+          "namespace stylea::legacy {\n"
+          "class STYLEA_EXPORT OldExport {\n"
+          "public:\n"
+          "    OldExport();\n"
+          "};\n"
+          "}\n");
+    structure_command(root, "edit", "kit", "legacy", {{"visibility", "internal"}}, true, false);
+    const auto demoted_hdr = read_text(root / "libraries/core/src/internal/legacy/old_export.hxx");
+    check(demoted_hdr.find("export.hxx") == std::string::npos &&
+              demoted_hdr.find("STYLEA_EXPORT") == std::string::npos,
+          "Demoting class with legacy angle-bracket export include must strip it:\n" + demoted_hdr);
+
+    // 3. render_vendors emits EXCLUDE_FROM_ALL SYSTEM for CMAKE vendors.
+    auto vendor_cfg = project_config(root);
+    vendor_cfg["vendors"] = Json::array({{
+        {"name", "extsdk"},
+        {"type", "CMAKE"},
+        {"cmakeTarget", "extsdk::extsdk"},
+        {"sourceDir", "third_party/extsdk"}
+    }});
+    const auto vendors_cmake = render_vendors(vendor_cfg);
+    check(vendors_cmake.find("EXCLUDE_FROM_ALL SYSTEM)") != std::string::npos,
+          "CMAKE vendor add_subdirectory must be marked SYSTEM:\n" + vendors_cmake);
+}
 }
 
 int main() {
@@ -1996,6 +2052,7 @@ int main() {
         batch4_audit_regressions();
         entry_file_naming_and_option_a_rules(root / "entry-naming");
         tui_and_tree_tests(root / "tui-tree");
+        style_a_includes_and_clangd(root / "style-a");
         fs::remove_all(root);
         std::cout << "All cmint tests passed\n";
         return 0;

@@ -419,16 +419,16 @@ Files render_seeds(const Json& c) {
         const auto msg_hdr = core_prefix + "src/internal/message" + h;
         if (should_seed_source(core_hdr))
             seeds[core_hdr] =
-                "#include <string_view>\n#include <" + ns + "/export" + h + ">\n\nnamespace " + ns +
+                "#include \"" + ns + "/export" + h + "\"\n\n#include <string_view>\n\nnamespace " + ns +
                 " {\n" + upper(ns) + "_EXPORT std::string_view greeting() noexcept;\n}\n";
         if (should_seed_source(msg_hdr))
             seeds[msg_hdr] = "#include <string_view>\n\nnamespace " +
                 ns + "::detail {\ninline constexpr std::string_view message = \"Hello from " + ns + "!\";\n}\n";
         if (should_seed_source(core_src))
-            seeds[core_src] = "#include <" + ns + "/" + core_stem + h + ">\n#include \"internal/message" + h + "\"\n\nnamespace " +
-                ns + " {\nstd::string_view greeting() noexcept { return detail::message; }\n}\n";
+            seeds[core_src] = "#include \"" + ns + "/" + core_stem + h + "\"\n\n#include \"internal/message" + h + "\"\n\nnamespace " +
+                ns + " {\nstd::string_view greeting() noexcept {\n    return detail::message;\n}\n} // namespace " + ns + "\n";
         if (c.at("tests").get<bool>() && should_seed_source("tests/smoke" + s)) {
-            seeds["tests/smoke" + s] = "#include <" + ns + "/" + core_stem + h + ">\n\nint main() {\n"
+            seeds["tests/smoke" + s] = "#include \"" + ns + "/" + core_stem + h + "\"\n\nint main() {\n"
                 "    return " + ns + "::greeting().empty() ? 1 : 0;\n}\n";
         }
     }
@@ -447,7 +447,7 @@ Files render_seeds(const Json& c) {
                 const bool links_core = std::find(t.at("links").begin(), t.at("links").end(), "core") != t.at("links").end();
                 if (links_core) {
                     seeds[path] = owned_source_banner() +
-                        "#include <iostream>\n#include <" + ns + "/core_lib" + h + ">\n\nint main() {\n"
+                        "#include \"" + ns + "/core_lib" + h + "\"\n\n#include <iostream>\n\nint main() {\n"
                         "    std::cout << " + ns + "::greeting() << '\\n';\n    return 0;\n}\n";
                 } else {
                     seeds[path] = owned_source_banner() +

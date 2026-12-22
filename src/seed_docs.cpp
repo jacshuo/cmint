@@ -70,8 +70,10 @@ Files render_seed_docs(const Json& c) {
             "AllowShortLoopsOnASingleLine: false\nAllowShortBlocksOnASingleLine: Never\n"
             "BinPackArguments: false\nBinPackParameters: false\n"
             "SortIncludes: CaseSensitive\nIncludeBlocks: Regroup\n"
-            "IncludeCategories:\n  - Regex: '^\"'\n    Priority: 1\n"
-            "  - Regex: '^<'\n    Priority: 2\n"
+            "IncludeCategories:\n"
+            "  - Regex: '^\"'\n    Priority: 1\n"
+            "  - Regex: '^<.*(/|\\.[Hh])'\n    Priority: 2\n"
+            "  - Regex: '^<'\n    Priority: 3\n"
             "SpaceBeforeParens: ControlStatements\nSpacesInAngles: Never\n"
             "FixNamespaceComments: true\nReflowComments: true\n"},
         {".clang-tidy", "Checks: >-\n  -*,\n  clang-analyzer-*,\n  bugprone-*,\n"
@@ -80,7 +82,15 @@ Files render_seed_docs(const Json& c) {
             "  modernize-use-equals-default,\n  readability-braces-around-statements\n"
             "WarningsAsErrors: ''\nHeaderFilterRegex: '.*'\nFormatStyle: file\n"
             "CheckOptions:\n  readability-braces-around-statements.ShortStatementLines: '0'\n"},
-        {".clangd", "CompileFlags:\n  CompilationDatabase: .\n"},
+        {".clangd", "CompileFlags:\n  CompilationDatabase: .\n"
+            "Style:\n"
+            "  AngledHeaders:\n"
+            "    - '(.*/)?third_party/.*'\n"
+            "    - '(.*/)?vcpkg_installed/.*'\n"
+            "    - '(.*/)?_deps/.*'\n"
+            "    - '(.*/)?_vendor/.*'\n"
+            "Diagnostics:\n"
+            "  UnusedIncludes: Strict\n"},
         {"cmake/User.cmake", "# User-owned CMake extension point; cmint never overwrites this file.\n"
             "# Included after generated targets for custom compile flags, install rules, or extra CMake logic.\n"
             "# Prefer `cmint add file` to register regular project source files.\n"},
@@ -94,7 +104,8 @@ Files render_seed_docs(const Json& c) {
             "## Directory & Target Model\n"
             "- Hierarchy: `workspace` -> `target` (`libraries/<name>/`, `apps/<name>/`) -> `kit` (cohesive directory + sub-namespace).\n"
             "- Logical vs CMake names: libraries use short logical names (`core`, `net`) matching `libraries/<name>/`, while CMake target/artifact names are prefixed (`" + ns + "_core`, `" + ns + "_net`) with alias `" + ns + "::core` / `" + ns + "::net`.\n"
-            "- Visibility layout (strict): `public` splits `<root>include/<prefix>/[<kit>/]` and `<root>src/[<kit>/]`; `internal` co-locates headers and sources inside `<root>src/internal/[<kit>/]` (executables use `<root>src/[<kit>/]`).\n\n"
+            "- Visibility layout (strict): `public` splits `<root>include/<prefix>/[<kit>/]` and `<root>src/[<kit>/]`; `internal` co-locates headers and sources inside `<root>src/internal/[<kit>/]` (executables use `<root>src/[<kit>/]`).\n"
+            "- Include style: use `\"...\"` for all project-owned headers and `<...>` for standard library and third-party headers (enforced by `.clangd` and grouped by `.clang-format`).\n\n"
             "## Inspect First\n"
             "- Structure & graph: `cmint tree --json` (or `cmint show`) before reading source trees.\n"
             "- Paginated lookup: `cmint list target|kit|class|file|test --json` (also `cmint deps list --json`, `cmint vendor list --json`).\n\n"
@@ -202,6 +213,9 @@ Run `cmint <command> --help` for full option lists.
 - **Source style**: new headers inherit this project's `headerGuard` setting (`guard` for
   `#ifndef/#define` or `pragma` for `#pragma once`). Switch it anytime with
   `cmint set header-guard pragma` (add `--migrate` to convert existing tracked headers too).
+  `#include` directives use `"..."` for all project-owned headers and `<...>` for standard
+  library and external/third-party headers, configured in `.clangd` (`Style.AngledHeaders`) and
+  grouped by `.clang-format` (`IncludeCategories`).
 - **Safe renames**: rename or remove registered files, classes, kits, and targets via
   `cmint edit` / `cmint remove` so CMake lists, `#include` paths, PCH entries, and `CMINT_*` include
   guards stay synchronized. Class/namespace renames operate on identifier tokens in

@@ -479,9 +479,11 @@ void save_project(const fs::path& destination, const Json& input, const Json& lo
             next.emplace(name, content);
         } else if (name == ".clangd" && fs::is_regular_file(path)) {
             const auto existing = read_text(path);
-            // Only migrate the unmodified legacy seed; custom editor settings are user-owned.
+            // Only migrate unmodified legacy seeds; custom editor settings are user-owned.
             if (existing == "CompileFlags:\n  CompilationDatabase: build/local\n" ||
-                existing == "CompileFlags:\r\n  CompilationDatabase: build/local\r\n")
+                existing == "CompileFlags:\r\n  CompilationDatabase: build/local\r\n" ||
+                existing == "CompileFlags:\n  CompilationDatabase: .\n" ||
+                existing == "CompileFlags:\r\n  CompilationDatabase: .\r\n")
                 next.emplace(name, content);
         }
         seeded.insert(name);

@@ -330,7 +330,7 @@ std::string render_vendors(const Json& c) {
             const std::string ind = src.platform.empty() ? "" : "    ";
             if (!src.platform.empty()) emit_platform_guard_begin(out, src.platform);
             out << ind << "add_subdirectory(\"" << cmake_path_expr(src.path)
-                << "\" \"${CMAKE_BINARY_DIR}/_vendor/" << name << "\" EXCLUDE_FROM_ALL)\n";
+                << "\" \"${CMAKE_BINARY_DIR}/_vendor/" << name << "\" EXCLUDE_FROM_ALL SYSTEM)\n";
             if (!includes.empty() || !defines.empty()) {
                 out << ind << "if(TARGET " << ctarget << ")\n"
                     << ind << "    get_target_property(_cmint_vreal " << ctarget << " ALIASED_TARGET)\n"

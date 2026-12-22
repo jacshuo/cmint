@@ -508,11 +508,11 @@ void apply_target_entity(StructureContext& ctx, const std::string& action, const
                     add_file(c, header, tname, "public");
                     ctx.reserve(header,
                                 guarded_header(c, header,
-                                               "#include <" + include_prefix(t) + "/export" + header_extension(c) +
-                                                   ">\n\nnamespace " + ns + " {\n" + export_macro(t) +
+                                               "#include \"" + include_prefix(t) + "/export" + header_extension(c) +
+                                                   "\"\n\nnamespace " + ns + " {\n" + export_macro(t) +
                                                    " void initialize();\n}\n"));
-                    ctx.reserve(path, owned_source_banner() + "#include <" + include_prefix(t) +
-                                          "/" + lib_stem + header_extension(c) + ">\n\nnamespace " + ns +
+                    ctx.reserve(path, owned_source_banner() + "#include \"" + include_prefix(t) +
+                                          "/" + lib_stem + header_extension(c) + "\"\n\nnamespace " + ns +
                                           " {\nvoid initialize() {}\n}\n");
                 } else {
                     ctx.reserve(path, owned_source_banner() + "int main() {\n    return 0;\n}\n");

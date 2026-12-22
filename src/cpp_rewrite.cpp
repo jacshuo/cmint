@@ -434,9 +434,11 @@ std::string change_class_export(const std::string& text, const Json& cls, const 
                    match[1].str() + " " + (make_public ? macro + " " : "") + name);
 
     const std::string nl = result.find("\r\n") != std::string::npos ? "\r\n" : "\n";
-    const std::string exp_inc = "#include <" + include_prefix(owner) + "/export" + header_ext + ">";
+    const std::string exp_inc = "#include \"" + include_prefix(owner) + "/export" + header_ext + "\"";
+    const std::string legacy_exp_inc = "#include <" + include_prefix(owner) + "/export" + header_ext + ">";
     if (make_public) {
-        if (result.find(exp_inc) == std::string::npos) {
+        if (result.find(exp_inc) == std::string::npos &&
+            result.find(legacy_exp_inc) == std::string::npos) {
             // Insert immediately inside #pragma once or #ifndef/#define guard if present.
             const auto updated_mask = rename_identifier(result, "", "", true);
             static const std::regex pragma_re(R"((?:^|\n)[ \t]*#[ \t]*pragma[ \t]+once[^\n]*\n)");
@@ -455,8 +457,13 @@ std::string change_class_export(const std::string& text, const Json& cls, const 
         }
     } else {
         std::size_t pos = result.find(exp_inc);
+        std::size_t inc_len = exp_inc.size();
+        if (pos == std::string::npos) {
+            pos = result.find(legacy_exp_inc);
+            inc_len = legacy_exp_inc.size();
+        }
         if (pos != std::string::npos) {
-            std::size_t end_pos = pos + exp_inc.size();
+            std::size_t end_pos = pos + inc_len;
             if (end_pos < result.size() && result[end_pos] == '\r') ++end_pos;
             if (end_pos < result.size() && result[end_pos] == '\n') ++end_pos;
             if (end_pos < result.size() && result[end_pos] == '\r' &&
@@ -650,8 +657,7 @@ std::string rewrite_includes(const Json& old, const Json& current, const Json& f
                                                  : fs::path(destination)
                                                        .lexically_relative(fs::path(new_path).parent_path())
                                                        .generic_string();
-                    line = match[1].str() + (updated.at("visibility") == "public" ? "<" : "\"") +
-                           replacement + (updated.at("visibility") == "public" ? ">" : "\"") + match[5].str();
+                    line = match[1].str() + "\"" + replacement + "\"" + match[5].str();
                 }
                 break;
             }

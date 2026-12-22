@@ -54,8 +54,7 @@ void apply_kit_entity(StructureContext& ctx, const std::string& action, const st
                     ? include_prefix(t) + "/" + kname + "/" + stem + header_extension(c)
                     : stem + header_extension(c);
                 add_file(c, source, owner, visibility, kname);
-                ctx.reserve(source, owned_source_banner() + "#include " + (visibility == "public" ? "<" : "\"") +
-                                        include + (visibility == "public" ? ">\n\n" : "\"\n\n") +
+                ctx.reserve(source, owned_source_banner() + "#include \"" + include + "\"\n\n" +
                                         "namespace " + ns + " {\n}\n");
             }
             kit_targets.push_back(kname);
@@ -301,7 +300,7 @@ void apply_class_entity(StructureContext& ctx, const std::string& action, const 
                 : source_base(t, visibility, kit) + base + source_extension(c);
             std::string content;
             if (visibility == "public" && !templated)
-                content += "#include <" + include_prefix(t) + "/export" + header_extension(c) + ">\n\n";
+                content += "#include \"" + include_prefix(t) + "/export" + header_extension(c) + "\"\n\n";
             content += "namespace " + ns + " {\n";
             if (templated) content += "template <" + tparams + ">\n";
             content += "class " + (visibility == "public" && !templated ? export_macro(t) + " " : "") + cls_name +
@@ -319,8 +318,7 @@ void apply_class_entity(StructureContext& ctx, const std::string& action, const 
                         : fs::path(header)
                               .lexically_relative(fs::path(source).parent_path())
                               .generic_string();
-                ctx.reserve(source, owned_source_banner() + "#include " + (visibility == "public" ? "<" : "\"") +
-                                        include + (visibility == "public" ? ">\n\n" : "\"\n\n") + "namespace " +
+                ctx.reserve(source, owned_source_banner() + "#include \"" + include + "\"\n\nnamespace " +
                                         ns + " {\n" + cls_name + "::" + cls_name + "() = default;\n}\n");
             } else if (split_tpp) {
                 add_file(c, source, owner, visibility, kit);
@@ -466,8 +464,7 @@ void apply_class_entity(StructureContext& ctx, const std::string& action, const 
                         : fs::path(orig_header)
                               .lexically_relative(fs::path(new_src).parent_path())
                               .generic_string();
-                ctx.reserve(new_src, owned_source_banner() + "#include " + (visibility == "public" ? "<" : "\"") +
-                                         include + (visibility == "public" ? ">\n\n" : "\"\n\n") + "namespace " +
+                ctx.reserve(new_src, owned_source_banner() + "#include \"" + include + "\"\n\nnamespace " +
                                          ns + " {\n" + name + "::" + name + "() = default;\n}\n");
                 cls["template"] = false;
                 cls["source"] = new_src;
