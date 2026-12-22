@@ -224,10 +224,18 @@ void validate_config(const Json& c) {
     if (c.contains("targets")) validate_structure(c);
 }
 
-std::string prompt(const std::string& label, const std::string& fallback) {
+std::string prompt(const std::string& label, const std::string& fallback,
+                   const std::string& description) {
     if (is_json_mode())
         throw CmintError(ErrorCode::ValidationError,
                          "Interactive input is disabled in --json mode; pass --yes and required options.");
+    if (terminal::use_tui()) {
+        return tui::tui_prompt(label, fallback, {}, description);
+    }
+    if (!description.empty()) {
+        std::cout << "  " << terminal::color(terminal::muted) << description
+                  << terminal::color(terminal::reset) << '\n';
+    }
     std::cout << "  " << label;
     if (!fallback.empty()) {
         std::cout << " " << terminal::color(terminal::accent) << '[' << fallback << ']'
@@ -241,12 +249,29 @@ std::string prompt(const std::string& label, const std::string& fallback) {
     return answer.empty() ? fallback : answer;
 }
 
-bool confirm(const std::string& label, bool fallback) {
+bool confirm(const std::string& label, bool fallback,
+             const std::string& description, bool danger) {
+    if (is_json_mode())
+        throw CmintError(ErrorCode::ValidationError,
+                         "Interactive input is disabled in --json mode; pass --yes and required options.");
+    if (terminal::use_tui()) {
+        return tui::tui_confirm(label, fallback, description, danger);
+    }
+    if (!description.empty()) {
+        if (danger) {
+            std::cout << "  " << terminal::color(terminal::warning) << terminal::icon_warn() << " "
+                      << description << terminal::color(terminal::reset) << '\n';
+        } else {
+            std::cout << "  " << terminal::color(terminal::muted) << description
+                      << terminal::color(terminal::reset) << '\n';
+        }
+    }
     for (;;) {
-        const auto answer = prompt(label + " (y/n; q cancels)", fallback ? "y" : "n");
+        const auto raw = prompt(label + " (y/n; q cancels)", fallback ? "y" : "n");
+        const auto answer = detail::to_lower_copy(raw);
         if (answer == "y" || answer == "yes") return true;
         if (answer == "n" || answer == "no") return false;
-        std::cout << "  " << terminal::color(terminal::warning) << "Please enter y or n."
+        std::cout << "  " << terminal::color(terminal::warning) << "Please enter y or n (case-insensitive)."
                   << terminal::color(terminal::reset) << '\n';
     }
 }
@@ -314,9 +339,10 @@ Json wizard_once(Json c, bool editing) {
     if (level >= 2 && !editing) {
         c["layout"] = input_value("Layout", c.at("layout"), {"workspace", "library", "app"},
                                   {}, false, std::nullopt, false,
-                                  {{"workspace", "Workspace: libraries/core + apps/ + tests/"},
-                                   {"library", "Single library at repository root"},
-                                   {"app", "Single executable at repository root"}});
+                                  {{"workspace", "Workspace: libraries/core + apps/ + tests/ (best for multi-target apps)"},
+                                   {"library", "Single library at repository root (include/ + src/ + tests/)"},
+                                   {"app", "Single executable at repository root (src/main.* only)"}},
+                                  "Choose how source directories and CMake targets are organized. Cannot be changed after creation.");
         if (c.at("layout") == "library") c["apps"] = Json::array();
         else if (c.at("apps").empty() || (c.at("layout") == "app" && c.at("apps").size() != 1))
             c["apps"] = Json::array({c.at("name")});
@@ -394,12 +420,22 @@ Json wizard_once(Json c, bool editing) {
     if (level >= 2) {
         section("Build and dependencies");
         const auto standard = input_value("C++ standard", std::to_string(c.at("standard").get<int>()),
-                                          {"17", "20", "23"});
+                                          {"17", "20", "23"}, {}, false, std::nullopt, false,
+                                          {{"17", "Broadest compiler compatibility (std::optional, std::string_view)"},
+                                           {"20", "Concepts, ranges, std::span, std::format"},
+                                           {"23", "Latest standard (std::expected, std::print, deducing this)"}},
+                                          "Controls target_compile_features(cxx_std_XX) for all targets.");
         c["standard"] = std::stoi(standard);
         if (c.at("layout") != "app")
-            c["libraryType"] = input_value("Core library type", c.at("libraryType"), {"STATIC", "SHARED"});
-        c["tests"] = confirm("Include optional CTest smoke test (no test framework)", c.at("tests"));
-        c["vcpkg"] = confirm("Enable vcpkg manifest dependencies", c.at("vcpkg"));
+            c["libraryType"] = input_value("Core library type", c.at("libraryType"), {"STATIC", "SHARED"},
+                                           {}, false, std::nullopt, false,
+                                           {{"STATIC", "Linked directly into executables; simpler distribution"},
+                                            {"SHARED", "Builds DLL/.dylib/.so with automatic export macros & runtime copy"}},
+                                           "Determines how libraries/core is built and linked.");
+        c["tests"] = confirm("Include optional CTest smoke test (no test framework)", c.at("tests"),
+                             "Adds a minimal smoke test under tests/ wired into CTest so `cmint test` works immediately.");
+        c["vcpkg"] = confirm("Enable vcpkg manifest dependencies", c.at("vcpkg"),
+                             "Generates vcpkg.json and configures the CMake vcpkg toolchain (requires VCPKG_ROOT to build).");
         if (c.at("vcpkg").get<bool>()) {
             std::cout << "  Ports link to the core library (or the executable in app layout).\n"
                          "  CMake package/target names can differ from vcpkg port names.\n"
@@ -442,7 +478,9 @@ Json wizard_once(Json c, bool editing) {
                 }
             }
         } else if (!c.at("dependencies").empty()) {
-            if (!confirm("Disabling vcpkg requires removing all dependency mappings. Continue", false))
+            if (!confirm("Disabling vcpkg requires removing all dependency mappings. Continue", false,
+                         "All entries in vcpkg.json and their target/kit link references will be deleted. You can re-add them later or restore via Git.",
+                         true))
                 throw InputCancelled("Cancelled; project unchanged");
             unlink_all_vcpkg_dependencies(c);
         }

@@ -645,7 +645,10 @@ StructurePlan prepare_structure(const fs::path& root, const Json& old, const std
                 const std::string confirm_msg = dry_run
                     ? (base_confirm_msg + " (dry-run preview)")
                     : base_confirm_msg;
-                if (!confirm(confirm_msg, false))
+                if (!confirm(confirm_msg, false,
+                             "Files listed above will be permanently removed from disk and references auto-unlinked. "
+                             "Any remaining #include directives must be cleaned up manually (or restored via Git).",
+                             true))
                     throw InputCancelled("Cancelled; project unchanged");
                 confirmed_remove = true;
             } else if (!refs.empty()) {
@@ -737,7 +740,9 @@ StructurePlan prepare_structure(const fs::path& root, const Json& old, const std
     if (action == "remove" && !yes && !dry_run && !confirmed_remove) {
         for (const auto& [p, text] : ctx.changes)
             if (!text) std::cout << "remove " << p << '\n';
-        if (!confirm("Delete these business files and update the project", false))
+        if (!confirm("Delete these business files and update the project", false,
+                     "Listed files will be permanently deleted from disk and removed from CMake targets. Restore via Git if needed.",
+                     true))
             throw InputCancelled("Cancelled; project unchanged");
     }
     return {std::move(c), std::move(ctx.changes), std::move(ctx.expected_sources)};

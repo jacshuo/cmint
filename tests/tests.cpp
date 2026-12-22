@@ -1,4 +1,6 @@
 #include "cmint/scaffold.hpp"
+#include "../src/internal.hpp"
+#include "../src/terminal.hpp"
 
 #include <chrono>
 #include <cstdlib>
@@ -1887,6 +1889,91 @@ void entry_file_naming_and_option_a_rules(const fs::path& root) {
     bad_app_core["apps"] = Json::array({"core"});
     rejects([&] { validate_config(bad_app_core); }, "reserved");
 }
+
+void tui_and_tree_tests(const fs::path& root) {
+    // 1. Fuzzy suggestion matching.
+    const std::vector<std::string> choices{"workspace", "library", "app", "cpplearn_core"};
+    check(tui::suggest_closest_match(choices, "workspce").value_or("") == "workspace",
+          "suggest_closest_match should correct minor typo");
+    check(tui::suggest_closest_match(choices, "libary").value_or("") == "library",
+          "suggest_closest_match should match library typo");
+    check(!tui::suggest_closest_match(choices, "completely_unrelated_xyz").has_value(),
+          "suggest_closest_match should not suggest unrelated items");
+
+    // 2. Build progress parser (Ninja + CTest).
+    const auto ninja = tui::parse_build_progress_line("[12/31] Building CXX object CMakeFiles/core.dir/core_lib.cxx.o");
+    check(ninja.has_value() && ninja->current == 12 && ninja->total == 31 &&
+              ninja->label.find("core_lib.cxx.o") != std::string::npos,
+          "parse_build_progress_line must parse Ninja progress");
+    const auto ctest = tui::parse_build_progress_line("  2/3 Test #2: cmint_cli ... Passed 1.2s");
+    check(ctest.has_value() && ctest->current == 2 && ctest->total == 3 &&
+              ctest->label.find("cmint_cli") != std::string::npos,
+          "parse_build_progress_line must parse CTest progress");
+    check(!tui::parse_build_progress_line("-- Configuring done (0.2s)").has_value(),
+          "parse_build_progress_line must ignore non-progress lines");
+    check(!tui::parse_build_progress_line("[15/10] invalid").has_value(),
+          "parse_build_progress_line must reject out-of-range progress");
+
+    // 3. Streaming command output capture.
+    std::vector<std::string> streamed_lines;
+    const auto res = run_streaming({"cmake", "--version"}, {}, {}, [&](std::string_view line) {
+        streamed_lines.emplace_back(line);
+    });
+    check(res.code == 0 && !streamed_lines.empty() &&
+              res.output.find("cmake version") != std::string::npos,
+          "run_streaming must capture stdout lines and exit code");
+
+    // 4. TreeViewModel hierarchy, reverse dependencies, search filter, and focus closure.
+    auto cfg = default_config("nebula");
+    cfg["apps"] = Json::array({"editor"});
+    cfg["tests"] = true;
+    cfg["vcpkg"] = true;
+    cfg["dependencies"] = Json::array({dependency("fmt")});
+    save_project(root, cfg, Json::object(), true, false);
+    structure_command(root, "add", "target", "net", {{"type", "SHARED"}, {"links", "core"}}, true, false);
+    structure_command(root, "add", "kit", "http", {{"target", "net"}, {"visibility", "public"}}, true, false);
+    structure_command(root, "add", "class", "HttpClient", {{"kit", "http"}}, true, false);
+    structure_command(root, "add", "kit", "pool", {{"target", "core"}, {"visibility", "internal"}}, true, false);
+    const auto built_cfg = project_config(root);
+    auto model = tui::build_tree_model(root, built_cfg, true);
+
+    const auto* core_node = model.find("target:core");
+    check(core_node != nullptr &&
+              std::find(core_node->used_by.begin(), core_node->used_by.end(), "net") != core_node->used_by.end() &&
+              std::find(core_node->used_by.begin(), core_node->used_by.end(), "editor") != core_node->used_by.end(),
+          "TreeViewModel must compute reverse used_by edges for core");
+
+    const auto all_collapsed_count = [&] {
+        model.set_all_expanded(false);
+        return model.visible_indices("").size();
+    }();
+    model.set_all_expanded(true);
+    const auto all_expanded_count = model.visible_indices("").size();
+    check(all_expanded_count > all_collapsed_count,
+          "TreeViewModel expand/collapse must change visible row count");
+
+    model.set_all_expanded(false);
+    const auto filtered = model.visible_indices("httpclient");
+    bool saw_http_client = false;
+    for (const auto idx : filtered) {
+        if (model.nodes[idx].label == "HttpClient") saw_http_client = true;
+    }
+    check(saw_http_client && filtered.size() < all_expanded_count,
+          "TreeViewModel filter must auto-expand matching ancestor path");
+
+    const auto focused = model.visible_indices("", "net", "");
+    bool saw_net = false, saw_core = false, saw_editor = false;
+    for (const auto idx : focused) {
+        if (model.nodes[idx].id == "target:net") saw_net = true;
+        if (model.nodes[idx].id == "target:core") saw_core = true;
+        if (model.nodes[idx].id == "target:editor") saw_editor = true;
+    }
+    check(saw_net && saw_core && !saw_editor,
+          "TreeViewModel focus closure must include target and its transitive deps only");
+
+    // 5. CMINT_PLAIN_UI disables TUI mode even on TTY-capable checks.
+    check(!terminal::use_tui(), "Non-TTY test runner must report terminal::use_tui() == false");
+}
 }
 
 int main() {
@@ -1908,6 +1995,7 @@ int main() {
         batch3_audit_regressions(root / "batch3-regressions");
         batch4_audit_regressions();
         entry_file_naming_and_option_a_rules(root / "entry-naming");
+        tui_and_tree_tests(root / "tui-tree");
         fs::remove_all(root);
         std::cout << "All cmint tests passed\n";
         return 0;

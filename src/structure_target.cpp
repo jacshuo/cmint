@@ -373,21 +373,25 @@ void manage_advanced_target_options_interactive(Json& t) {
                                      cur_pch);
         if (next_pch == "-" || next_pch.empty()) t.erase("pch");
         else t["pch"] = detail::split_csv_quoted(next_pch);
-        if (confirm("Enable Unity Build (faster compilation)", t.value("unityBuild", false)))
+        if (confirm("Enable Unity Build (faster compilation)", t.value("unityBuild", false),
+                    "Combines multiple .cxx files into fewer translation units to speed up builds, but may expose colliding macros or anonymous-namespace symbols."))
             t["unityBuild"] = true;
         else
             t.erase("unityBuild");
         if (is_exe) {
-            if (confirm("Windows GUI subsystem (hide console window)", t.value("gui", false)))
+            if (confirm("Windows GUI subsystem (hide console window)", t.value("gui", false),
+                        "Sets WIN32_EXECUTABLE ON so launching the app on Windows does not pop up a console window (ignored on macOS/Linux)."))
                 t["gui"] = true;
             else
                 t.erase("gui");
         }
-        if (!confirm("Enable C++ exceptions", t.value("exceptions", true)))
+        if (!confirm("Enable C++ exceptions", t.value("exceptions", true),
+                     "Disabling emits -fno-exceptions / /EHs-c- and defines _HAS_EXCEPTIONS=0; try/catch/throw will fail to compile."))
             t["exceptions"] = false;
         else
             t.erase("exceptions");
-        if (!confirm("Enable C++ RTTI", t.value("rtti", true)))
+        if (!confirm("Enable C++ RTTI", t.value("rtti", true),
+                     "Disabling emits -fno-rtti / /GR-; dynamic_cast and typeid will stop working for this target."))
             t["rtti"] = false;
         else
             t.erase("rtti");

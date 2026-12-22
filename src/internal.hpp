@@ -363,3 +363,106 @@ int compare_semver(const std::string& a, const std::string& b);
 std::optional<std::string> query_latest_cmint_version();
 
 } // namespace cmint::detail
+
+namespace cmint::tui {
+
+std::optional<std::string> suggest_closest_match(const std::vector<std::string>& items,
+                                                 const std::string& query);
+
+std::string tui_prompt(const std::string& label, const std::string& fallback,
+                       const InputValidator& validate = {},
+                       const std::string& description = "");
+bool tui_confirm(const std::string& label, bool fallback,
+                 const std::string& description = "", bool danger = false);
+std::string tui_pick(const std::vector<std::string>& items, const std::string& title,
+                     std::string query, const std::string& fallback,
+                     bool multiple, const InputValidator& validate,
+                     const std::map<std::string, std::string>& details,
+                     const std::string& description = "");
+void print_review_card(const std::string& title,
+                       const std::vector<std::pair<std::string, std::string>>& rows);
+
+struct BuildProgress {
+    int current{};
+    int total{};
+    std::string label;
+};
+
+std::optional<BuildProgress> parse_build_progress_line(std::string_view line);
+
+class ScopedSpinner {
+    struct Impl;
+    Impl* impl_{nullptr};
+public:
+    explicit ScopedSpinner(std::string message);
+    ~ScopedSpinner();
+    ScopedSpinner(const ScopedSpinner&) = delete;
+    ScopedSpinner& operator=(const ScopedSpinner&) = delete;
+    void update(std::string message);
+    void succeed(const std::string& message = "");
+    void warn(const std::string& message = "");
+    void fail(const std::string& message = "");
+};
+
+int run_build_with_progress(const std::string& label,
+                            const std::vector<std::string>& arguments,
+                            const fs::path& cwd = {},
+                            const std::map<std::string, std::string>& env_overrides = {});
+
+enum class TreeNodeKind {
+    Group,
+    Target,
+    Kit,
+    Class,
+    File,
+    Test,
+    Dependency,
+    Vendor,
+    Edge
+};
+
+struct TreeNode {
+    std::string id;
+    std::string parent_id;
+    std::string label;
+    std::string badge;
+    std::string meta;
+    TreeNodeKind kind{TreeNodeKind::Group};
+    bool expanded{false};
+    int depth{0};
+    std::vector<std::string> child_ids;
+    std::vector<std::pair<std::string, std::string>> inspector_fields;
+    std::vector<std::string> uses;
+    std::vector<std::string> used_by;
+    std::vector<std::string> includes;
+    std::vector<std::string> included_by;
+    std::string focus_target;
+    std::string focus_kit;
+    std::string search_text;
+};
+
+struct TreeViewModel {
+    std::string project_name;
+    int cpp_standard{23};
+    std::vector<TreeNode> nodes;
+    std::map<std::string, std::size_t> index_by_id;
+    std::vector<std::string> root_ids;
+
+    TreeNode* find_mut(const std::string& id);
+    const TreeNode* find(const std::string& id) const;
+    void toggle_expand(const std::string& id);
+    void set_all_expanded(bool expanded);
+    std::vector<std::size_t> visible_indices(const std::string& filter,
+                                             const std::string& focus_target = "",
+                                             const std::string& focus_kit = "") const;
+};
+
+TreeViewModel build_tree_model(const fs::path& root, const Json& config, bool show_files);
+
+void run_interactive_tree(const fs::path& root, const Json& config, bool show_files,
+                          const std::string& initial_focus_target,
+                          const std::string& initial_focus_kit,
+                          const std::string& default_dump_name,
+                          const std::function<std::string()>& static_diagram_fn);
+
+} // namespace cmint::tui

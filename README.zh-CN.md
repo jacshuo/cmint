@@ -172,6 +172,13 @@ cmint local --yes --triplet - --launcher off           # 传 '-' 清除覆盖项
 - `.vscode/settings.json` 与 `.vscode/launch.json`（自动检测本地可用调试器并同时配置 F5 与 CMake Tools 调试：`cppvsdbg` / `CodeLLDB` / `LLDB DAP` / `GDB`，未检测到可用调试器时提前告警）
 - 项目根目录 `compile_commands.json` + `.clangd`（打开即享精准补全与跳转，无需手配路径）。
 
+### 交互式 TUI、实时进度条与可视化 `cmint tree`（FTXUI）
+
+在交互式终端（Windows Terminal、macOS、Linux、VS Code）下，`cmint` 基于 **FTXUI** 提供现代 CLI 体验，在管道、CI、`--json` 或 `CMINT_PLAIN_UI=1` 下自动无损回退为纯文本模式：
+- **向导与人性化提示**：方向键单选、空格多选、实时模糊过滤、输入框正下方内联校验报错与修复建议（`Hint:` / `Did you mean`），以及明确说明操作后果的确认框（`remove`、`eject`、`downgrade` 等高危操作采用红框警示）。
+- **实时构建进度与语义配色**：CMake 配置阶段显示动态 Spinner，Ninja 编译与 CTest 执行显示单行实时进度条（成功收拢为单行耗时，失败自动展开完整日志），跨平台自动适配 Unicode/ASCII 与 `NO_COLOR`。
+- **交互式 `cmint tree` 依赖浏览器**：全屏可折叠展开树形视图，同时支持**鼠标点击/滚轮与键盘**操作（`↑/↓`/`j/k`、`Enter`/`Space`、`/` 实时搜索过滤、`f` 聚焦依赖闭包、`e`/`c` 全展/全收、`s` 导出文本图），右侧 Inspector 实时展示物理 CMake target/alias、`Uses` 正向依赖与 `Used By` 反向影响面。
+
 ## 3. 日常增量编译、运行、测试与代码质量闭环（`build` / `run` / `test` / `format` / `lint`）
 
 ### 智能受影响模块增量编译、运行与配置同步

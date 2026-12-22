@@ -80,6 +80,9 @@ std::string environment(const std::string& name);
 ProcessResult run(const std::vector<std::string>& arguments, const fs::path& cwd = {},
                   const std::map<std::string, std::string>& env_overrides = {},
                   int timeout_seconds = 0);
+ProcessResult run_streaming(const std::vector<std::string>& arguments, const fs::path& cwd,
+                             const std::map<std::string, std::string>& env_overrides,
+                             const std::function<void(std::string_view)>& on_line);
 int run_passthrough(const std::vector<std::string>& arguments, const fs::path& cwd = {},
                     const std::map<std::string, std::string>& env_overrides = {});
 fs::path find_program(const std::string& name);
@@ -127,14 +130,18 @@ std::vector<std::string> matching(const std::vector<std::string>& items, const s
 std::string pick(const std::vector<std::string>& items, const std::string& title,
                  std::string query = "", const std::string& fallback = "",
                  bool multiple = false, const InputValidator& validate = {},
-                 const std::map<std::string, std::string>& details = {});
+                 const std::map<std::string, std::string>& details = {},
+                 const std::string& description = "");
 std::string input_value(const std::string& title, const std::string& fallback,
                         const std::vector<std::string>& choices = {},
                         const InputValidator& validate = {}, bool multiple = false,
                         const std::optional<std::string>& initial = std::nullopt, bool yes = false,
-                        const std::map<std::string, std::string>& details = {});
-std::string prompt(const std::string& label, const std::string& fallback);
-bool confirm(const std::string& label, bool fallback);
+                        const std::map<std::string, std::string>& details = {},
+                        const std::string& description = "");
+std::string prompt(const std::string& label, const std::string& fallback,
+                   const std::string& description = "");
+bool confirm(const std::string& label, bool fallback,
+             const std::string& description = "", bool danger = false);
 Json wizard(Json config, bool editing);
 
 void initialize_structure(Json& config);

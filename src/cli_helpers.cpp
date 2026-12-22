@@ -332,9 +332,16 @@ Json edit_local(Json old, const LocalOptions& options) {
     if (options.sanitizer) local["sanitizer"] = sanitizer();
     if (interactive) {
         local["buildType"] = input_value("Build type", local.at("buildType"),
-                                         {"Debug", "Release", "RelWithDebInfo", "MinSizeRel"});
+                                         {"Debug", "Release", "RelWithDebInfo", "MinSizeRel"},
+                                         {}, false, std::nullopt, false,
+                                         {{"Debug", "No optimizations, full debug symbols (best for stepping in debugger)"},
+                                          {"Release", "Full optimization, no debug symbols (best for production speed)"},
+                                          {"RelWithDebInfo", "Optimized with debug symbols (best for profiling & crash dumps)"},
+                                          {"MinSizeRel", "Optimized for smallest binary size"}},
+                                         "Sets CMAKE_BUILD_TYPE for your machine-local preset.");
         local["sanitizer"] = sanitizer();
-        local["lto"] = confirm("Enable checked LTO", local.at("lto"));
+        local["lto"] = confirm("Enable checked LTO", local.at("lto"),
+                               "Link-Time Optimization can shrink binaries and improve runtime speed, at the cost of slower links.");
         auto root = input_value("vcpkg root (optional; '-' clears)", local.at("vcpkgRoot"), {},
             [](const std::string& value) {
                 if (!value.empty() && value != "-" &&
@@ -398,25 +405,27 @@ void create_project(const NewOptions& options) {
     if (options.yes) {
         std::cout << "\nProject configuration:\n" << json_text(config);
     } else {
-        std::cout << '\n' << terminal::color(terminal::heading) << "Review project"
-                  << terminal::color(terminal::reset)
-                  << "\n  Destination   " << root.string()
-                  << "\n  Name          " << config.at("name").get<std::string>()
-                  << "\n  Namespace     " << config.at("namespace").get<std::string>()
-                  << "\n  Version       " << config.at("version").get<std::string>()
-                  << "\n  Layout        " << config.at("layout").get<std::string>()
-                  << "\n  Standard      C++" << config.at("standard").get<int>()
-                  << "\n  Extensions    " << header_extension(config) << " / " << source_extension(config)
-                  << "\n  Header guard  " << (header_guard(config) == "pragma" ? "#pragma once" : "include guard")
-                  << "\n  Core library  " << (config.at("layout") == "app" ? "none" :
-                                                config.at("libraryType").get<std::string>())
-                  << "\n  Smoke test    " << (config.at("tests").get<bool>() ? "on" : "off")
-                  << "\n  vcpkg         " << (config.at("vcpkg").get<bool>() ? "on" : "off") << '\n';
+        std::vector<std::pair<std::string, std::string>> rows{
+            {"Destination", root.string()},
+            {"Name", config.at("name").get<std::string>()},
+            {"Namespace", config.at("namespace").get<std::string>()},
+            {"Version", config.at("version").get<std::string>()},
+            {"Layout", config.at("layout").get<std::string>()},
+            {"Standard", "C++" + std::to_string(config.at("standard").get<int>())},
+            {"Extensions", header_extension(config) + " / " + source_extension(config)},
+            {"Header guard", header_guard(config) == "pragma" ? "#pragma once" : "include guard"},
+            {"Core library", config.at("layout") == "app" ? "none" : config.at("libraryType").get<std::string>()},
+            {"Smoke test", config.at("tests").get<bool>() ? "on" : "off"},
+            {"vcpkg", config.at("vcpkg").get<bool>() ? "on" : "off"},
+        };
         for (const auto& app : config.at("apps"))
-            std::cout << "  Executable    " << app.get<std::string>() << '\n';
+            rows.push_back({"Executable", app.get<std::string>()});
         for (const auto& dep : config.at("dependencies"))
-            std::cout << "  vcpkg port    " << dep.at("port").get<std::string>() << '\n';
-        if (!confirm(options.dry_run ? "Preview this project" : "Generate this project", true))
+            rows.push_back({"vcpkg port", dep.at("port").get<std::string>()});
+        tui::print_review_card("Review project", rows);
+        if (!confirm(options.dry_run ? "Preview this project" : "Generate this project", true,
+                     options.dry_run ? "Prints planned files without touching the destination directory."
+                                     : "Creates the project scaffold, CMake files, and IDE presets at the destination above."))
             throw std::runtime_error("Cancelled; destination unchanged");
     }
     save_project(root, config, local, true, options.dry_run, {}, {}, Json::object(), options.no_agents);

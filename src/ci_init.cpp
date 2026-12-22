@@ -65,7 +65,9 @@ void ci_init_command(const fs::path& destination, const Json& options, bool yes,
         if (non_interactive)
             throw CmintError(ErrorCode::Conflict,
                              "Workflow already exists: " + clean_out_rel + " (pass --force to overwrite)");
-        if (!confirm("Overwrite existing workflow " + clean_out_rel, false))
+        if (!confirm("Overwrite existing workflow " + clean_out_rel, false,
+                     "Replaces your existing workflow file on disk with the newly generated cmint CI configuration.",
+                     true))
             throw InputCancelled("Cancelled; workflow unchanged");
     }
 

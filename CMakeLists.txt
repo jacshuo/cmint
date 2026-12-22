@@ -13,6 +13,7 @@ if(MSVC)
 endif()
 find_package(nlohmann_json CONFIG REQUIRED)
 find_package(CLI11 CONFIG REQUIRED)
+find_package(ftxui CONFIG REQUIRED)
 add_library(cmint_core STATIC
     src/build_runner.cpp
     src/ci_init.cpp
@@ -34,6 +35,9 @@ add_library(cmint_core STATIC
     src/structure_validate.cpp
     src/toolchain.cpp
     src/tree.cpp
+    src/tui_progress.cpp
+    src/tui_prompts.cpp
+    src/tui_tree.cpp
     src/upgrade.cpp
     src/vendor_cmake.cpp
     src/vendor_copy.cpp
@@ -42,7 +46,7 @@ add_library(cmint_core STATIC
 target_include_directories(cmint_core PUBLIC include)
 target_compile_features(cmint_core PUBLIC cxx_std_20)
 set_target_properties(cmint_core PROPERTIES CXX_EXTENSIONS OFF)
-target_link_libraries(cmint_core PUBLIC nlohmann_json::nlohmann_json)
+target_link_libraries(cmint_core PUBLIC nlohmann_json::nlohmann_json ftxui::component ftxui::dom ftxui::screen)
 target_compile_definitions(cmint_core PUBLIC CMINT_VERSION="${PROJECT_VERSION}")
 if(MSVC)
     target_compile_options(cmint_core PRIVATE /W4 /permissive- /utf-8)
@@ -90,6 +94,6 @@ if(BUILD_TESTING)
     endif()
 endif()
 install(TARGETS cmint RUNTIME DESTINATION bin)
-install(FILES LICENSE third_party/CLI11-LICENSE.txt third_party/nlohmann-json-LICENSE.txt
+install(FILES LICENSE third_party/CLI11-LICENSE.txt third_party/FTXUI-LICENSE.txt third_party/nlohmann-json-LICENSE.txt
     DESTINATION share/licenses/cmint)
 install(FILES README.md README.zh-CN.md DESTINATION share/doc/cmint)

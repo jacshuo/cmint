@@ -227,13 +227,16 @@ UpgradeResult upgrade_command(const std::string& requested_version, const std::s
                              " to v" + target_version + " without --force.");
         } else if (!yes && !force) {
             if (!confirm("Downgrade cmint from v" + std::string(CMINT_VERSION) +
-                         " to v" + target_version + "?", false)) {
+                         " to v" + target_version + "?", false,
+                         "Replaces the installed cmint binary with an older release. Some newer project config fields or commands may not exist in that version.",
+                         true)) {
                 throw InputCancelled("Upgrade cancelled.");
             }
         }
     } else if (!dry_run && !yes) {
         if (!confirm("Download and install cmint v" + target_version + " into " + effective_dir +
-                     " (archive SHA-256 verified)", true)) {
+                     " (archive SHA-256 verified)", true,
+                     "Overwrites the existing cmint binary atomically after verifying the release checksum.")) {
             throw InputCancelled("Upgrade cancelled.");
         }
     }

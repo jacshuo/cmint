@@ -1,5 +1,6 @@
 #include "cmint/scaffold.hpp"
 #include "internal.hpp"
+#include "terminal.hpp"
 
 #include <algorithm>
 #include <cstdint>
@@ -229,6 +230,21 @@ std::map<std::string, std::string> compute_effective_target_digests(const fs::pa
 
 void run_build_tool(const std::vector<std::string>& arguments, const fs::path& root) {
     if (!is_json_mode()) {
+        if (terminal::use_tui()) {
+            std::string label = arguments.front();
+            if (arguments.size() >= 2 && arguments[0] == "cmake" && arguments[1] == "--build") {
+                label = "Building targets";
+            } else if (arguments.size() >= 2 && arguments[0] == "cmake") {
+                label = "Configuring CMake project";
+            } else if (arguments[0] == "ctest") {
+                label = "Running CTest suite";
+            }
+            const int code = tui::run_build_with_progress(label, arguments, root);
+            if (code != 0)
+                throw CmintError(ErrorCode::ToolFailed,
+                                 arguments.front() + " failed with exit code " + std::to_string(code));
+            return;
+        }
         std::cout << "Running:";
         for (const auto& argument : arguments) std::cout << ' ' << argument;
         std::cout << '\n' << std::flush;

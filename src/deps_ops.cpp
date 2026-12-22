@@ -1140,7 +1140,9 @@ void edit_dep_command(const fs::path& root, const std::string& port_arg, const J
                               << terminal::color(terminal::reset) << "\n  Mapping unchanged.\n";
                 }
             } else if (action == "remove-package") {
-                if (confirm("Permanently remove '" + port + "' and unlink from all targets/kits", false)) {
+                if (confirm("Permanently remove '" + port + "' and unlink from all targets/kits", false,
+                            "Removes the port from vcpkg.json and strips its link references from every target and kit. Your C++ source code is untouched.",
+                            true)) {
                     remove_dep_completely(config, port);
                     removed_package = true;
                     break;

@@ -172,6 +172,13 @@ cmint local --yes --triplet - --launcher off           # '-' clears overrides
 - `.vscode/settings.json` & `.vscode/launch.json` (auto-detected debugger for both F5 and CMake Tools debugging with `cppvsdbg`, `CodeLLDB` / `LLDB DAP`, or `GDB`, warning upfront if none is ready)
 - Project-root `compile_commands.json` + `.clangd` for accurate completion and diagnostics without manual paths.
 
+### Interactive TUI, Live Progress & Visual `cmint tree` (FTXUI)
+
+When running in an interactive terminal (Windows Terminal, macOS, Linux, VS Code), `cmint` provides an **FTXUI-powered** experience with automatic plain-text fallback for pipes, CI, `--json`, and `CMINT_PLAIN_UI=1`:
+- **Guided Wizard & Prompts**: Arrow-key menus, checkbox multi-select, live fuzzy filtering, inline validation errors with actionable `Hint:` / `Did you mean` suggestions, and consequence-aware confirmations (red-bordered warnings for destructive actions like `remove`, `eject`, or `downgrade`).
+- **Live Build Progress & Semantic Colors**: Animated spinners for CMake configure and live single-line progress bars for Ninja builds & CTest runs (collapsing cleanly on success, expanding full logs on failure).
+- **Interactive `cmint tree` Explorer**: Fullscreen collapsible module & dependency tree with **mouse click/scroll + keyboard** navigation (`↑/↓`/`j/k`, `Enter`/`Space`, `/` live filter, `f` focus closure, `e`/`c` expand/collapse all, `s` save static map), plus a live right-pane **Inspector** showing CMake physical targets/aliases, `Uses`, and `Used By` impact analysis.
+
 ## 3. Daily Incremental Build, Run, Test & Quality Loop (`build` / `run` / `test` / `format` / `lint`)
 
 ### Smart Incremental Build, Run & Configure

@@ -32,7 +32,8 @@ void apply_kit_entity(StructureContext& ctx, const std::string& action, const st
         }
         const bool templated = header_only_target ? true :
             opts.contains("template") ? opts.at("template").get<bool>() :
-            (!yes && confirm("Template kit (header only; no implementation file)", false));
+            (!yes && confirm("Template kit (header only; no implementation file)", false,
+                             "Skips generating a .cxx/.cpp file; new classes added to this kit default to header-only templates."));
         for (const auto& kname : names) {
             const auto ns = batch
                 ? t.at("namespace").get<std::string>() + "::" + identifier(kname)
@@ -282,7 +283,8 @@ void apply_class_entity(StructureContext& ctx, const std::string& action, const 
                        "typename T", yes, {}, [](const std::string& v) { (void)normalize_template_params(v); }));
             split_tpp = opts.contains("splitTemplate")
                 ? opts.at("splitTemplate").get<bool>()
-                : (!yes && confirm("Split template implementation into a separate .tpp file", false));
+                : (!yes && confirm("Split template implementation into a separate .tpp file", false,
+                                   "Places out-of-line template definitions in a sibling .tpp file #included at the end of the header."));
         } else {
             require(!opts.contains("splitTemplate") || !opts.at("splitTemplate").get<bool>(),
                     "--split-template requires a template class (--template)");

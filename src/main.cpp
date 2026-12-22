@@ -964,6 +964,8 @@ int main(int argc, char** argv) {
         ConsoleCodePageGuard() {
             SetConsoleOutputCP(CP_UTF8);
             SetConsoleCP(CP_UTF8);
+            (void)terminal::enable_vt_mode(false);
+            (void)terminal::enable_vt_mode(true);
         }
         ~ConsoleCodePageGuard() {
             if (out_cp) SetConsoleOutputCP(out_cp);
@@ -980,8 +982,13 @@ int main(int argc, char** argv) {
             emit_json_error(info.code, error.what(), info.hint);
             return 1;
         }
-        std::cerr << terminal::color(terminal::error, true) << "Error:"
+        const auto info = classify_error(error);
+        std::cerr << terminal::color(terminal::error, true) << terminal::icon_err() << " Error:"
                   << terminal::color(terminal::reset, true) << ' ' << error.what() << '\n';
+        if (!info.hint.empty()) {
+            std::cerr << terminal::color(terminal::hint, true) << ' ' << terminal::icon_hint()
+                      << " Hint: " << info.hint << terminal::color(terminal::reset, true) << '\n';
+        }
         return 1;
     }
 }

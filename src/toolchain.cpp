@@ -1,5 +1,6 @@
 #include "cmint/scaffold.hpp"
 #include "internal.hpp"
+#include "terminal.hpp"
 
 #include <algorithm>
 #include <iostream>
@@ -484,64 +485,107 @@ Json select_local(const std::vector<Toolchain>& tools, const std::string& id) {
 }
 
 void doctor(bool check_update) {
+    std::cout << terminal::color(terminal::heading) << "cmint Environment Check"
+              << terminal::color(terminal::reset) << '\n';
     std::cout << "Host: " << host_os() << " / " << host_arch() << '\n';
     std::cout << "cmint: " << CMINT_VERSION << '\n';
     if (check_update) {
         if (const auto latest = detail::query_latest_cmint_version()) {
             const int cmp = detail::compare_semver(CMINT_VERSION, *latest);
             if (cmp < 0)
-                std::cout << "Update available: " << CMINT_VERSION << " -> " << *latest
+                std::cout << terminal::color(terminal::warning) << terminal::icon_warn() << ' '
+                          << terminal::color(terminal::reset)
+                          << "Update available: " << CMINT_VERSION << " -> " << *latest
                           << " (run 'cmint upgrade')\n";
             else
-                std::cout << "Up to date (latest: " << *latest << ")\n";
+                std::cout << terminal::color(terminal::success) << terminal::icon_ok() << ' '
+                          << terminal::color(terminal::reset)
+                          << "Up to date (latest: " << *latest << ")\n";
         } else {
-            std::cout << "Update check: unavailable (network/curl unreachable)\n";
+            std::cout << terminal::color(terminal::muted) << terminal::icon_info() << ' '
+                      << terminal::color(terminal::reset)
+                      << "Update check: unavailable (network/curl unreachable)\n";
         }
     }
     for (const auto& name : {"cmake", "ninja", "git", "gdb", "lldb"}) {
         const auto program = find_program(name);
-        std::cout << name << ": " << (program.empty() ? "not on PATH" : program.string()) << '\n';
-        if (!program.empty()) {
+        const bool required = (std::string(name) == "cmake" || std::string(name) == "ninja");
+        if (program.empty()) {
+            std::cout << terminal::color(required ? terminal::error : terminal::muted)
+                      << (required ? terminal::icon_err() : terminal::icon_info()) << ' '
+                      << terminal::color(terminal::reset)
+                      << name << ": not on PATH\n";
+        } else {
+            std::cout << terminal::color(terminal::success) << terminal::icon_ok() << ' '
+                      << terminal::color(terminal::reset)
+                      << name << ": " << program.string() << '\n';
             try {
                 const auto result = run({program.string(), "--version"}, {}, {}, 10);
                 if (result.code != 0) {
-                    std::cout << "  (failed: exit " << result.code << ")\n";
+                    std::cout << "  " << terminal::color(terminal::warning)
+                              << "(failed: exit " << result.code << ")"
+                              << terminal::color(terminal::reset) << '\n';
                 } else {
-                    std::cout << "  " << trim(result.output.substr(0, result.output.find('\n'))) << '\n';
+                    std::cout << "  " << terminal::color(terminal::muted)
+                              << trim(result.output.substr(0, result.output.find('\n')))
+                              << terminal::color(terminal::reset) << '\n';
                 }
             } catch (const std::exception& err) {
-                std::cout << "  (probe failed: " << err.what() << ")\n";
+                std::cout << "  " << terminal::color(terminal::warning)
+                          << "(probe failed: " << err.what() << ")"
+                          << terminal::color(terminal::reset) << '\n';
             }
         }
     }
     const auto lldb_dap = find_verified_lldb_dap();
-    std::cout << "lldb-dap: " << (lldb_dap.empty() ? "not found" : lldb_dap) << '\n';
+    std::cout << terminal::color(lldb_dap.empty() ? terminal::muted : terminal::success)
+              << (lldb_dap.empty() ? terminal::icon_info() : terminal::icon_ok()) << ' '
+              << terminal::color(terminal::reset)
+              << "lldb-dap: " << (lldb_dap.empty() ? "not found" : lldb_dap) << '\n';
     if (!lldb_dap.empty()) {
         try {
             const auto result = run({lldb_dap, "--version"}, {}, {}, 10);
             if (result.code != 0) {
                 std::cout << "  (failed: exit " << result.code << ")\n";
             } else {
-                std::cout << "  " << trim(result.output.substr(0, result.output.find('\n'))) << '\n';
+                std::cout << "  " << terminal::color(terminal::muted)
+                          << trim(result.output.substr(0, result.output.find('\n')))
+                          << terminal::color(terminal::reset) << '\n';
             }
         } catch (const std::exception& err) {
             std::cout << "  (probe failed: " << err.what() << ")\n";
         }
     }
     const auto dbg = discover_debugger();
-    std::cout << "VS Code debugger: " << dbg.detail << '\n';
+    std::cout << terminal::color(dbg.warning.empty() ? terminal::success : terminal::warning)
+              << (dbg.warning.empty() ? terminal::icon_ok() : terminal::icon_warn()) << ' '
+              << terminal::color(terminal::reset)
+              << "VS Code debugger: " << dbg.detail << '\n';
     if (!dbg.warning.empty()) {
-        std::cout << "  Warning: " << dbg.warning << '\n';
+        std::cout << "  " << terminal::color(terminal::warning) << "Warning: " << dbg.warning
+                  << terminal::color(terminal::reset) << '\n';
     }
     const auto launcher = find_compiler_launcher();
-    std::cout << "launcher: " << (launcher.empty() ? "not on PATH (optional: ccache/sccache)" : launcher) << '\n';
+    std::cout << terminal::color(launcher.empty() ? terminal::muted : terminal::success)
+              << (launcher.empty() ? terminal::icon_info() : terminal::icon_ok()) << ' '
+              << terminal::color(terminal::reset)
+              << "launcher: " << (launcher.empty() ? "not on PATH (optional: ccache/sccache)" : launcher) << '\n';
     const auto root = environment("VCPKG_ROOT");
-    std::cout << "VCPKG_ROOT: " << (root.empty() ? "not set (optional without dependencies)" : root) << '\n'
+    std::cout << terminal::color(root.empty() ? terminal::muted : terminal::success)
+              << (root.empty() ? terminal::icon_info() : terminal::icon_ok()) << ' '
+              << terminal::color(terminal::reset)
+              << "VCPKG_ROOT: " << (root.empty() ? "not set (optional without dependencies)" : root) << '\n'
               << std::flush;
+    std::cout << '\n' << terminal::color(terminal::heading) << "Discovered Compilers"
+              << terminal::color(terminal::reset) << '\n';
     for (const auto& tool : discover_toolchains())
-        std::cout << '[' << tool.id << "] " << tool.family << " " << tool.architecture
-                  << "\n  " << tool.compiler << "\n  " << tool.version
+        std::cout << terminal::color(terminal::accent) << '[' << tool.id << ']'
+                  << terminal::color(terminal::reset) << ' ' << tool.family << ' ' << tool.architecture
+                  << "\n  " << tool.compiler
+                  << "\n  " << terminal::color(terminal::muted) << tool.version << terminal::color(terminal::reset)
                   << "\n  Ninja: " << (tool.ninja.empty() ? "missing; install Ninja" : tool.ninja) << '\n';
-    std::cout << "Compiler discovery is not a compatibility guarantee; configure/build verifies SDKs and C++ support.\n";
+    std::cout << terminal::color(terminal::muted)
+              << "Compiler discovery is not a compatibility guarantee; configure/build verifies SDKs and C++ support."
+              << terminal::color(terminal::reset) << '\n';
 }
 } // namespace cmint

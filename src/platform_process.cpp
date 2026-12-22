@@ -472,6 +472,142 @@ ProcessResult run(const std::vector<std::string>& arguments, const fs::path& cwd
 #endif
 }
 
+ProcessResult run_streaming(const std::vector<std::string>& arguments, const fs::path& cwd,
+                            const std::map<std::string, std::string>& env_overrides,
+                            const std::function<void(std::string_view)>& on_line) {
+    if (arguments.empty()) throw CmintError(ErrorCode::InternalError, "Empty process command");
+    std::string output;
+    std::string pending;
+    auto emit_chunk = [&](const char* data, std::size_t n) {
+        output.append(data, n);
+        if (!on_line) return;
+        pending.append(data, n);
+        std::size_t start = 0;
+        for (std::size_t i = 0; i < pending.size(); ++i) {
+            if (pending[i] == '\n' || pending[i] == '\r') {
+                if (i > start) {
+                    on_line(std::string_view(pending.data() + start, i - start));
+                }
+                start = i + 1;
+            }
+        }
+        if (start > 0) pending.erase(0, start);
+    };
+#ifdef _WIN32
+    SECURITY_ATTRIBUTES security{sizeof(security), nullptr, TRUE};
+    HANDLE reader = nullptr, writer = nullptr;
+    if (!CreatePipe(&reader, &writer, &security, 0))
+        throw CmintError(ErrorCode::IoError, "CreatePipe failed");
+    SetHandleInformation(reader, HANDLE_FLAG_INHERIT, 0);
+
+    HANDLE nul_in = CreateFileW(L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                &security, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    STARTUPINFOW startup{};
+    startup.cb = sizeof(startup);
+    startup.dwFlags = STARTF_USESTDHANDLES;
+    startup.hStdInput = (nul_in != INVALID_HANDLE_VALUE) ? nul_in : GetStdHandle(STD_INPUT_HANDLE);
+    startup.hStdOutput = writer;
+    startup.hStdError = writer;
+
+    std::wstring command = build_windows_command_line(arguments);
+    auto env_block = build_windows_env_block(env_overrides);
+    const DWORD creation_flags = env_block.empty() ? 0 : CREATE_UNICODE_ENVIRONMENT;
+    PROCESS_INFORMATION process{};
+    const auto directory = cwd.wstring();
+    const bool started = CreateProcessW(
+        nullptr, command.data(), nullptr, nullptr, TRUE, creation_flags,
+        env_block.empty() ? nullptr : env_block.data(),
+        cwd.empty() ? nullptr : directory.c_str(), &startup, &process);
+    const auto error = GetLastError();
+    CloseHandle(writer);
+    if (nul_in != INVALID_HANDLE_VALUE && nul_in != nullptr) CloseHandle(nul_in);
+    if (!started) {
+        CloseHandle(reader);
+        throw CmintError(ErrorCode::ToolFailed, "Cannot launch " + arguments.front() +
+                                                " (Windows error " + std::to_string(error) + ")");
+    }
+    char buffer[4096];
+    DWORD count = 0;
+    while (ReadFile(reader, buffer, sizeof(buffer), &count, nullptr) && count > 0) {
+        emit_chunk(buffer, count);
+    }
+    if (on_line && !pending.empty()) on_line(pending);
+    CloseHandle(reader);
+    WaitForSingleObject(process.hProcess, INFINITE);
+    DWORD code = 0;
+    GetExitCodeProcess(process.hProcess, &code);
+    CloseHandle(process.hThread);
+    CloseHandle(process.hProcess);
+    return {static_cast<int>(code), output};
+#else
+    std::string resolved_exec = arguments.front();
+    if (!env_overrides.empty() && resolved_exec.find('/') == std::string::npos) {
+        const auto found = find_program(resolved_exec);
+        if (!found.empty()) resolved_exec = found.string();
+    }
+    std::vector<char*> argv;
+    argv.reserve(arguments.size() + 1);
+    for (const auto& arg : arguments) argv.push_back(const_cast<char*>(arg.c_str()));
+    argv.push_back(nullptr);
+
+    std::vector<std::string> env_strings;
+    std::vector<char*> envp;
+    if (!env_overrides.empty()) {
+        env_strings = build_posix_env_strings(env_overrides);
+        envp.reserve(env_strings.size() + 1);
+        for (auto& s : env_strings) envp.push_back(s.data());
+        envp.push_back(nullptr);
+    }
+    const std::string cwd_str = cwd.empty() ? std::string() : cwd.string();
+
+    int pipes[2];
+    if (pipe(pipes) != 0) throw CmintError(ErrorCode::IoError, std::strerror(errno));
+    const auto pid = fork();
+    if (pid < 0) {
+        close(pipes[0]);
+        close(pipes[1]);
+        throw CmintError(ErrorCode::IoError, "fork failed");
+    }
+    if (pid == 0) {
+        close(pipes[0]);
+        if (pipes[1] != STDOUT_FILENO && dup2(pipes[1], STDOUT_FILENO) < 0) _exit(126);
+        if (pipes[1] != STDERR_FILENO && dup2(pipes[1], STDERR_FILENO) < 0) _exit(126);
+        if (pipes[1] != STDOUT_FILENO && pipes[1] != STDERR_FILENO) close(pipes[1]);
+        if (!cwd_str.empty() && chdir(cwd_str.c_str()) != 0) {
+            perror("chdir");
+            _exit(126);
+        }
+        if (!env_overrides.empty()) {
+            execve(resolved_exec.c_str(), argv.data(), envp.data());
+        } else {
+            execvp(argv[0], argv.data());
+        }
+        perror("exec");
+        _exit(127);
+    }
+    close(pipes[1]);
+    char buffer[4096];
+    ssize_t count;
+    while ((count = read(pipes[0], buffer, sizeof(buffer))) != 0) {
+        if (count < 0) {
+            if (errno == EINTR) continue;
+            close(pipes[0]);
+            int status = 0;
+            while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+            throw CmintError(ErrorCode::IoError, "Cannot read child process output");
+        }
+        emit_chunk(buffer, static_cast<std::size_t>(count));
+    }
+    if (on_line && !pending.empty()) on_line(pending);
+    close(pipes[0]);
+    int status = 0;
+    while (waitpid(pid, &status, 0) < 0) {
+        if (errno != EINTR) throw CmintError(ErrorCode::IoError, "waitpid failed");
+    }
+    return {WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status), output};
+#endif
+}
+
 int run_passthrough(const std::vector<std::string>& arguments, const fs::path& cwd,
                     const std::map<std::string, std::string>& env_overrides) {
     if (arguments.empty()) throw CmintError(ErrorCode::InternalError, "Empty process command");

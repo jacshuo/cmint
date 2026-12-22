@@ -419,8 +419,23 @@ void tree_command(const fs::path& input_root, const Json& options) {
 
     if (!explicit_output.empty()) {
         write_diagram_file(explicit_output, content);
-        std::cout << "Saved dependency map (" << line_count << " lines) to: "
+        std::cout << terminal::color(terminal::success) << terminal::icon_ok() << ' '
+                  << terminal::color(terminal::reset)
+                  << "Saved dependency map (" << line_count << " lines) to: "
                   << fs::absolute(explicit_output).lexically_normal().string() << '\n';
+        return;
+    }
+
+    if (terminal::use_tui() && !yes && !has_explicit_limit && focus_file_q.empty()) {
+        std::string init_focus_target;
+        std::string init_focus_kit;
+        if (!focus_kit_q.empty() && !visible_kits.empty()) {
+            init_focus_kit = focus_label.starts_with("kit: ") ? focus_label.substr(5) : "";
+        } else if (!focus_target_q.empty() && !visible_targets.empty()) {
+            init_focus_target = focus_label.starts_with("target: ") ? focus_label.substr(8) : "";
+        }
+        tui::run_interactive_tree(root, config, tree_files, init_focus_target, init_focus_kit,
+                                  default_dump_name, [&] { return content; });
         return;
     }
 

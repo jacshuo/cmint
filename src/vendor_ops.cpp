@@ -532,7 +532,8 @@ void add_vendor_command(const fs::path& root, const std::string& name_arg, const
     const bool do_copy = opts.contains("copy")
         ? opts.at("copy").get<bool>()
         : (!yes && !has_cli_spec && any_external &&
-           confirm("Copy external vendor files into third_party/" + name + "/", true));
+           confirm("Copy external vendor files into third_party/" + name + "/", true,
+                   "Vendoring copies the headers/libs into the repository so teammates and CI can build without external absolute paths."));
 
     if (opts.contains("target")) {
         for (const auto& tname : split(opts.at("target").get<std::string>(), ','))
@@ -991,13 +992,17 @@ void edit_vendor_command(const fs::path& root, const std::string& name_arg, cons
         const auto snapshot = config;
         try {
             if (action == "remove-vendor") {
-                if (!confirm("Remove vendor '" + vname + "' and unlink all targets/kits", false)) continue;
+                if (!confirm("Remove vendor '" + vname + "' and unlink all targets/kits", false,
+                             "Removes the vendor definition from .cmint/project.json and strips its link references from all targets/kits.",
+                             true)) continue;
                 const bool copied_flag = v.value("copied", false);
                 const auto safe_dir = project_path(root, "third_party/" + vname);
                 bool offer_delete = copied_flag && fs::is_directory(safe_dir) &&
                                     !vendor_dir_referenced_by_other_vendors(config, root, vname, "third_party/" + vname);
                 const bool delete_files = !dry_run && offer_delete &&
-                    confirm("Also delete copied files in third_party/" + vname + "/", false);
+                    confirm("Also delete copied files in third_party/" + vname + "/", false,
+                            "Permanently removes the directory third_party/" + vname + "/ from disk. Cannot be undone unless tracked in Git.",
+                            true);
                 remove_vendor_completely(config, vname);
                 validate_config(config);
                 save_project(root, config, local_config(root), false, dry_run);

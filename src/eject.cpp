@@ -32,7 +32,10 @@ void eject_project(const fs::path& input_root, bool yes, bool dry_run) {
     if (detail::is_redirect_path(root))
         throw CmintError(ErrorCode::IoError, "Refusing symlink/reparse point: " + root.string());
     if (!yes && !dry_run) {
-        if (!confirm("Eject this project from cmint? (.cmint/ will be removed and CMake files become user-owned)", false))
+        if (!confirm("Eject this project from cmint?", false,
+                     "Moves .cmint/cmake/ into cmake/, strips generated banners, and deletes .cmint/. "
+                     "The project becomes standalone CMake and can no longer be managed by cmint commands (unless restored via Git).",
+                     true))
             throw InputCancelled("Eject cancelled.");
     }
 
