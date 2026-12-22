@@ -30,6 +30,24 @@ struct Toolchain {
     std::string ninja;
 };
 
+struct DebuggerEnvironment {
+    std::string host;
+    std::string family;
+    bool has_codelldb{};
+    bool has_lldb_dap_ext{};
+    bool has_cpptools{};
+    bool has_vscode_extensions_dir{};
+    std::string lldb_dap_path;
+    std::string gdb_path;
+};
+
+struct DebuggerInfo {
+    std::string kind;    // "codelldb", "lldb-dap", "gdb", "cppvsdbg", or "none"
+    std::string path;    // verified binary path for "lldb-dap" / "gdb"; empty otherwise
+    std::string detail;  // human-readable summary
+    std::string warning; // non-empty actionable warning when no valid debugger is ready
+};
+
 enum class ErrorCode {
     ValidationError,
     NotFound,
@@ -67,6 +85,8 @@ int run_passthrough(const std::vector<std::string>& arguments, const fs::path& c
 fs::path find_program(const std::string& name);
 std::string find_compiler_launcher();
 std::vector<Toolchain> discover_toolchains();
+DebuggerInfo resolve_debugger(const DebuggerEnvironment& env);
+DebuggerInfo discover_debugger(const std::string& family = "");
 Json select_local(const std::vector<Toolchain>& tools, const std::string& id = "");
 void doctor(bool check_update = false);
 UpgradeResult upgrade_command(const std::string& requested_version, const std::string& install_dir,

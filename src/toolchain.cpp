@@ -33,7 +33,251 @@ std::string detect_unix_compiler_family(const std::string& hint_family, const st
     }
     return hint_family;
 }
+
+bool is_runnable_tool(const fs::path& path) {
+    if (path.empty()) return false;
+    std::error_code ec;
+    if (!fs::is_regular_file(path, ec) || ec) return false;
+    try {
+        const auto result = run({path.string(), "--version"}, {}, {}, 10);
+        return result.code == 0 && !trim(result.output).empty();
+    } catch (const std::exception&) {
+        return false;
+    }
+}
+
+std::string normalize_tool_path(const fs::path& path) {
+    std::error_code ec;
+    const auto abs = fs::absolute(path, ec);
+    if (ec) return path.lexically_normal().generic_string();
+    return abs.lexically_normal().generic_string();
+}
+
+std::string find_verified_gdb() {
+    const auto candidate = find_program("gdb");
+    if (!is_runnable_tool(candidate)) return "";
+    return normalize_tool_path(candidate);
+}
+
+std::string find_verified_lldb_dap() {
+    std::vector<fs::path> candidates;
+    if (const auto from_path = find_program("lldb-dap"); !from_path.empty()) {
+        candidates.push_back(from_path);
+    }
+    const auto os = host_os();
+    if (os == "Darwin") {
+        candidates.emplace_back("/opt/homebrew/opt/llvm/bin/lldb-dap");
+        candidates.emplace_back("/usr/local/opt/llvm/bin/lldb-dap");
+        try {
+            const auto xcrun = run({"xcrun", "-f", "lldb-dap"}, {}, {}, 5);
+            if (xcrun.code == 0) {
+                const auto resolved = trim(xcrun.output.substr(0, xcrun.output.find('\n')));
+                if (!resolved.empty()) candidates.emplace_back(resolved);
+            }
+        } catch (const std::exception&) {
+        }
+    } else if (os == "Linux") {
+        for (const auto* name : {"lldb-dap-20", "lldb-dap-19", "lldb-dap-18"}) {
+            if (const auto found = find_program(name); !found.empty()) {
+                candidates.push_back(found);
+            }
+        }
+    }
+    for (const auto& candidate : candidates) {
+        if (is_runnable_tool(candidate)) {
+            return normalize_tool_path(candidate);
+        }
+    }
+    return "";
+}
+
+std::set<std::string> collect_vscode_extensions(bool& any_dir_found) {
+    any_dir_found = false;
+    std::set<std::string> ids;
+    std::vector<fs::path> dirs;
+    const auto override_dir = environment("CMINT_VSCODE_EXTENSIONS_DIR");
+    if (!override_dir.empty()) {
+        dirs.emplace_back(override_dir);
+    } else {
+        if (const auto env_ext = environment("VSCODE_EXTENSIONS"); !env_ext.empty()) {
+            dirs.emplace_back(env_ext);
+        }
+        std::string home;
+        if (host_os() == "Windows") {
+            home = environment("USERPROFILE");
+            if (home.empty()) {
+                const auto drive = environment("HOMEDRIVE");
+                const auto path = environment("HOMEPATH");
+                if (!drive.empty() && !path.empty()) home = drive + path;
+            }
+        } else {
+            home = environment("HOME");
+        }
+        if (!home.empty()) {
+            const fs::path home_path(home);
+            dirs.push_back(home_path / ".vscode/extensions");
+            dirs.push_back(home_path / ".vscode-insiders/extensions");
+            if (host_os() != "Windows") {
+                dirs.push_back(home_path / ".vscode-server/extensions");
+            }
+        }
+    }
+
+    for (const auto& dir : dirs) {
+        std::error_code dir_ec;
+        if (!fs::is_directory(dir, dir_ec) || dir_ec) continue;
+        any_dir_found = true;
+
+        bool parsed_manifest = false;
+        const auto manifest = dir / "extensions.json";
+        std::error_code manifest_ec;
+        if (fs::is_regular_file(manifest, manifest_ec) && !manifest_ec) {
+            try {
+                const auto json = Json::parse(read_text(manifest), nullptr, false);
+                if (!json.is_discarded() && json.is_array()) {
+                    parsed_manifest = true;
+                    for (const auto& entry : json) {
+                        if (!entry.is_object()) continue;
+                        if (!entry.contains("identifier") || !entry.at("identifier").is_object()) continue;
+                        const auto& identifier = entry.at("identifier");
+                        if (!identifier.contains("id") || !identifier.at("id").is_string()) continue;
+                        fs::path ext_path;
+                        if (entry.contains("relativeLocation") && entry.at("relativeLocation").is_string()) {
+                            ext_path = dir / entry.at("relativeLocation").get<std::string>();
+                        } else if (entry.contains("location") && entry.at("location").is_object() &&
+                                   entry.at("location").contains("fsPath") &&
+                                   entry.at("location").at("fsPath").is_string()) {
+                            ext_path = entry.at("location").at("fsPath").get<std::string>();
+                        }
+                        std::error_code ext_ec;
+                        if (!ext_path.empty() && fs::is_directory(ext_path, ext_ec) && !ext_ec) {
+                            ids.insert(detail::to_lower_copy(identifier.at("id").get<std::string>()));
+                        }
+                    }
+                }
+            } catch (const std::exception&) {
+            }
+        }
+        if (parsed_manifest) continue;
+
+        std::set<std::string> obsolete;
+        const auto obsolete_file = dir / ".obsolete";
+        std::error_code obs_ec;
+        if (fs::is_regular_file(obsolete_file, obs_ec) && !obs_ec) {
+            try {
+                const auto json = Json::parse(read_text(obsolete_file), nullptr, false);
+                if (!json.is_discarded() && json.is_object()) {
+                    for (auto it = json.begin(); it != json.end(); ++it) {
+                        if (it.value().is_boolean() && it.value().get<bool>()) {
+                            obsolete.insert(it.key());
+                        }
+                    }
+                }
+            } catch (const std::exception&) {
+            }
+        }
+
+        fs::directory_iterator it(dir, fs::directory_options::skip_permission_denied, dir_ec);
+        for (; !dir_ec && it != fs::directory_iterator(); it.increment(dir_ec)) {
+            std::error_code item_ec;
+            if (!it->is_directory(item_ec) || item_ec) continue;
+            const auto name = it->path().filename().string();
+            if (name.empty() || name.front() == '.' || obsolete.contains(name)) continue;
+            const auto pkg = it->path() / "package.json";
+            std::error_code pkg_ec;
+            if (!fs::is_regular_file(pkg, pkg_ec) || pkg_ec) continue;
+            try {
+                const auto json = Json::parse(read_text(pkg), nullptr, false);
+                if (json.is_discarded() || !json.is_object()) continue;
+                if (json.contains("publisher") && json.at("publisher").is_string() &&
+                    json.contains("name") && json.at("name").is_string()) {
+                    ids.insert(detail::to_lower_copy(
+                        json.at("publisher").get<std::string>() + "." +
+                        json.at("name").get<std::string>()));
+                }
+            } catch (const std::exception&) {
+            }
+        }
+    }
+    return ids;
+}
 } // namespace
+
+DebuggerInfo resolve_debugger(const DebuggerEnvironment& env) {
+    if (env.host == "Darwin") {
+        if (env.has_codelldb) {
+            return {"codelldb", "", "CodeLLDB (vadimcn.vscode-lldb)", ""};
+        }
+        if (env.has_lldb_dap_ext && !env.lldb_dap_path.empty()) {
+            return {"lldb-dap", env.lldb_dap_path,
+                    "LLDB DAP (llvm-vs-code-extensions.lldb-dap: " + env.lldb_dap_path + ")", ""};
+        }
+        if (env.has_lldb_dap_ext && env.lldb_dap_path.empty()) {
+            return {"none", "", "none (no valid macOS VS Code debug adapter detected)",
+                    "VS Code extension 'llvm-vs-code-extensions.lldb-dap' is installed, but no working 'lldb-dap' "
+                    "binary was found. Install Xcode Command Line Tools or Homebrew LLVM, or install CodeLLDB "
+                    "('code --install-extension vadimcn.vscode-lldb'), then re-run 'cmint local --yes'."};
+        }
+        return {"none", "", "none (no valid macOS VS Code debug adapter detected)",
+                "No usable VS Code debugger was detected for macOS (checked CodeLLDB 'vadimcn.vscode-lldb' and "
+                "LLDB DAP 'llvm-vs-code-extensions.lldb-dap'; 'ms-vscode.cpptools'/'lldb-mi' is skipped because "
+                "it fails on macOS PATH entries containing spaces). Install CodeLLDB "
+                "('code --install-extension vadimcn.vscode-lldb') and re-run 'cmint local --yes'."};
+    }
+    if (env.host == "Windows") {
+        if (env.has_cpptools) {
+            return {"cppvsdbg", "", "Microsoft C/C++ Visual Studio Debugger (ms-vscode.cpptools)", ""};
+        }
+        if (env.has_codelldb) {
+            return {"codelldb", "", "CodeLLDB (vadimcn.vscode-lldb)", ""};
+        }
+        if (env.has_lldb_dap_ext && !env.lldb_dap_path.empty()) {
+            return {"lldb-dap", env.lldb_dap_path,
+                    "LLDB DAP (llvm-vs-code-extensions.lldb-dap: " + env.lldb_dap_path + ")", ""};
+        }
+        return {"none", "", "none (no valid Windows VS Code debug adapter detected)",
+                "No usable VS Code debugger was detected for Windows. Install the C/C++ extension "
+                "('code --install-extension ms-vscode.cpptools') or CodeLLDB "
+                "('code --install-extension vadimcn.vscode-lldb'), then re-run 'cmint local --yes'."};
+    }
+    if (!env.gdb_path.empty() && env.has_cpptools) {
+        return {"gdb", env.gdb_path, "GDB via ms-vscode.cpptools (" + env.gdb_path + ")", ""};
+    }
+    if (env.has_codelldb) {
+        return {"codelldb", "", "CodeLLDB (vadimcn.vscode-lldb)", ""};
+    }
+    if (env.has_lldb_dap_ext && !env.lldb_dap_path.empty()) {
+        return {"lldb-dap", env.lldb_dap_path,
+                "LLDB DAP (llvm-vs-code-extensions.lldb-dap: " + env.lldb_dap_path + ")", ""};
+    }
+    if (!env.gdb_path.empty()) {
+        if (env.has_vscode_extensions_dir) {
+            return {"gdb", env.gdb_path, "GDB (" + env.gdb_path + "; ms-vscode.cpptools not detected)",
+                    "GDB was found at " + env.gdb_path + ", but VS Code extension 'ms-vscode.cpptools' was not "
+                    "detected. Install 'ms-vscode.cpptools' or CodeLLDB ('vadimcn.vscode-lldb') before debugging "
+                    "in VS Code."};
+        }
+        return {"gdb", env.gdb_path, "GDB (" + env.gdb_path + ")", ""};
+    }
+    return {"none", "", "none (no usable Linux debugger detected)",
+            "No usable Linux debugger was detected. Install 'gdb' (with VS Code extension 'ms-vscode.cpptools') "
+            "or CodeLLDB ('code --install-extension vadimcn.vscode-lldb'), then re-run 'cmint local --yes'."};
+}
+
+DebuggerInfo discover_debugger(const std::string& family) {
+    bool any_dir_found = false;
+    const auto extensions = collect_vscode_extensions(any_dir_found);
+    DebuggerEnvironment env;
+    env.host = host_os();
+    env.family = family;
+    env.has_codelldb = extensions.contains("vadimcn.vscode-lldb");
+    env.has_lldb_dap_ext = extensions.contains("llvm-vs-code-extensions.lldb-dap");
+    env.has_cpptools = extensions.contains("ms-vscode.cpptools");
+    env.has_vscode_extensions_dir = any_dir_found;
+    env.lldb_dap_path = find_verified_lldb_dap();
+    env.gdb_path = find_verified_gdb();
+    return resolve_debugger(env);
+}
 
 std::vector<Toolchain> discover_toolchains() {
     std::vector<Toolchain> result;
@@ -226,11 +470,17 @@ Json select_local(const std::vector<Toolchain>& tools, const std::string& id) {
         env["PATH"] = fs::path(selected->ninja).parent_path().generic_string() +
             (host_os() == "Windows" ? ";" : ":") + old_path;
     }
+    const auto dbg = discover_debugger(selected->family);
+    if (!dbg.warning.empty()) {
+        record_warning(dbg.warning);
+        if (!is_json_mode()) std::cerr << "Warning: " << dbg.warning << '\n';
+    }
     return {{"host", host_os()}, {"family", selected->family},
         {"compiler", selected->compiler}, {"architecture", selected->architecture},
         {"ninja", selected->ninja}, {"environment", env},
         {"vcpkgRoot", environment("VCPKG_ROOT")}, {"triplet", ""},
-        {"buildType", "Debug"}, {"sanitizer", "none"}, {"lto", false}, {"launcher", ""}};
+        {"buildType", "Debug"}, {"sanitizer", "none"}, {"lto", false}, {"launcher", ""},
+        {"debugger", dbg.kind}, {"debuggerPath", dbg.path}};
 }
 
 void doctor(bool check_update) {
@@ -263,6 +513,25 @@ void doctor(bool check_update) {
                 std::cout << "  (probe failed: " << err.what() << ")\n";
             }
         }
+    }
+    const auto lldb_dap = find_verified_lldb_dap();
+    std::cout << "lldb-dap: " << (lldb_dap.empty() ? "not found" : lldb_dap) << '\n';
+    if (!lldb_dap.empty()) {
+        try {
+            const auto result = run({lldb_dap, "--version"}, {}, {}, 10);
+            if (result.code != 0) {
+                std::cout << "  (failed: exit " << result.code << ")\n";
+            } else {
+                std::cout << "  " << trim(result.output.substr(0, result.output.find('\n'))) << '\n';
+            }
+        } catch (const std::exception& err) {
+            std::cout << "  (probe failed: " << err.what() << ")\n";
+        }
+    }
+    const auto dbg = discover_debugger();
+    std::cout << "VS Code debugger: " << dbg.detail << '\n';
+    if (!dbg.warning.empty()) {
+        std::cout << "  Warning: " << dbg.warning << '\n';
     }
     const auto launcher = find_compiler_launcher();
     std::cout << "launcher: " << (launcher.empty() ? "not on PATH (optional: ccache/sccache)" : launcher) << '\n';

@@ -149,6 +149,169 @@ void exercise(const fs::path& root) {
           settings.at("C_Cpp.default.compileCommands") == settings.at("cmake.copyCompileCommands") &&
           !settings.contains("clangd.arguments"),
           "Editors must share the database copied from the active preset");
+    const auto win_dbg_cfg = settings.at("cmake.debugConfig");
+    check(win_dbg_cfg.at("type") == "cppvsdbg", "Windows cmake.debugConfig must use cppvsdbg");
+    for (const auto* forbidden : {"program", "cwd", "args", "request", "preLaunchTask"}) {
+        check(!win_dbg_cfg.contains(forbidden), std::string("cmake.debugConfig must not set ") + forbidden);
+    }
+    const auto win_launch = Json::parse(local_files.at(".vscode/launch.json"), nullptr, true, true);
+    check(win_launch.at("configurations").at(0).at("type") == "cppvsdbg",
+          "Windows launch.json must match cmake.debugConfig");
+
+    // Debugger resolution matrix across platforms.
+    {
+        DebuggerEnvironment env;
+        env.host = "Darwin";
+        env.family = "clang";
+        env.has_codelldb = true;
+        env.has_lldb_dap_ext = true;
+        env.lldb_dap_path = "/usr/bin/lldb-dap";
+        env.has_cpptools = true;
+        auto info = resolve_debugger(env);
+        check(info.kind == "codelldb" && info.path.empty() && info.warning.empty(),
+              "Darwin must prefer CodeLLDB when installed");
+
+        env.has_codelldb = false;
+        info = resolve_debugger(env);
+        check(info.kind == "lldb-dap" && info.path == "/usr/bin/lldb-dap" && info.warning.empty(),
+              "Darwin must fall back to verified lldb-dap when CodeLLDB is absent");
+
+        env.lldb_dap_path.clear();
+        info = resolve_debugger(env);
+        check(info.kind == "none" && !info.warning.empty() &&
+              info.warning.find("lldb-dap") != std::string::npos,
+              "Darwin must warn when lldb-dap extension lacks a working binary");
+
+        env.has_lldb_dap_ext = false;
+        info = resolve_debugger(env);
+        check(info.kind == "none" && !info.warning.empty() &&
+              info.warning.find("vadimcn.vscode-lldb") != std::string::npos,
+              "Darwin with cpptools only must warn instead of selecting lldb-mi");
+
+        env = {};
+        env.host = "Linux";
+        env.family = "gcc";
+        env.gdb_path = "/usr/bin/gdb";
+        env.has_cpptools = true;
+        info = resolve_debugger(env);
+        check(info.kind == "gdb" && info.path == "/usr/bin/gdb" && info.warning.empty(),
+              "Linux must prefer gdb when cpptools is installed");
+
+        env.gdb_path.clear();
+        env.has_cpptools = false;
+        env.has_codelldb = true;
+        info = resolve_debugger(env);
+        check(info.kind == "codelldb" && info.warning.empty(),
+              "Linux must fall back to CodeLLDB when gdb is missing");
+
+        env.has_codelldb = false;
+        env.gdb_path = "/usr/bin/gdb";
+        env.has_vscode_extensions_dir = true;
+        info = resolve_debugger(env);
+        check(info.kind == "gdb" && !info.warning.empty() &&
+              info.warning.find("ms-vscode.cpptools") != std::string::npos,
+              "Linux with gdb but no cpptools must warn when VS Code extensions dir exists");
+
+        env.gdb_path.clear();
+        info = resolve_debugger(env);
+        check(info.kind == "none" && !info.warning.empty(),
+              "Linux without gdb or LLDB adapter must warn");
+
+        env = {};
+        env.host = "Windows";
+        env.family = "msvc";
+        env.has_cpptools = true;
+        info = resolve_debugger(env);
+        check(info.kind == "cppvsdbg" && info.warning.empty(),
+              "Windows must prefer cppvsdbg when cpptools is installed");
+
+        env.has_cpptools = false;
+        env.has_codelldb = true;
+        info = resolve_debugger(env);
+        check(info.kind == "codelldb" && info.warning.empty(),
+              "Windows must fall back to CodeLLDB when cpptools is absent");
+
+        env.has_codelldb = false;
+        info = resolve_debugger(env);
+        check(info.kind == "none" && !info.warning.empty(),
+              "Windows without any debug adapter must warn");
+    }
+
+    // render_local() debugger generation for Darwin (codelldb, lldb-dap, none), Linux (gdb), and invalid.
+    {
+        auto contains_rec = [](const Json& ext, const std::string& id) {
+            const auto& recs = ext.at("recommendations");
+            return std::find(recs.begin(), recs.end(), id) != recs.end();
+        };
+        auto check_no_target_fields = [](const Json& cfg, const std::string& ctx) {
+            for (const auto* forbidden : {"program", "cwd", "args", "request", "preLaunchTask"}) {
+                check(!cfg.contains(forbidden), ctx + " must not set " + forbidden);
+            }
+        };
+
+        Json darwin_local{{"host", "Darwin"}, {"family", "clang"}, {"compiler", "/usr/bin/clang++"},
+            {"architecture", "arm64"}, {"ninja", "/usr/bin/ninja"}, {"environment", Json::object()},
+            {"vcpkgRoot", ""}, {"triplet", ""}, {"buildType", "Debug"}, {"sanitizer", "none"}, {"lto", false},
+            {"debugger", "codelldb"}, {"debuggerPath", ""}};
+        auto files = render_local(config, darwin_local);
+        auto st = Json::parse(files.at(".vscode/settings.json"), nullptr, true, true);
+        auto ln = Json::parse(files.at(".vscode/launch.json"), nullptr, true, true);
+        auto ex = Json::parse(files.at(".vscode/extensions.json"), nullptr, true, true);
+        check(st.at("cmake.debugConfig").at("type") == "lldb" &&
+              st.at("cmake.debugConfig").at("env").at("ASAN_OPTIONS") == "detect_leaks=0",
+              "Darwin CodeLLDB cmake.debugConfig mismatch");
+        check_no_target_fields(st.at("cmake.debugConfig"), "Darwin CodeLLDB cmake.debugConfig");
+        check(ln.at("configurations").at(0).at("type") == "lldb" &&
+              ln.at("configurations").at(0).at("env").at("ASAN_OPTIONS") == "detect_leaks=0" &&
+              contains_rec(ex, "vadimcn.vscode-lldb"),
+              "Darwin CodeLLDB launch/extensions mismatch");
+
+        darwin_local["debugger"] = "lldb-dap";
+        darwin_local["debuggerPath"] = "/Applications/Xcode.app/Contents/Developer/usr/bin/lldb-dap";
+        files = render_local(config, darwin_local);
+        st = Json::parse(files.at(".vscode/settings.json"), nullptr, true, true);
+        ln = Json::parse(files.at(".vscode/launch.json"), nullptr, true, true);
+        ex = Json::parse(files.at(".vscode/extensions.json"), nullptr, true, true);
+        check(st.at("cmake.debugConfig").at("type") == "lldb-dap" &&
+              st.at("cmake.debugConfig").at("debugAdapterExecutable") == darwin_local["debuggerPath"] &&
+              st.at("cmake.debugConfig").at("env").at("ASAN_OPTIONS") == "detect_leaks=0" &&
+              st.at("lldb-dap.executable-path") == darwin_local["debuggerPath"],
+              "Darwin lldb-dap settings mismatch");
+        check_no_target_fields(st.at("cmake.debugConfig"), "Darwin lldb-dap cmake.debugConfig");
+        check(ln.at("configurations").at(0).at("type") == "lldb-dap" &&
+              ln.at("configurations").at(0).at("debugAdapterExecutable") == darwin_local["debuggerPath"] &&
+              contains_rec(ex, "llvm-vs-code-extensions.lldb-dap"),
+              "Darwin lldb-dap launch/extensions mismatch");
+
+        darwin_local["debugger"] = "none";
+        darwin_local["debuggerPath"] = "";
+        files = render_local(config, darwin_local);
+        st = Json::parse(files.at(".vscode/settings.json"), nullptr, true, true);
+        check(st.at("cmake.debugConfig").at("type") == "lldb",
+              "Darwin debugger=none must still default cmake.debugConfig to lldb, not cppdbg");
+
+        darwin_local["debugger"] = "bogus-debugger";
+        rejects([&] { render_local(config, darwin_local); }, "Unsupported debugger kind");
+
+        Json linux_local{{"host", "Linux"}, {"family", "gcc"}, {"compiler", "/usr/bin/g++"},
+            {"architecture", "x64"}, {"ninja", "/usr/bin/ninja"}, {"environment", Json::object()},
+            {"vcpkgRoot", ""}, {"triplet", ""}, {"buildType", "Debug"}, {"sanitizer", "none"}, {"lto", false},
+            {"debugger", "gdb"}, {"debuggerPath", "/usr/bin/gdb"}};
+        files = render_local(config, linux_local);
+        st = Json::parse(files.at(".vscode/settings.json"), nullptr, true, true);
+        ln = Json::parse(files.at(".vscode/launch.json"), nullptr, true, true);
+        check(st.at("cmake.debugConfig").at("type") == "cppdbg" &&
+              st.at("cmake.debugConfig").at("MIMode") == "gdb" &&
+              st.at("cmake.debugConfig").at("miDebuggerPath") == "/usr/bin/gdb" &&
+              st.at("cmake.debugConfig").at("environment").at(0).at("name") == "ASAN_OPTIONS" &&
+              st.at("cmake.debugConfig").at("environment").at(0).at("value") == "detect_leaks=0" &&
+              st.at("cmake.debugConfig").at("setupCommands").at(0).at("text") == "-enable-pretty-printing",
+              "Linux gdb cmake.debugConfig mismatch");
+        check_no_target_fields(st.at("cmake.debugConfig"), "Linux gdb cmake.debugConfig");
+        check(ln.at("configurations").at(0).at("type") == "cppdbg" &&
+              ln.at("configurations").at(0).at("miDebuggerPath") == "/usr/bin/gdb",
+              "Linux gdb launch.json mismatch");
+    }
     local["sanitizer"] = "thread";
     rejects([&] { render_local(config, local); }, "Windows sanitizer");
     local["sanitizer"] = "none";

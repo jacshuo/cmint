@@ -304,7 +304,7 @@ work standalone).
 
 Open the folder in VS Code, install the recommended extensions, and select the `local`
 CMake preset (run `cmint local --yes` if local files were skipped after cloning).
-F5 launches `cppvsdbg` on Windows, `CodeLLDB` on macOS, and `GDB` on Linux.
+Both F5 and CMake Tools debugging auto-detect your local debugger and launch `cppvsdbg` on Windows, `CodeLLDB` / `LLDB DAP` on macOS, or `GDB` on Linux (with upfront warnings if none is ready).
 `cmint configure`, `cmint build`, `cmint test`, and VS Code tasks keep root
 `compile_commands.json` synchronized for `.clangd` and IntelliSense. If using plain CMake
 directly, run `cmint sync` after configuring.

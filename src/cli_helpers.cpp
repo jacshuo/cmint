@@ -277,7 +277,9 @@ Json edit_local(Json old, const LocalOptions& options) {
     const bool interactive = !options.yes && !options.toolchain && !options.vcpkg_root &&
         !options.triplet && !options.build_type && !options.sanitizer && !options.lto && !options.launcher;
     Json local = old;
+    bool refreshed_toolchain = false;
     if (interactive || options.toolchain || local.empty()) {
+        refreshed_toolchain = true;
         const auto tools = discover_toolchains();
         if (tools.empty())
             throw CmintError(ErrorCode::ToolFailed, "No compiler detected; install a compiler and retry local");
@@ -298,6 +300,15 @@ Json edit_local(Json old, const LocalOptions& options) {
         } else local = select_local(tools);
         for (const auto& key : {"vcpkgRoot", "triplet", "buildType", "sanitizer", "lto", "launcher"})
             if (old.contains(key)) local[key] = old.at(key);
+    }
+    if (!refreshed_toolchain) {
+        const auto dbg = discover_debugger(local.value("family", ""));
+        local["debugger"] = dbg.kind;
+        local["debuggerPath"] = dbg.path;
+        if (!dbg.warning.empty()) {
+            record_warning(dbg.warning);
+            if (!is_json_mode()) std::cerr << "Warning: " << dbg.warning << '\n';
+        }
     }
     const auto apply = [&](const char* key, const std::optional<std::string>& value) {
         if (value) local[key] = *value == "-" ? "" : *value;

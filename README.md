@@ -169,7 +169,7 @@ cmint local --yes --triplet - --launcher off           # '-' clears overrides
 
 `cmint local`, `configure`, `build`, and `test` automatically maintain:
 - `CMakeUserPresets.json` (`local` preset for VS Code CMake Tools; presets clearly distinguish sanitizer modes like `macOS | Clang | Debug [ASan + UBSan]`)
-- `.vscode/settings.json` & `.vscode/launch.json` (one-click F5 debugging with `cppvsdbg`, `CodeLLDB`, or `GDB`)
+- `.vscode/settings.json` & `.vscode/launch.json` (auto-detected debugger for both F5 and CMake Tools debugging with `cppvsdbg`, `CodeLLDB` / `LLDB DAP`, or `GDB`, warning upfront if none is ready)
 - Project-root `compile_commands.json` + `.clangd` for accurate completion and diagnostics without manual paths.
 
 ## 3. Daily Incremental Build, Run, Test & Quality Loop (`build` / `run` / `test` / `format` / `lint`)

@@ -169,7 +169,7 @@ cmint local --yes --triplet - --launcher off           # 传 '-' 清除覆盖项
 
 `cmint local`、`configure`、`build` 与 `test` 会自动维护：
 - `CMakeUserPresets.json`（VS Code CMake Tools 直接选用 `local` 预设，且预设名清晰标注 Sanitizer 状态，例如 `macOS | Clang | Debug [ASan + UBSan]`）
-- `.vscode/settings.json` 与 `.vscode/launch.json`（按 F5 直接启动 `cppvsdbg` / `CodeLLDB` / `GDB` 调试）
+- `.vscode/settings.json` 与 `.vscode/launch.json`（自动检测本地可用调试器并同时配置 F5 与 CMake Tools 调试：`cppvsdbg` / `CodeLLDB` / `LLDB DAP` / `GDB`，未检测到可用调试器时提前告警）
 - 项目根目录 `compile_commands.json` + `.clangd`（打开即享精准补全与跳转，无需手配路径）。
 
 ## 3. 日常增量编译、运行、测试与代码质量闭环（`build` / `run` / `test` / `format` / `lint`）
