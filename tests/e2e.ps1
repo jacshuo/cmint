@@ -938,6 +938,39 @@ int main(int, char** argv) {
         $env:CMINT_BASE_URL = $prevBase; $env:CMINT_VERSION = $prevVer; $env:CMINT_INSTALL_DIR = $prevDir; $env:CMINT_NO_MODIFY_PATH = $prevNoPath
     }
 
+    # Config upgrade (`cmint refresh`): dry-run, legacy migration, custom preservation, and --force reset.
+    $legacyTidy = @'
+Checks: >-
+  -*,
+  clang-analyzer-*,
+  bugprone-*,
+  -bugprone-exception-escape,
+  performance-*,
+  portability-*,
+  modernize-use-nullptr,
+  modernize-use-override,
+  modernize-use-equals-default,
+  readability-braces-around-statements
+WarningsAsErrors: ''
+HeaderFilterRegex: '.*'
+FormatStyle: file
+CheckOptions:
+  readability-braces-around-statements.ShortStatementLines: '0'
+'@ + "`n"
+    $tidyPath = Join-Path $project '.clang-tidy'
+    Write-Fixture $tidyPath $legacyTidy
+    $null = Invoke-Check @('refresh', $project, '--dry-run', '--json')
+    Assert ([IO.File]::ReadAllText($tidyPath) -notmatch 'bugprone-easily-swappable-parameters') 'refresh --dry-run modified .clang-tidy'
+    $null = Invoke-Check @('refresh', $project)
+    Assert ([IO.File]::ReadAllText($tidyPath) -match '-bugprone-easily-swappable-parameters') 'refresh did not migrate legacy .clang-tidy'
+    [IO.File]::AppendAllText($tidyPath, "# custom e2e lint note`n")
+    $refKeep = Invoke-Check @('refresh', '-C', $project, '--json')
+    Assert ([IO.File]::ReadAllText($tidyPath) -match '# custom e2e lint note') 'refresh overwrote custom .clang-tidy'
+    Assert ($refKeep.Out -match '"keptCustomConfigs"[^\]]*\.clang-tidy') "refresh --json missed keptCustomConfigs: $($refKeep.Out)"
+    $null = Invoke-Check @('refresh', '-C', $project, '--force', '--yes', '--json')
+    $tidyForce = [IO.File]::ReadAllText($tidyPath)
+    Assert ($tidyForce -notmatch '# custom e2e lint note' -and $tidyForce -match '-bugprone-easily-swappable-parameters') 'refresh --force did not reset .clang-tidy'
+
     Write-Fixture $sampleMain $savedSampleMain
     $null = Invoke-Check @('edit', 'target', 'sample', '-C', $project, '--pch', '-', '--unity-build', 'false', '--compile-options', '-', '--assets', '-', '--yes')
     $null = Invoke-Check @('edit', 'target', 'engine', '-C', $project, '--exceptions', 'true', '--rtti', 'true', '--yes')

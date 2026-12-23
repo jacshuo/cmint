@@ -355,6 +355,9 @@ public:
 };
 
 Files render_seed_docs(const Json& config);
+bool is_tool_config_seed(std::string_view name);
+bool is_legacy_tool_config_seed(std::string_view name, std::string_view existing);
+std::string normalize_newlines_lf(std::string_view text);
 
 fs::path current_executable_path();
 std::string expand_user_path(const std::string& raw);

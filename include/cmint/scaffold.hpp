@@ -198,7 +198,8 @@ struct BuildOptions {
 void save_project(const fs::path& root, const Json& config, const Json& local,
                   bool creating, bool dry_run, const FileChanges& source_changes = {},
                   const FileChanges& expected_sources = {}, const Json& expected_config = Json::object(),
-                  bool skip_agents_seed = false);
+                  bool skip_agents_seed = false, bool force_tool_configs = false);
+void refresh_project(const fs::path& root, bool force, bool yes, bool dry_run);
 void sync_compile_commands(const fs::path& root);
 void build_lifecycle(const fs::path& root, const BuildOptions& options);
 void configure_project(const fs::path& root, bool build, bool test, const std::string& test_name = "");

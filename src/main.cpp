@@ -864,6 +864,25 @@ int dispatch(int argc, char** argv) {
         status_command(status_directory, status_sync, status_yes, status_dry_run, status_json);
     });
 
+    std::string refresh_directory{"."};
+    bool refresh_force{}, refresh_yes{}, refresh_dry_run{}, refresh_json{};
+    auto& refresh_cmd = *command("refresh", "Upgrade project configs and managed files to the latest cmint defaults", "Project commands");
+    auto* refresh_pos = directory(refresh_cmd, refresh_directory);
+    auto* refresh_opt = refresh_cmd.add_option("-C", refresh_directory, "Project directory (default: current or parent)")->type_name("PATH");
+    refresh_cmd.add_flag("--force", refresh_force,
+                         "Overwrite customized or missing tool configs (.clang-tidy, .clang-format, .clangd) with cmint defaults");
+    refresh_cmd.add_flag("--yes", refresh_yes, "Skip confirmation prompts when overwriting customized configs");
+    dry_run(refresh_cmd, refresh_dry_run);
+    refresh_cmd.add_flag("--json", refresh_json, "Print structured JSON summary (for scripts/agents)");
+    refresh_cmd.footer("Examples:\n  cmint refresh\n  cmint refresh --dry-run\n  cmint refresh --force --yes");
+    refresh_cmd.callback([&] {
+        run_json_write("refresh", refresh_dry_run, refresh_json, [&] {
+            if (refresh_pos->count() > 0 && refresh_opt->count() > 0)
+                throw CmintError(ErrorCode::ValidationError, "Specify project directory only once");
+            refresh_project(refresh_directory, refresh_force, refresh_yes, refresh_dry_run);
+        });
+    });
+
     std::string clean_directory{"."};
     bool clean_all{}, clean_dry_run{}, clean_json{};
     auto& clean_cmd = *command("clean", "Remove generated build artifacts", "Toolchain and build");

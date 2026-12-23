@@ -953,5 +953,55 @@ if(NOT WIN32)
     endif()
 endif()
 
+# Config upgrade command: `cmint refresh` (legacy migration, dry-run, custom preservation, --force).
+set(legacy_tidy "Checks: >-\n  -*,\n  clang-analyzer-*,\n  bugprone-*,\n  -bugprone-exception-escape,\n  performance-*,\n  portability-*,\n  modernize-use-nullptr,\n  modernize-use-override,\n  modernize-use-equals-default,\n  readability-braces-around-statements\nWarningsAsErrors: ''\nHeaderFilterRegex: '.*'\nFormatStyle: file\nCheckOptions:\n  readability-braces-around-statements.ShortStatementLines: '0'\n")
+set(legacy_fmt "# C++ style: LLVM with four-space indentation.\nBasedOnStyle: LLVM\nLanguage: Cpp\nStandard: Latest\nIndentWidth: 4\nTabWidth: 4\nUseTab: Never\nColumnLimit: 100\nBreakBeforeBraces: Attach\nNamespaceIndentation: None\nAccessModifierOffset: -4\nPointerAlignment: Left\nReferenceAlignment: Pointer\nDerivePointerAlignment: false\nAllowShortFunctionsOnASingleLine: Empty\nAllowShortIfStatementsOnASingleLine: Never\nAllowShortLoopsOnASingleLine: false\nAllowShortBlocksOnASingleLine: Never\nBinPackArguments: false\nBinPackParameters: false\nSortIncludes: CaseSensitive\nIncludeBlocks: Regroup\nIncludeCategories:\n  - Regex: '^\"'\n    Priority: 1\n  - Regex: '^<'\n    Priority: 2\nSpaceBeforeParens: ControlStatements\nSpacesInAngles: Never\nFixNamespaceComments: true\nReflowComments: true\n")
+file(WRITE "${trailing_project}/.clang-tidy" "${legacy_tidy}")
+file(WRITE "${trailing_project}/.clang-format" "${legacy_fmt}")
+run_cli(success refresh --dry-run --json -C "${trailing_project}")
+string(JSON ref_ok GET "${cli_output}" ok)
+string(JSON ref_cmd GET "${cli_output}" command)
+string(JSON ref_dry GET "${cli_output}" dryRun)
+if(NOT ref_ok OR NOT ref_cmd STREQUAL "refresh" OR NOT ref_dry OR
+   NOT cli_output MATCHES "\\.clang-tidy" OR NOT cli_output MATCHES "\\.clang-format")
+    message(FATAL_ERROR "refresh --dry-run --json returned unexpected payload:\n${cli_output}")
+endif()
+file(READ "${trailing_project}/.clang-tidy" tidy_after_dry)
+if(tidy_after_dry MATCHES "bugprone-easily-swappable-parameters")
+    message(FATAL_ERROR "refresh --dry-run modified .clang-tidy on disk")
+endif()
+
+run_cli(success refresh -C "${trailing_project}" --json)
+file(READ "${trailing_project}/.clang-tidy" tidy_after_refresh)
+file(READ "${trailing_project}/.clang-format" fmt_after_refresh)
+if(NOT tidy_after_refresh MATCHES "-bugprone-easily-swappable-parameters" OR
+   NOT fmt_after_refresh MATCHES "Priority: 3")
+    message(FATAL_ERROR "refresh did not upgrade legacy .clang-tidy/.clang-format:\n${tidy_after_refresh}\n${fmt_after_refresh}")
+endif()
+
+file(APPEND "${trailing_project}/.clang-tidy" "# custom lint comment\n")
+run_cli(success refresh "${trailing_project}" --json)
+file(READ "${trailing_project}/.clang-tidy" tidy_custom)
+if(NOT tidy_custom MATCHES "# custom lint comment" OR
+   NOT cli_output MATCHES "\"keptCustomConfigs\"" OR NOT cli_output MATCHES "\\.clang-tidy")
+    message(FATAL_ERROR "refresh did not preserve customized .clang-tidy:\n${cli_output}\n${tidy_custom}")
+endif()
+
+interact("Cancelled" "n\n" refresh --force -C "${trailing_project}")
+file(READ "${trailing_project}/.clang-tidy" tidy_after_cancel)
+if(NOT tidy_after_cancel MATCHES "# custom lint comment")
+    message(FATAL_ERROR "Declining refresh --force overwrote customized .clang-tidy")
+endif()
+
+run_cli(success refresh --force --yes -C "${trailing_project}" --json)
+file(READ "${trailing_project}/.clang-tidy" tidy_after_force)
+if(tidy_after_force MATCHES "# custom lint comment" OR
+   NOT tidy_after_force MATCHES "-bugprone-easily-swappable-parameters" OR
+   NOT cli_output MATCHES "\"overwrittenConfigs\"")
+    message(FATAL_ERROR "refresh --force --yes did not reset customized .clang-tidy:\n${cli_output}\n${tidy_after_force}")
+endif()
+
+run_cli("Specify project directory only once" refresh "${trailing_project}" -C "${trailing_project}")
+
 file(REMOVE_RECURSE "${trailing_project}" "${deps_project}" "${vendor_project}" "${vendor_fixture}" "${lib_only}")
 file(REMOVE_RECURSE "${project}")

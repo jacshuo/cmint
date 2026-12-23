@@ -2029,6 +2029,97 @@ void style_a_includes_and_clangd(const fs::path& root) {
     const auto vendors_cmake = render_vendors(vendor_cfg);
     check(vendors_cmake.find("EXCLUDE_FROM_ALL SYSTEM)") != std::string::npos,
           "CMAKE vendor add_subdirectory must be marked SYSTEM:\n" + vendors_cmake);
+
+    // 4. Default .clang-tidy disables bugprone-easily-swappable-parameters and refresh_project migrates legacy configs.
+    const auto tidy_path = root / ".clang-tidy";
+    const auto fmt_path = root / ".clang-format";
+    const auto clangd_path = root / ".clangd";
+    const auto default_tidy = read_text(tidy_path);
+    const auto default_fmt = read_text(fmt_path);
+    const auto default_clangd = read_text(clangd_path);
+    check(default_tidy.find("-bugprone-easily-swappable-parameters") != std::string::npos,
+          "Default .clang-tidy must disable bugprone-easily-swappable-parameters:\n" + default_tidy);
+
+    const std::string legacy_tidy_lf =
+        "Checks: >-\n  -*,\n  clang-analyzer-*,\n  bugprone-*,\n"
+        "  -bugprone-exception-escape,\n  performance-*,\n"
+        "  portability-*,\n  modernize-use-nullptr,\n  modernize-use-override,\n"
+        "  modernize-use-equals-default,\n  readability-braces-around-statements\n"
+        "WarningsAsErrors: ''\nHeaderFilterRegex: '.*'\nFormatStyle: file\n"
+        "CheckOptions:\n  readability-braces-around-statements.ShortStatementLines: '0'\n";
+    const std::string legacy_tidy_crlf = [&] {
+        std::string out;
+        for (char ch : legacy_tidy_lf) {
+            if (ch == '\n') out += '\r';
+            out += ch;
+        }
+        return out;
+    }();
+    const std::string legacy_fmt_crlf =
+        "# C++ style: LLVM with four-space indentation.\r\n"
+        "BasedOnStyle: LLVM\r\nLanguage: Cpp\r\nStandard: Latest\r\n"
+        "IndentWidth: 4\r\nTabWidth: 4\r\nUseTab: Never\r\nColumnLimit: 100\r\n"
+        "BreakBeforeBraces: Attach\r\nNamespaceIndentation: None\r\nAccessModifierOffset: -4\r\n"
+        "PointerAlignment: Left\r\nReferenceAlignment: Pointer\r\nDerivePointerAlignment: false\r\n"
+        "AllowShortFunctionsOnASingleLine: Empty\r\nAllowShortIfStatementsOnASingleLine: Never\r\n"
+        "AllowShortLoopsOnASingleLine: false\r\nAllowShortBlocksOnASingleLine: Never\r\n"
+        "BinPackArguments: false\r\nBinPackParameters: false\r\n"
+        "SortIncludes: CaseSensitive\r\nIncludeBlocks: Regroup\r\n"
+        "IncludeCategories:\r\n  - Regex: '^\"'\r\n    Priority: 1\r\n"
+        "  - Regex: '^<'\r\n    Priority: 2\r\n"
+        "SpaceBeforeParens: ControlStatements\r\nSpacesInAngles: Never\r\n"
+        "FixNamespaceComments: true\r\nReflowComments: true\r\n";
+
+    // Dry-run leaves legacy files intact; normal refresh migrates LF legacy configs too.
+    write(tidy_path, legacy_tidy_lf);
+    write(fmt_path, legacy_fmt_crlf);
+    write(clangd_path, "CompileFlags:\n  CompilationDatabase: .\n");
+    refresh_project(root, false, false, true);
+    check(read_text(tidy_path) == legacy_tidy_lf &&
+              read_text(fmt_path) == legacy_fmt_crlf,
+          "refresh_project dry-run must not modify legacy tool configs");
+
+    refresh_project(root, false, false, false);
+    check(read_text(tidy_path) == default_tidy &&
+              read_text(fmt_path) == default_fmt &&
+              read_text(clangd_path) == default_clangd,
+          "refresh_project must upgrade unmodified legacy .clang-tidy, .clang-format, and .clangd");
+
+    // CRLF legacy .clang-tidy also migrates automatically.
+    write(tidy_path, legacy_tidy_crlf);
+    refresh_project(root, false, false, false);
+    check(read_text(tidy_path) == default_tidy,
+          "refresh_project must upgrade unmodified CRLF legacy .clang-tidy");
+
+    // Customized configs, missing configs, docs, User.cmake, and sources behave safely.
+    const std::string custom_tidy = legacy_tidy_lf + "# custom user rule\n";
+    const std::string custom_readme = "# Custom README\n";
+    const std::string custom_agents = "# Custom AGENTS\n";
+    const std::string custom_user_cmake = "# Custom User.cmake\n";
+    const auto app_main_path = root / "apps/stylea/src/main.cxx";
+    const auto custom_main = app_main + "\n// user edit\n";
+    write(tidy_path, custom_tidy);
+    write(root / "README.md", custom_readme);
+    write(root / "AGENTS.md", custom_agents);
+    write(root / "cmake/User.cmake", custom_user_cmake);
+    write(app_main_path, custom_main);
+    fs::remove(fmt_path);
+
+    refresh_project(root, false, false, false);
+    check(read_text(tidy_path) == custom_tidy,
+          "refresh_project without --force must preserve customized .clang-tidy");
+    check(!fs::exists(fmt_path),
+          "refresh_project without --force must not restore deleted .clang-format");
+
+    refresh_project(root, true, true, false);
+    check(read_text(tidy_path) == default_tidy &&
+              read_text(fmt_path) == default_fmt,
+          "refresh_project --force --yes must reset customized .clang-tidy and restore missing .clang-format");
+    check(read_text(root / "README.md") == custom_readme &&
+              read_text(root / "AGENTS.md") == custom_agents &&
+              read_text(root / "cmake/User.cmake") == custom_user_cmake &&
+              read_text(app_main_path) == custom_main,
+          "refresh_project --force must never overwrite README.md, AGENTS.md, cmake/User.cmake, or user sources");
 }
 }
 

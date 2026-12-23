@@ -285,7 +285,7 @@ cmint tree --json
 |---|---|---|
 | `src/`、`include/`、`apps/`、`libraries/`、`tests/`、`third_party/` 源码 | **用户所有** | 正常编码；改名/删除建议用 `edit`/`remove` 或用 `status --sync` 对齐 |
 | `cmake/User.cmake` | **用户所有** | 顶层 `CMakeLists.txt` 末尾自动引入的自定义扩展点，永不覆盖 |
-| `.clang-format`、`.clang-tidy`、`.clangd`、`README.md`、`AGENTS.md` | **用户所有** | 仅首次创建时生成种子，后续修改永久保留 |
+| `.clang-format`、`.clang-tidy`、`.clangd`、`README.md`、`AGENTS.md` | **用户所有** | 仅首次创建时生成种子；`cmint refresh` 可安全升级未修改的旧版工具配置（`--force` 可强制重置） |
 | `CMakeLists.txt`、`CMakePresets.json`、`vcpkg.json`、`.cmint/cmake/**`、`.cmint/README.md` | **工具托管** | 命令执行时自动刷新；误手改会在下次命令覆盖并提示 `Warning` |
 | `.cmint/project.json`、`.cmint/state.json` | **提交 Git** | 团队共享结构数据库 |
 | `.cmint/local.json`、`.cmint/local-state.json`、`CMakeUserPresets.json`、`compile_commands.json`、`build/` | **Git 忽略** | 本机工具链配置与增量构建状态缓存 |
@@ -348,6 +348,7 @@ cmint baseline                     # 锁定当前本机 vcpkg HEAD 为团队 bui
 cmint ci init --platforms ubuntu,macos,windows --format-check --install-check --yes
 
 cmint clean [--all]                # 清理 build/ 与 compile_commands.json（--all 同时清理 vcpkg_installed/）
+cmint refresh [--dry-run] [--force --yes]  # 一键升级托管文件与未修改的旧版工具配置（.clang-tidy/.clang-format/.clangd）
 cmint install [--prefix ./sdk-out] # 增量编译并安装产物与 Config.cmake（默认 dist/<project>）
 cmint eject --dry-run              # 预览脱离计划
 cmint eject --yes                  # 将 .cmint/cmake/ 迁回 cmake/ 并删除 .cmint/，转为纯标准 CMake
@@ -436,6 +437,7 @@ cmint format --check && cmint lint && cmint test
 | | `cmint set <字段> <值>` | 精确修改单个共享配置（`header-guard` 支持 `--migrate`） |
 | | `cmint ci init` | 一键生成跨平台 GitHub Actions CI 工作流（向导或纯 CLI） |
 | | `cmint status [--sync]` | 检查并同步磁盘新增/缺失文件与配置状态 |
+| | `cmint refresh [--dry-run] [--force]` | 一键升级托管文件与未修改的旧版工具配置（`.clang-tidy`/`.clang-format`/`.clangd`） |
 | | `cmint eject [--dry-run] [--yes]` | 一键脱离为 100% 独立标准 CMake 工程并删除 `.cmint/` |
 | **vcpkg 包依赖（`deps`）** | `cmint deps list` | ASCII vcpkg 依赖图展示（`--filter`/`--target`/`--kit`/`--json`） |
 | | `cmint deps add [端口]` | 关联 target/kit 与 visibility，保存后自动安装构建 |

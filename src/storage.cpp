@@ -354,7 +354,7 @@ void record_json_extra(const std::string& key, const Json& value) {
 void save_project(const fs::path& destination, const Json& input, const Json& local,
                   bool creating, bool dry_run, const FileChanges& source_changes,
                   const FileChanges& expected_sources, const Json& expected_config,
-                  bool skip_agents_seed) {
+                  bool skip_agents_seed, bool force_tool_configs) {
     auto config = input;
     initialize_structure(config);
     validate_config(config);
@@ -477,14 +477,17 @@ void save_project(const fs::path& destination, const Json& input, const Json& lo
         }
         if (!seeded.contains(name) && !fs::exists(path) && !source_changes.contains(name)) {
             next.emplace(name, content);
-        } else if (name == ".clangd" && fs::is_regular_file(path)) {
-            const auto existing = read_text(path);
-            // Only migrate unmodified legacy seeds; custom editor settings are user-owned.
-            if (existing == "CompileFlags:\n  CompilationDatabase: build/local\n" ||
-                existing == "CompileFlags:\r\n  CompilationDatabase: build/local\r\n" ||
-                existing == "CompileFlags:\n  CompilationDatabase: .\n" ||
-                existing == "CompileFlags:\r\n  CompilationDatabase: .\r\n")
+        } else if (detail::is_tool_config_seed(name)) {
+            if (force_tool_configs) {
+                if (fs::exists(path) && !fs::is_regular_file(path))
+                    throw CmintError(ErrorCode::IoError, "Managed path is not a regular file: " + name);
                 next.emplace(name, content);
+            } else if (fs::is_regular_file(path)) {
+                const auto existing = read_text(path);
+                // Only migrate unmodified legacy seeds; custom editor/lint settings are user-owned.
+                if (detail::is_legacy_tool_config_seed(name, existing))
+                    next.emplace(name, content);
+            }
         }
         seeded.insert(name);
     }
@@ -617,6 +620,80 @@ void save_project(const fs::path& destination, const Json& input, const Json& lo
         const std::string msg = "Manually changed/missing managed files were overwritten or regenerated.";
         record_warning(msg);
         if (!is_json_mode()) std::cerr << "Warning: " << msg << '\n';
+    }
+}
+
+void refresh_project(const fs::path& destination, bool force, bool yes, bool dry_run) {
+    const auto root = resolve_project_root(destination);
+    const auto config = project_config(root);
+    const auto local = local_config(root);
+    const auto state_path = project_path(root, ".cmint/state.json");
+    const auto seeded = read_json(state_path).value("seeded", std::set<std::string>{});
+    const auto seeds = render_seeds(config);
+
+    std::vector<std::string> migrated_configs;
+    std::vector<std::string> overwritten_configs;
+    std::vector<std::string> kept_custom_configs;
+    std::vector<std::string> missing_configs;
+    std::vector<std::string> customized_to_overwrite;
+
+    for (const auto& name : {std::string(".clang-tidy"), std::string(".clang-format"), std::string(".clangd")}) {
+        const auto path = project_path(root, name);
+        const auto latest_lf = detail::normalize_newlines_lf(seeds.at(name));
+        if (!fs::exists(path)) {
+            if (!seeded.contains(name)) {
+                migrated_configs.push_back(name);
+            } else if (force) {
+                overwritten_configs.push_back(name);
+            } else {
+                missing_configs.push_back(name);
+            }
+            continue;
+        }
+        if (!fs::is_regular_file(path)) {
+            if (force)
+                throw CmintError(ErrorCode::IoError, "Managed path is not a regular file: " + name);
+            continue;
+        }
+        const auto existing = read_text(path);
+        if (detail::normalize_newlines_lf(existing) == latest_lf) continue;
+        if (detail::is_legacy_tool_config_seed(name, existing)) {
+            migrated_configs.push_back(name);
+        } else if (force) {
+            customized_to_overwrite.push_back(name);
+            overwritten_configs.push_back(name);
+        } else {
+            kept_custom_configs.push_back(name);
+        }
+    }
+
+    if (force && !customized_to_overwrite.empty() && !dry_run && !yes) {
+        if (!confirm("Overwrite customized tool config(s) (" + detail::join_csv(customized_to_overwrite) +
+                         ") with cmint defaults",
+                     false,
+                     "Replaces your manual edits in those config files with the latest cmint templates.",
+                     true)) {
+            throw InputCancelled("Cancelled; project unchanged");
+        }
+    }
+
+    save_project(root, config, local, false, dry_run, {}, {}, config, false, force);
+
+    record_json_extra("migratedConfigs", migrated_configs);
+    record_json_extra("overwrittenConfigs", overwritten_configs);
+    record_json_extra("keptCustomConfigs", kept_custom_configs);
+    if (!missing_configs.empty()) {
+        record_json_extra("missingConfigs", missing_configs);
+    }
+    for (const auto& name : kept_custom_configs) {
+        const std::string msg = "Kept customized " + name + " (pass --force to reset to cmint defaults).";
+        record_warning(msg);
+        if (!is_json_mode()) std::cout << (dry_run ? "[dry-run] " : "") << "Note: " << msg << '\n';
+    }
+    for (const auto& name : missing_configs) {
+        const std::string msg = "Skipped missing " + name + " (pass --force to restore cmint default).";
+        record_warning(msg);
+        if (!is_json_mode()) std::cout << (dry_run ? "[dry-run] " : "") << "Note: " << msg << '\n';
     }
 }
 } // namespace cmint

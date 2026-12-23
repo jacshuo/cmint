@@ -1229,6 +1229,31 @@ else
     assert_true 1 "install.sh rejected bad SHA-256"
 fi
 
+# Config upgrade (`cmint refresh`): dry-run, legacy migration, custom preservation, and --force reset.
+LEGACY_TIDY=$'Checks: >-\n  -*,\n  clang-analyzer-*,\n  bugprone-*,\n  -bugprone-exception-escape,\n  performance-*,\n  portability-*,\n  modernize-use-nullptr,\n  modernize-use-override,\n  modernize-use-equals-default,\n  readability-braces-around-statements\nWarningsAsErrors: \'\'\nHeaderFilterRegex: \'.*\'\nFormatStyle: file\nCheckOptions:\n  readability-braces-around-statements.ShortStatementLines: \'0\'\n'
+write_fixture "$PROJECT/.clang-tidy" "$LEGACY_TIDY"
+invoke_check -- refresh "$PROJECT" --dry-run --json
+if grep -q "bugprone-easily-swappable-parameters" "$PROJECT/.clang-tidy"; then
+    assert_true 0 "refresh --dry-run modified .clang-tidy"
+else
+    assert_true 1 "refresh --dry-run preserved legacy .clang-tidy"
+fi
+invoke_check -- refresh "$PROJECT"
+grep -q -- "-bugprone-easily-swappable-parameters" "$PROJECT/.clang-tidy" \
+    && assert_true 1 "refresh migrated legacy .clang-tidy" || assert_true 0 "refresh did not migrate legacy .clang-tidy"
+printf '# custom e2e lint note\n' >> "$PROJECT/.clang-tidy"
+invoke_check -- refresh -C "$PROJECT" --json
+grep -q "# custom e2e lint note" "$PROJECT/.clang-tidy" \
+    && assert_true 1 "refresh preserved custom .clang-tidy" || assert_true 0 "refresh overwrote custom .clang-tidy"
+assert_true "$(regex_match "$LAST_OUT" '"keptCustomConfigs"[^]]*\.clang-tidy')" "refresh --json missed keptCustomConfigs: $LAST_OUT"
+invoke_check -- refresh -C "$PROJECT" --force --yes --json
+if grep -q "# custom e2e lint note" "$PROJECT/.clang-tidy"; then
+    assert_true 0 "refresh --force kept custom line"
+else
+    grep -q -- "-bugprone-easily-swappable-parameters" "$PROJECT/.clang-tidy" \
+        && assert_true 1 "refresh --force reset .clang-tidy" || assert_true 0 "refresh --force missing default check"
+fi
+
 # Clean up temporary assets/vendor/options on main project and verify clean build.
 write_fixture "$PROJECT/apps/sample/src/main.cpp" "$SAVED_SAMPLE_MAIN"
 invoke_check -- edit target sample -C "$PROJECT" --pch - --unity-build false --compile-options - --assets - --yes

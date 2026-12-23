@@ -285,7 +285,7 @@ cmint tree --json
 |---|---|---|
 | Business sources (`src/`, `include/`, `apps/`, `libraries/`, `tests/`, `third_party/`) | **User-owned** | Edit freely; use `edit`/`remove` or `status --sync` to keep metadata synced |
 | `cmake/User.cmake` | **User-owned** | Included at end of root `CMakeLists.txt`; never overwritten |
-| `.clang-format`, `.clang-tidy`, `.clangd`, `README.md`, `AGENTS.md` | **User-owned** | Seeded on `new`; never overwritten |
+| `.clang-format`, `.clang-tidy`, `.clangd`, `README.md`, `AGENTS.md` | **User-owned** | Seeded on `new`; `cmint refresh` upgrades unmodified legacy tool configs (`--force` resets) |
 | `CMakeLists.txt`, `CMakePresets.json`, `vcpkg.json`, `.cmint/cmake/**`, `.cmint/README.md` | **Tool-managed** | Auto-regenerated; manual edits overwrite on next command with a warning |
 | `.cmint/project.json`, `.cmint/state.json` | **Commit to Git** | Team metadata database |
 | `.cmint/local.json`, `.cmint/local-state.json`, `CMakeUserPresets.json`, `compile_commands.json`, `build/` | **Git-ignored** | Machine-local toolchain & incremental build cache |
@@ -348,6 +348,7 @@ cmint baseline                     # Pin local vcpkg HEAD into vcpkg.json builti
 cmint ci init --platforms ubuntu,macos,windows --format-check --install-check --yes
 
 cmint clean [--all]                # Remove build/ + compile_commands.json (--all also cleans vcpkg_installed/)
+cmint refresh [--dry-run] [--force --yes]  # Upgrade managed files and unmodified tool configs to latest defaults
 cmint install [--prefix ./sdk-out] # Incremental build & install to dist/<project> or custom prefix (exports Config.cmake)
 cmint eject --dry-run              # Preview detaching into a standalone CMake project
 cmint eject --yes                  # Relocate .cmint/cmake/ -> cmake/, remove .cmint/, keep 100% standard CMake
@@ -436,6 +437,7 @@ cmint format --check && cmint lint && cmint test
 | | `cmint set <key> <value>` | Update one shared setting (`header-guard --migrate` supported) |
 | | `cmint ci init` | Generate GitHub Actions cross-platform CI workflow (wizard or CLI) |
 | | `cmint status [--sync]` | Detect & sync disk source drift, missing files, unlinked deps |
+| | `cmint refresh [--dry-run] [--force]` | Upgrade managed files & unmodified tool configs (`.clang-tidy`, `.clang-format`, `.clangd`) |
 | | `cmint eject [--dry-run] [--yes]` | Detach into a 100% standalone CMake project and remove `.cmint/` |
 | **vcpkg Dependencies (`deps`)** | `cmint deps list` | UML ASCII vcpkg dependency graph (`--filter`/`--target`/`--kit`/`--json`) |
 | | `cmint deps add [port]` | Add port with target/kit & visibility, auto-install & build |

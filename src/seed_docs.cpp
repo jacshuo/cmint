@@ -2,8 +2,57 @@
 #include "internal.hpp"
 
 #include <string>
+#include <string_view>
 
 namespace cmint::detail {
+
+std::string normalize_newlines_lf(std::string_view text) {
+    std::string out;
+    out.reserve(text.size());
+    for (std::size_t i = 0; i < text.size(); ++i) {
+        if (text[i] == '\r' && i + 1 < text.size() && text[i + 1] == '\n') continue;
+        out.push_back(text[i]);
+    }
+    return out;
+}
+
+bool is_tool_config_seed(std::string_view name) {
+    return name == ".clang-tidy" || name == ".clang-format" || name == ".clangd";
+}
+
+bool is_legacy_tool_config_seed(std::string_view name, std::string_view existing) {
+    const auto normalized = normalize_newlines_lf(existing);
+    if (name == ".clangd") {
+        return normalized == "CompileFlags:\n  CompilationDatabase: build/local\n" ||
+               normalized == "CompileFlags:\n  CompilationDatabase: .\n";
+    }
+    if (name == ".clang-tidy") {
+        return normalized ==
+               "Checks: >-\n  -*,\n  clang-analyzer-*,\n  bugprone-*,\n"
+               "  -bugprone-exception-escape,\n  performance-*,\n"
+               "  portability-*,\n  modernize-use-nullptr,\n  modernize-use-override,\n"
+               "  modernize-use-equals-default,\n  readability-braces-around-statements\n"
+               "WarningsAsErrors: ''\nHeaderFilterRegex: '.*'\nFormatStyle: file\n"
+               "CheckOptions:\n  readability-braces-around-statements.ShortStatementLines: '0'\n";
+    }
+    if (name == ".clang-format") {
+        return normalized ==
+               "# C++ style: LLVM with four-space indentation.\n"
+               "BasedOnStyle: LLVM\nLanguage: Cpp\nStandard: Latest\n"
+               "IndentWidth: 4\nTabWidth: 4\nUseTab: Never\nColumnLimit: 100\n"
+               "BreakBeforeBraces: Attach\nNamespaceIndentation: None\nAccessModifierOffset: -4\n"
+               "PointerAlignment: Left\nReferenceAlignment: Pointer\nDerivePointerAlignment: false\n"
+               "AllowShortFunctionsOnASingleLine: Empty\nAllowShortIfStatementsOnASingleLine: Never\n"
+               "AllowShortLoopsOnASingleLine: false\nAllowShortBlocksOnASingleLine: Never\n"
+               "BinPackArguments: false\nBinPackParameters: false\n"
+               "SortIncludes: CaseSensitive\nIncludeBlocks: Regroup\n"
+               "IncludeCategories:\n  - Regex: '^\"'\n    Priority: 1\n"
+               "  - Regex: '^<'\n    Priority: 2\n"
+               "SpaceBeforeParens: ControlStatements\nSpacesInAngles: Never\n"
+               "FixNamespaceComments: true\nReflowComments: true\n";
+    }
+    return false;
+}
 
 Files render_seed_docs(const Json& c) {
     const auto name = c.at("name").get<std::string>();
@@ -77,7 +126,8 @@ Files render_seed_docs(const Json& c) {
             "SpaceBeforeParens: ControlStatements\nSpacesInAngles: Never\n"
             "FixNamespaceComments: true\nReflowComments: true\n"},
         {".clang-tidy", "Checks: >-\n  -*,\n  clang-analyzer-*,\n  bugprone-*,\n"
-            "  -bugprone-exception-escape,\n  performance-*,\n"
+            "  -bugprone-exception-escape,\n  -bugprone-easily-swappable-parameters,\n"
+            "  performance-*,\n"
             "  portability-*,\n  modernize-use-nullptr,\n  modernize-use-override,\n"
             "  modernize-use-equals-default,\n  readability-braces-around-statements\n"
             "WarningsAsErrors: ''\nHeaderFilterRegex: '.*'\nFormatStyle: file\n"
@@ -119,6 +169,7 @@ Files render_seed_docs(const Json& c) {
             "## Build, Test & Sync\n"
             "- Incremental build/test/run: `cmint build` (`-t <target>`, `--all`, `--fresh`), `cmint test [--name <test> --yes]`, `cmint run [target] [-- <args...>]`.\n"
             "- After creating, moving, or deleting `.h*`/`.c*`/`.tpp`/`.inl`/`.ipp` files directly on disk, run `cmint status --sync --yes --json`.\n"
+            "- Upgrade managed files and unmodified tool configs (`.clang-tidy`, `.clang-format`, `.clangd`) after upgrading `cmint`: `cmint refresh --json` (pass `--force --yes` to reset customized tool configs).\n"
             "- Never run `cmint eject` unless the user explicitly asks to detach from `cmint`.\n"},
         {"README.md", "# " + name + "\n\n"
             "C++ project managed by **cmint** (standard CMake + Ninja + optional vcpkg).\n\n"
@@ -137,6 +188,7 @@ Files render_seed_docs(const Json& c) {
             "```sh\n"
             "cmint status                # Check for untracked/missing files, missing local setup, or unlinked deps\n"
             "cmint status --sync         # Register manually added files and prune deleted entries\n"
+            "cmint refresh               # Upgrade managed files and unmodified tool configs to latest cmint defaults\n"
             "cmint clean                 # Remove build/ and compile_commands.json (--all also cleans vcpkg_installed/)\n"
             "cmint install               # Incrementally build and install artifacts to dist/" + name + " (or --prefix <dir>)\n"
             "cmint ci init               # Generate GitHub Actions cross-platform CI workflow\n"
@@ -313,7 +365,9 @@ Commit `.cmint/project.json`, `.cmint/state.json`, `.cmint/README.md`, and
 metadata files; manual edits to managed build files are overwritten on the next update.
 
 User-owned files (never overwritten by cmint): business source files, `README.md`, `AGENTS.md`,
-`cmake/User.cmake`, `.clang-format`, `.clang-tidy`, and `.clangd`.
+`cmake/User.cmake`, `.clang-format`, `.clang-tidy`, and `.clangd`. Run `cmint refresh` after
+upgrading `cmint` to regenerate managed files and migrate unmodified legacy tool configs
+(pass `--force` to reset customized or missing `.clang-format`, `.clang-tidy`, `.clangd`).
 Machine-local files (`CMakeUserPresets.json`, `compile_commands.json`, `.cmint/local.json`,
 `.cmint/local-state.json`, `.vscode/`) remain Git-ignored.
 
