@@ -1270,6 +1270,79 @@ invoke_check -- undo --list -C "$PROJECT"
 invoke_check -- undo --list --json -C "$PROJECT"
 assert_true "$(regex_match "$LAST_OUT" '"maxEntries":\s*10')" "undo --list --json missing maxEntries: 10"
 invoke_check -- redo --list --json -C "$PROJECT"
+if python3 -c 'import pty, fcntl, termios' >/dev/null 2>&1; then
+    if python3 - "$CLI" "$PROJECT" <<'PY'
+import fcntl, os, pty, select, struct, subprocess, sys, termios, time
+
+cli, project = sys.argv[1], sys.argv[2]
+master, slave = pty.openpty()
+fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 30, 120, 0, 0))
+env = dict(os.environ)
+env["TERM"] = "xterm-256color"
+env.pop("NO_COLOR", None)
+env.pop("CMINT_PLAIN_UI", None)
+proc = subprocess.Popen(
+    [cli, "undo", "--list", "-C", project],
+    stdin=slave, stdout=slave, stderr=slave, close_fds=True, env=env
+)
+os.close(slave)
+
+def drain(duration, stop_on_data=False):
+    deadline = time.monotonic() + duration
+    saw_data = False
+    while time.monotonic() < deadline:
+        remaining = max(0.0, min(0.02, deadline - time.monotonic()))
+        ready, _, _ = select.select([master], [], [], remaining)
+        if ready:
+            try:
+                chunk = os.read(master, 4096)
+                if not chunk:
+                    break
+                saw_data = True
+                if stop_on_data:
+                    return True
+            except OSError:
+                break
+        if proc.poll() is not None:
+            break
+    return saw_data
+
+try:
+    drain(2.0, stop_on_data=True)
+    for key in (b"j", b"k", b"\t", b"m", b"q"):
+        drain(0.1)
+        if proc.poll() is not None:
+            break
+        os.write(master, key)
+    deadline = time.monotonic() + 5.0
+    next_q = time.monotonic() + 0.5
+    while proc.poll() is None and time.monotonic() < deadline:
+        drain(0.05)
+        if proc.poll() is None and time.monotonic() >= next_q:
+            try:
+                os.write(master, b"q")
+            except OSError:
+                break
+            next_q = time.monotonic() + 0.5
+    if proc.poll() is None:
+        proc.kill()
+        proc.wait()
+        os.close(master)
+        sys.exit(124)
+    rc = proc.returncode
+finally:
+    try:
+        os.close(master)
+    except OSError:
+        pass
+sys.exit(0 if rc == 0 else (rc if rc > 0 else 128 - rc))
+PY
+    then
+        assert_true 1 "interactive undo --list exits cleanly in PTY"
+    else
+        assert_true 0 "interactive undo --list failed or crashed in PTY"
+    fi
+fi
 invoke_check -- vendor add undo_hdr --type INTERFACE --include "$VENDOR_FIXTURES/hdr_sdk/include" --copy --target sample -C "$PROJECT" --yes
 [[ -d "$PROJECT/third_party/undo_hdr" ]] && assert_true 1 "vendor add --copy created third_party/undo_hdr" || assert_true 0 "vendor add --copy missing files"
 invoke_check -- undo -C "$PROJECT"

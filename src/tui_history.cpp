@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <deque>
 #include <iostream>
 #include <sstream>
 #include <string>
@@ -224,7 +225,7 @@ void run_interactive_history(const fs::path& root) {
         int row_index{};
         Box box;
     };
-    std::vector<RowBox> rendered_rows;
+    std::deque<RowBox> rendered_rows;
     Box inspector_pane_box;
 
     auto rebuild_rows = [&](bool focus_next_undo = false) {
@@ -610,10 +611,12 @@ void run_interactive_history(const fs::path& root) {
             if (m.button == Mouse::Left && m.motion == Mouse::Pressed) {
                 for (const auto& rb : rendered_rows) {
                     if (rb.box.Contain(m.x, m.y)) {
-                        search_focused = false;
-                        selected_row = rb.row_index;
-                        selected_file_idx = 0;
-                        inspector_scroll = 0;
+                        if (rb.row_index >= 0 && rb.row_index < static_cast<int>(rows.size())) {
+                            search_focused = false;
+                            selected_row = rb.row_index;
+                            selected_file_idx = 0;
+                            inspector_scroll = 0;
+                        }
                         return true;
                     }
                 }
