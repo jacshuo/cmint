@@ -362,7 +362,10 @@ void build_lifecycle(const fs::path& input_root, const BuildOptions& options) {
                              "Set a valid vcpkg root: cmint local <directory> --vcpkg-root <path>");
     }
 
-    save_project(root, config, local, false, false);
+    {
+        detail::ScopedHistorySuppress suppress_build_history;
+        save_project(root, config, local, false, false);
+    }
 
     const auto build_dir = checked_build_path(root, "build/local");
     const auto configure_stamp_path = build_dir / ".cmint-configure-stamp.json";

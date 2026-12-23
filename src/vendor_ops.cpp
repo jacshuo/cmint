@@ -790,10 +790,20 @@ void add_vendor_command(const fs::path& root, const std::string& name_arg, const
                     ErrorCode::Conflict);
         }
         try {
+            std::optional<detail::ScopedHistoryBatch> batch;
+            if (!dry_run) batch.emplace(root, "vendor add", "");
             for (const auto& task : copy_plan) {
                 copy_into_project(root, task.src, task.dst_rel, task.expect_regular_file, dry_run);
             }
             save_project(root, config, local_config(root), false, dry_run);
+            if (batch) {
+                std::vector<detail::HistoryFileDelta> extra;
+                std::vector<std::string> skipped;
+                detail::collect_tree_file_snapshots(root, "third_party/" + name, false, extra, skipped);
+                batch->add_deltas(extra);
+                batch->add_skipped_external(skipped);
+                batch->commit();
+            }
         } catch (...) {
             if (!dry_run && !base_existed) {
                 std::error_code ec;
@@ -1005,11 +1015,20 @@ void edit_vendor_command(const fs::path& root, const std::string& name_arg, cons
                             true);
                 remove_vendor_completely(config, vname);
                 validate_config(config);
-                save_project(root, config, local_config(root), false, dry_run);
                 if (delete_files) {
+                    detail::ScopedHistoryBatch batch(root, "vendor remove", "");
+                    std::vector<detail::HistoryFileDelta> extra;
+                    std::vector<std::string> skipped;
+                    detail::collect_tree_file_snapshots(root, "third_party/" + vname, true, extra, skipped);
+                    batch.add_deltas(extra);
+                    batch.add_skipped_external(skipped);
+                    save_project(root, config, local_config(root), false, dry_run);
                     record_changed_file("third_party/" + vname + "/");
                     fs::remove_all(safe_dir);
                     std::cout << "remove third_party/" << vname << "/\n";
+                    batch.commit();
+                } else {
+                    save_project(root, config, local_config(root), false, dry_run);
                 }
                 return;
             }
@@ -1218,16 +1237,29 @@ void remove_vendor_command(const fs::path& root, const std::string& name_arg, co
 
     for (const auto& vname : vnames) remove_vendor_completely(config, vname);
     validate_config(config);
-    save_project(root, config, local_config(root), false, dry_run);
-    if (delete_files) {
+    if (delete_files && !dry_run && !copied_dirs.empty()) {
+        detail::ScopedHistoryBatch batch(root, "vendor remove", "");
+        std::vector<detail::HistoryFileDelta> extra;
+        std::vector<std::string> skipped;
+        for (const auto& vname : copied_dirs) {
+            detail::collect_tree_file_snapshots(root, "third_party/" + vname, true, extra, skipped);
+        }
+        batch.add_deltas(extra);
+        batch.add_skipped_external(skipped);
+        save_project(root, config, local_config(root), false, dry_run);
         for (const auto& vname : copied_dirs) {
             const fs::path copied_dir = project_path(root, "third_party/" + vname);
             record_changed_file("third_party/" + vname + "/");
-            if (dry_run) {
+            fs::remove_all(copied_dir);
+            std::cout << "remove third_party/" << vname << "/\n";
+        }
+        batch.commit();
+    } else {
+        save_project(root, config, local_config(root), false, dry_run);
+        if (delete_files) {
+            for (const auto& vname : copied_dirs) {
+                record_changed_file("third_party/" + vname + "/");
                 std::cout << "[dry-run] remove third_party/" << vname << "/\n";
-            } else {
-                fs::remove_all(copied_dir);
-                std::cout << "remove third_party/" << vname << "/\n";
             }
         }
     }

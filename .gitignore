@@ -6,6 +6,7 @@
 /compile_commands.json
 /.vs/
 /.cache/
+/.serena/
 *.user
 *-depmap.txt
 .DS_Store

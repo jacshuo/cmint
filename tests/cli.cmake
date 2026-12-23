@@ -150,10 +150,15 @@ if(NOT set_ok OR NOT set_cmd STREQUAL "set")
     message(FATAL_ERROR "Unexpected set --json result:\n${cli_output}")
 endif()
 
+run_cli(success eject --help)
+if(NOT cli_output MATCHES "irreversible" OR NOT cli_output MATCHES "cmint undo")
+    message(FATAL_ERROR "eject --help must warn that eject is irreversible and has no undo:\n${cli_output}")
+endif()
 run_cli(success eject -C "${json_project}" --dry-run --json)
 string(JSON eject_dry GET "${cli_output}" dryRun)
-if(NOT eject_dry OR NOT EXISTS "${json_project}/.cmint/state.json")
-    message(FATAL_ERROR "eject --dry-run modified project or returned wrong dryRun:\n${cli_output}")
+if(NOT eject_dry OR NOT EXISTS "${json_project}/.cmint/state.json" OR
+   NOT cli_output MATCHES "\"warnings\"" OR NOT cli_output MATCHES "cmint undo")
+    message(FATAL_ERROR "eject --dry-run modified project, returned wrong dryRun, or missed irreversibility warning:\n${cli_output}")
 endif()
 
 run_cli(success eject -C "${json_project}" --yes --json)
@@ -1002,6 +1007,75 @@ if(tidy_after_force MATCHES "# custom lint comment" OR
 endif()
 
 run_cli("Specify project directory only once" refresh "${trailing_project}" -C "${trailing_project}")
+
+# Undo / Redo audit trail CLI tests (plain list, JSON list, conflict guard, --force, --steps, ci init).
+set(undo_project "${CMAKE_CURRENT_BINARY_DIR}/cli-undo-${token}")
+run_cli(success new "${undo_project}" --name undodemo --yes --no-local)
+file(READ "${undo_project}/.gitignore" undo_gi)
+if(NOT undo_gi MATCHES "/\\.cmint/history/" OR NOT undo_gi MATCHES "/\\.serena/")
+    message(FATAL_ERROR "New project .gitignore missing /.cmint/history/ or /.serena/:\n${undo_gi}")
+endif()
+
+execute_process(COMMAND "${CLI}" undo -C "${undo_project}" --json
+    RESULT_VARIABLE empty_undo_status OUTPUT_VARIABLE empty_undo_out ERROR_VARIABLE empty_undo_err)
+if(empty_undo_status EQUAL 0 OR NOT empty_undo_out MATCHES "\"code\": \"NOT_FOUND\"")
+    message(FATAL_ERROR "undo on empty history must fail with NOT_FOUND:\n${empty_undo_out}${empty_undo_err}")
+endif()
+
+run_cli(success add class HistItem -C "${undo_project}" --target core --yes)
+run_cli(success set version 2.3.4 -C "${undo_project}")
+run_cli(success ci init -C "${undo_project}" --platforms ubuntu --yes)
+
+run_cli(success undo --list -C "${undo_project}")
+if(NOT cli_output MATCHES "HEAD" OR NOT cli_output MATCHES "ci init" OR NOT cli_output MATCHES "HistItem" AND NOT cli_output MATCHES "add class")
+    message(FATAL_ERROR "undo --list plain output missing expected timeline entries:\n${cli_output}")
+endif()
+
+run_cli(success undo --list --json -C "${undo_project}")
+string(JSON hist_max GET "${cli_output}" maxEntries)
+string(JSON hist_undo_avail GET "${cli_output}" undoAvailable)
+string(JSON hist_redo_avail GET "${cli_output}" redoAvailable)
+if(NOT hist_max EQUAL 10 OR NOT hist_undo_avail EQUAL 3 OR NOT hist_redo_avail EQUAL 0)
+    message(FATAL_ERROR "undo --list --json returned unexpected counts:\n${cli_output}")
+endif()
+
+# Conflict check + --force on ci init.
+file(APPEND "${undo_project}/.github/workflows/ci.yml" "# local edit\n")
+execute_process(COMMAND "${CLI}" undo -C "${undo_project}" --json
+    RESULT_VARIABLE conflict_status OUTPUT_VARIABLE conflict_out ERROR_VARIABLE conflict_err)
+if(conflict_status EQUAL 0 OR NOT conflict_out MATCHES "\"code\": \"CONFLICT\"")
+    message(FATAL_ERROR "undo over dirty file without --force must fail with CONFLICT:\n${conflict_out}${conflict_err}")
+endif()
+run_cli(success undo --dry-run --force -C "${undo_project}" --json)
+if(NOT EXISTS "${undo_project}/.github/workflows/ci.yml")
+    message(FATAL_ERROR "undo --dry-run modified disk")
+endif()
+run_cli(success undo --force -C "${undo_project}" --json)
+if(EXISTS "${undo_project}/.github/workflows/ci.yml")
+    message(FATAL_ERROR "undo --force did not remove ci.yml")
+endif()
+run_cli(success redo -C "${undo_project}" --json)
+if(NOT EXISTS "${undo_project}/.github/workflows/ci.yml")
+    message(FATAL_ERROR "redo did not restore ci.yml")
+endif()
+
+# Multi-step undo / redo.
+run_cli(success undo --steps 2 -C "${undo_project}" --json)
+file(READ "${undo_project}/.cmint/project.json" undo_meta)
+string(JSON undo_ver GET "${undo_meta}" version)
+if(NOT undo_ver STREQUAL "0.1.0" OR EXISTS "${undo_project}/.github/workflows/ci.yml")
+    message(FATAL_ERROR "undo --steps 2 did not revert version and ci init:\n${undo_meta}")
+endif()
+run_cli(success redo --steps 2 -C "${undo_project}" --json)
+file(READ "${undo_project}/.cmint/project.json" redo_meta)
+string(JSON redo_ver GET "${redo_meta}" version)
+if(NOT redo_ver STREQUAL "2.3.4" OR NOT EXISTS "${undo_project}/.github/workflows/ci.yml")
+    message(FATAL_ERROR "redo --steps 2 did not reapply version and ci init:\n${redo_meta}")
+endif()
+
+run_cli("Specify project directory only once" undo "${undo_project}" -C "${undo_project}")
+run_cli("Specify project directory only once" redo "${undo_project}" -C "${undo_project}")
+file(REMOVE_RECURSE "${undo_project}")
 
 file(REMOVE_RECURSE "${trailing_project}" "${deps_project}" "${vendor_project}" "${vendor_fixture}" "${lib_only}")
 file(REMOVE_RECURSE "${project}")

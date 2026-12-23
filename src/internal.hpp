@@ -4,9 +4,12 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cstdint>
+#include <optional>
 #include <set>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace cmint::detail {
@@ -357,7 +360,74 @@ public:
 Files render_seed_docs(const Json& config);
 bool is_tool_config_seed(std::string_view name);
 bool is_legacy_tool_config_seed(std::string_view name, std::string_view existing);
+bool is_legacy_gitignore_seed(std::string_view existing);
 std::string normalize_newlines_lf(std::string_view text);
+
+inline constexpr std::size_t kMaxHistoryEntries = 10;
+inline constexpr std::uint64_t kMaxHistoryExternalBytes = 64ULL * 1024ULL * 1024ULL;
+
+struct HistoryFileDelta {
+    std::string path;
+    std::optional<std::string> before_bytes;
+    std::optional<std::string> after_bytes;
+};
+
+void set_history_invocation(std::string command, std::string summary);
+std::pair<std::string, std::string> current_history_invocation();
+bool is_history_suppressed() noexcept;
+bool is_history_batch_active() noexcept;
+
+class ScopedHistoryContext {
+    std::string prev_command_;
+    std::string prev_summary_;
+public:
+    ScopedHistoryContext(std::string command, std::string summary);
+    ~ScopedHistoryContext();
+    ScopedHistoryContext(const ScopedHistoryContext&) = delete;
+    ScopedHistoryContext& operator=(const ScopedHistoryContext&) = delete;
+};
+
+class ScopedHistorySuppress {
+    bool prev_;
+public:
+    ScopedHistorySuppress();
+    ~ScopedHistorySuppress();
+    ScopedHistorySuppress(const ScopedHistorySuppress&) = delete;
+    ScopedHistorySuppress& operator=(const ScopedHistorySuppress&) = delete;
+};
+
+class ScopedHistoryBatch {
+    fs::path root_;
+    std::string command_;
+    std::string summary_;
+    bool active_{true};
+    bool committed_{false};
+    std::vector<HistoryFileDelta> deltas_;
+    std::vector<std::string> skipped_external_;
+public:
+    ScopedHistoryBatch(fs::path root, std::string command, std::string summary);
+    ~ScopedHistoryBatch();
+    ScopedHistoryBatch(const ScopedHistoryBatch&) = delete;
+    ScopedHistoryBatch& operator=(const ScopedHistoryBatch&) = delete;
+    void add_delta(HistoryFileDelta delta);
+    void add_deltas(const std::vector<HistoryFileDelta>& deltas);
+    void add_skipped_external(const std::vector<std::string>& skipped);
+    void commit();
+};
+
+void record_history_deltas_locked(const fs::path& root, const std::string& command,
+                                  const std::string& summary,
+                                  const std::vector<HistoryFileDelta>& deltas,
+                                  const std::vector<std::string>& skipped_external = {});
+void record_history_deltas(const fs::path& root, const std::string& command,
+                           const std::string& summary,
+                           const std::vector<HistoryFileDelta>& deltas,
+                           const std::vector<std::string>& skipped_external = {});
+void collect_tree_file_snapshots(const fs::path& root, const std::string& rel_dir,
+                                 bool is_before, std::vector<HistoryFileDelta>& deltas,
+                                 std::vector<std::string>& skipped_external);
+std::optional<std::string> read_history_blob(const fs::path& root, const std::string& entry_id,
+                                             const std::string& blob_rel);
 
 fs::path current_executable_path();
 std::string expand_user_path(const std::string& raw);
@@ -467,5 +537,10 @@ void run_interactive_tree(const fs::path& root, const Json& config, bool show_fi
                           const std::string& initial_focus_kit,
                           const std::string& default_dump_name,
                           const std::function<std::string()>& static_diagram_fn);
+
+std::vector<std::string> compute_compact_diff(const std::optional<std::string>& before_bytes,
+                                              const std::optional<std::string>& after_bytes,
+                                              std::size_t max_lines = 40);
+void run_interactive_history(const fs::path& root);
 
 } // namespace cmint::tui

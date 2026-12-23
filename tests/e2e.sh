@@ -857,6 +857,11 @@ if [[ "$HAS_CLANG_FORMAT" == "1" ]]; then
     invoke_check --error "clang-format failed" -- format "$PROJECT" --check
     invoke_check -- format "$PROJECT"
     invoke_check -- format "$PROJECT" --check
+    # format is recorded in undo/redo history.
+    invoke_check -- undo -C "$PROJECT"
+    invoke_check --error "clang-format failed" -- format "$PROJECT" --check
+    invoke_check -- redo -C "$PROJECT"
+    invoke_check -- format "$PROJECT" --check
 else
     echo "SKIP: clang-format not found; skipping format check"
 fi
@@ -1104,10 +1109,14 @@ EJECT_PROJECT="$WORK/eject-vendor-check"
 cp -R "$PROJECT" "$EJECT_PROJECT"
 rm -rf "$EJECT_PROJECT/build" "$EJECT_PROJECT/compile_commands.json"
 invoke_check -- eject -C "$EJECT_PROJECT" --dry-run
+assert_true "$(regex_match "$LAST_OUT" 'irreversible|cannot be undone')" "eject --dry-run missed irreversibility notice: $LAST_OUT"
 [[ -d "$EJECT_PROJECT/.cmint" ]] && assert_true 1 "eject --dry-run kept .cmint" || assert_true 0 "eject --dry-run removed .cmint"
 invoke_check -- eject -C "$EJECT_PROJECT" --yes
+assert_true "$(regex_match "$LAST_OUT" 'permanently detached|cannot be undone')" "eject missed irreversibility notice: $LAST_OUT"
 [[ ! -d "$EJECT_PROJECT/.cmint" && -f "$EJECT_PROJECT/cmake/Vendors.cmake" ]] \
     && assert_true 1 "eject relocated Vendors.cmake and removed .cmint" || assert_true 0 "eject state invalid"
+! grep -q '/\.cmint/history/' "$EJECT_PROJECT/.gitignore" && grep -q '/\.serena/' "$EJECT_PROJECT/.gitignore" \
+    && assert_true 1 "eject stripped /.cmint/history/ and kept /.serena/" || assert_true 0 "eject .gitignore mismatch"
 (cd "$EJECT_PROJECT" && cmake --preset local >/dev/null && cmake --build --preset local --parallel >/dev/null)
 EJECTED_RUN="$("$EJECT_PROJECT/build/local/bin/sample")"
 assert_true "$(regex_match "$EJECTED_RUN" '"total":94')" "Ejected standalone CMake project failed to run with vendored libs: $EJECTED_RUN"
@@ -1253,6 +1262,26 @@ else
     grep -q -- "-bugprone-easily-swappable-parameters" "$PROJECT/.clang-tidy" \
         && assert_true 1 "refresh --force reset .clang-tidy" || assert_true 0 "refresh --force missing default check"
 fi
+
+# Undo/Redo audit trail (including .gitignore entries, list, conflict + --force, and vendor copy/delete files).
+grep -q '/\.cmint/history/' "$PROJECT/.gitignore" && grep -q '/\.serena/' "$PROJECT/.gitignore" \
+    && assert_true 1 ".gitignore contains history and serena entries" || assert_true 0 ".gitignore missing entries"
+invoke_check -- undo --list -C "$PROJECT"
+invoke_check -- undo --list --json -C "$PROJECT"
+assert_true "$(regex_match "$LAST_OUT" '"maxEntries":\s*10')" "undo --list --json missing maxEntries: 10"
+invoke_check -- redo --list --json -C "$PROJECT"
+invoke_check -- vendor add undo_hdr --type INTERFACE --include "$VENDOR_FIXTURES/hdr_sdk/include" --copy --target sample -C "$PROJECT" --yes
+[[ -d "$PROJECT/third_party/undo_hdr" ]] && assert_true 1 "vendor add --copy created third_party/undo_hdr" || assert_true 0 "vendor add --copy missing files"
+invoke_check -- undo -C "$PROJECT"
+[[ ! -d "$PROJECT/third_party/undo_hdr" ]] && assert_true 1 "undo of vendor add --copy removed third_party/undo_hdr" || assert_true 0 "undo left third_party/undo_hdr"
+invoke_check -- redo -C "$PROJECT"
+[[ -d "$PROJECT/third_party/undo_hdr" ]] && assert_true 1 "redo of vendor add --copy restored third_party/undo_hdr" || assert_true 0 "redo missed third_party/undo_hdr"
+invoke_check -- vendor remove undo_hdr --delete-files -C "$PROJECT" --yes
+[[ ! -d "$PROJECT/third_party/undo_hdr" ]] && assert_true 1 "vendor remove --delete-files removed third_party/undo_hdr" || assert_true 0 "vendor remove left files"
+invoke_check -- undo -C "$PROJECT"
+[[ -d "$PROJECT/third_party/undo_hdr" ]] && assert_true 1 "undo of vendor remove --delete-files restored third_party/undo_hdr" || assert_true 0 "undo failed to restore deleted vendor files"
+invoke_check -- redo --force -C "$PROJECT"
+[[ ! -d "$PROJECT/third_party/undo_hdr" ]] && assert_true 1 "redo --force re-removed third_party/undo_hdr" || assert_true 0 "redo --force left files"
 
 # Clean up temporary assets/vendor/options on main project and verify clean build.
 write_fixture "$PROJECT/apps/sample/src/main.cpp" "$SAVED_SAMPLE_MAIN"

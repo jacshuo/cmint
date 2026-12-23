@@ -126,6 +126,8 @@ void emit_json_error(const std::string& code, const std::string& message, const 
 
 void run_json_write(const std::string& command_name, bool dry_run, bool as_json,
                     const std::function<void()>& fn, Json* extra_fields) {
+    const auto [prev_cmd, cur_summary] = detail::current_history_invocation();
+    detail::ScopedHistoryContext hist_ctx(command_name, cur_summary);
     if (!as_json) {
         fn();
         return;
@@ -463,6 +465,16 @@ void format_command(const fs::path& project_directory, bool format_check) {
     std::vector<std::string> base_args{tool.string(), "--style=file"};
     if (format_check) { base_args.push_back("--dry-run"); base_args.push_back("--Werror"); }
     else base_args.push_back("-i");
+    std::vector<std::pair<std::string, std::string>> before_snapshots;
+    if (!format_check) {
+        for (const auto& file : config.at("files")) {
+            const auto rel = file.at("path").get<std::string>();
+            const auto full = project_path(root, rel);
+            if (fs::is_regular_file(full)) {
+                before_snapshots.emplace_back(rel, read_text(full));
+            }
+        }
+    }
     constexpr std::size_t max_batch_chars = 16000;
     std::vector<std::string> batch = base_args;
     std::size_t batch_chars = 0;
@@ -485,6 +497,20 @@ void format_command(const fs::path& project_directory, bool format_check) {
         batch.push_back(rel);
     }
     flush_batch();
+    if (!format_check && !before_snapshots.empty()) {
+        std::vector<detail::HistoryFileDelta> deltas;
+        for (auto& [rel, before_bytes] : before_snapshots) {
+            const auto full = project_path(root, rel);
+            if (!fs::is_regular_file(full)) continue;
+            auto after_bytes = read_text(full);
+            if (after_bytes != before_bytes) {
+                deltas.push_back({std::move(rel), std::move(before_bytes), std::move(after_bytes)});
+            }
+        }
+        if (!deltas.empty()) {
+            detail::record_history_deltas(root, "format", "", deltas);
+        }
+    }
     if (failed) throw CmintError(ErrorCode::ToolFailed, "clang-format failed; see diagnostics above");
 }
 

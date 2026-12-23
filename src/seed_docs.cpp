@@ -54,6 +54,14 @@ bool is_legacy_tool_config_seed(std::string_view name, std::string_view existing
     return false;
 }
 
+bool is_legacy_gitignore_seed(std::string_view existing) {
+    const auto normalized = normalize_newlines_lf(existing);
+    return normalized ==
+           "/build/\n/dist/\n/out/\n/vcpkg_installed/\n/vcpkg/\n/CMakeUserPresets.json\n"
+           "/compile_commands.json\n/.cmint/local.json\n/.cmint/local-state.json\n"
+           "/.cmint/lock/\n/.vscode/\n/.vs/\n/.cache/\n.DS_Store\n*.user\n";
+}
+
 Files render_seed_docs(const Json& c) {
     const auto name = c.at("name").get<std::string>();
     const auto ns = c.at("namespace").get<std::string>();
@@ -109,7 +117,7 @@ Files render_seed_docs(const Json& c) {
     return {
         {".gitignore", "/build/\n/dist/\n/out/\n/vcpkg_installed/\n/vcpkg/\n/CMakeUserPresets.json\n"
             "/compile_commands.json\n/.cmint/local.json\n/.cmint/local-state.json\n"
-            "/.cmint/lock/\n/.vscode/\n/.vs/\n/.cache/\n.DS_Store\n*.user\n"},
+            "/.cmint/lock/\n/.cmint/history/\n/.vscode/\n/.vs/\n/.cache/\n/.serena/\n.DS_Store\n*.user\n"},
         {".clang-format", "# C++ style: LLVM with four-space indentation.\n"
             "BasedOnStyle: LLVM\nLanguage: Cpp\nStandard: Latest\n"
             "IndentWidth: 4\nTabWidth: 4\nUseTab: Never\nColumnLimit: 100\n"
@@ -170,7 +178,8 @@ Files render_seed_docs(const Json& c) {
             "- Incremental build/test/run: `cmint build` (`-t <target>`, `--all`, `--fresh`), `cmint test [--name <test> --yes]`, `cmint run [target] [-- <args...>]`.\n"
             "- After creating, moving, or deleting `.h*`/`.c*`/`.tpp`/`.inl`/`.ipp` files directly on disk, run `cmint status --sync --yes --json`.\n"
             "- Upgrade managed files and unmodified tool configs (`.clang-tidy`, `.clang-format`, `.clangd`) after upgrading `cmint`: `cmint refresh --json` (pass `--force --yes` to reset customized tool configs).\n"
-            "- Never run `cmint eject` unless the user explicitly asks to detach from `cmint`.\n"},
+            "- Audit & rollback (last 10 ops): `cmint undo --list --json`, `cmint undo [--force] --json`, `cmint redo [--force] --json`.\n"
+            "- Never run `cmint eject` unless the user explicitly asks to detach from `cmint` (irreversible; deletes `.cmint/` including undo/redo history and cannot be undone).\n"},
         {"README.md", "# " + name + "\n\n"
             "C++ project managed by **cmint** (standard CMake + Ninja + optional vcpkg).\n\n"
             "- **Layout**: `" + layout + "` | **Namespace**: `" + ns + "` | **Standard**: `C++" + standard +
@@ -189,6 +198,9 @@ Files render_seed_docs(const Json& c) {
             "cmint status                # Check for untracked/missing files, missing local setup, or unlinked deps\n"
             "cmint status --sync         # Register manually added files and prune deleted entries\n"
             "cmint refresh               # Upgrade managed files and unmodified tool configs to latest cmint defaults\n"
+            "cmint undo --list           # Inspect the last 10 recorded operations (interactive FTXUI, or --json)\n"
+            "cmint undo [--force]        # Undo the most recent operation (--force overwrites local edits)\n"
+            "cmint redo [--force]        # Redo a previously undone operation\n"
             "cmint clean                 # Remove build/ and compile_commands.json (--all also cleans vcpkg_installed/)\n"
             "cmint install               # Incrementally build and install artifacts to dist/" + name + " (or --prefix <dir>)\n"
             "cmint ci init               # Generate GitHub Actions cross-platform CI workflow\n"
@@ -369,11 +381,12 @@ User-owned files (never overwritten by cmint): business source files, `README.md
 upgrading `cmint` to regenerate managed files and migrate unmodified legacy tool configs
 (pass `--force` to reset customized or missing `.clang-format`, `.clang-tidy`, `.clangd`).
 Machine-local files (`CMakeUserPresets.json`, `compile_commands.json`, `.cmint/local.json`,
-`.cmint/local-state.json`, `.vscode/`) remain Git-ignored.
+`.cmint/local-state.json`, `.cmint/history/`, `.vscode/`, `.serena/`) remain Git-ignored.
 
-To detach from cmint at any time, run `cmint eject --yes` (relocates `.cmint/cmake/` into
-`cmake/`, strips generated banners, and removes `.cmint/` so standard `cmake --preset` builds
-work standalone).
+To detach from cmint permanently, run `cmint eject --yes` (relocates `.cmint/cmake/` into
+`cmake/`, strips generated banners, and deletes `.cmint/` including undo/redo history so standard
+`cmake --preset` builds work standalone). **Warning**: `eject` is irreversible and cannot be undone
+with `cmint undo`.
 
 ## Editor and debugging
 

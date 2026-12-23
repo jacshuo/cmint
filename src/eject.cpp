@@ -32,9 +32,8 @@ void eject_project(const fs::path& input_root, bool yes, bool dry_run) {
     if (detail::is_redirect_path(root))
         throw CmintError(ErrorCode::IoError, "Refusing symlink/reparse point: " + root.string());
     if (!yes && !dry_run) {
-        if (!confirm("Eject this project from cmint?", false,
-                     "Moves .cmint/cmake/ into cmake/, strips generated banners, and deletes .cmint/. "
-                     "The project becomes standalone CMake and can no longer be managed by cmint commands (unless restored via Git).",
+        if (!confirm("Eject this project from cmint? (IRREVERSIBLE — cannot be undone with cmint undo)", false,
+                     "Permanently deletes .cmint/ (including undo/redo history), relocates .cmint/cmake/ into cmake/, and detaches this project from cmint management. Once ejected, cmint undo is NOT available and cmint commands can no longer manage this project (restore via Git if needed).",
                      true))
             throw InputCancelled("Eject cancelled.");
     }
@@ -121,7 +120,7 @@ void eject_project(const fs::path& input_root, bool yes, bool dry_run) {
             auto trimmed = line;
             while (!trimmed.empty() && (trimmed.back() == '\n' || trimmed.back() == '\r')) trimmed.pop_back();
             if (trimmed != "/.cmint/local.json" && trimmed != "/.cmint/local-state.json" &&
-                trimmed != "/.cmint/lock/") {
+                trimmed != "/.cmint/lock/" && trimmed != "/.cmint/history/") {
                 cleaned += line;
             }
             if (nl == std::string::npos) break;
@@ -137,7 +136,14 @@ void eject_project(const fs::path& input_root, bool yes, bool dry_run) {
     }
     record_changed_file(".cmint/");
     std::cout << (dry_run ? "[dry-run] " : "") << "remove .cmint/\n";
-    if (dry_run) return;
+    const std::string irrev_msg =
+        "Eject is irreversible: deleting .cmint/ removes all cmint metadata and undo/redo history, "
+        "and permanently detaches this project from cmint management (cannot be undone with 'cmint undo').";
+    record_warning(irrev_msg);
+    if (dry_run) {
+        std::cout << "[dry-run] Note: " << irrev_msg << '\n';
+        return;
+    }
 
     std::map<std::string, std::optional<std::string>> backups;
     for (const auto& [name, content] : writes) {
@@ -191,6 +197,7 @@ void eject_project(const fs::path& input_root, bool yes, bool dry_run) {
         if (!is_json_mode()) std::cerr << "Warning: " << msg << '\n';
     }
     std::cout << "Project ejected: " << root.string()
+              << "\nThis project has been permanently detached from cmint management (cannot be undone with 'cmint undo')."
               << "\nYour project is now a standalone CMake project. Run 'cmake --preset <preset>' to build.\n";
 }
 } // namespace cmint

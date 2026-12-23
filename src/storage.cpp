@@ -477,6 +477,11 @@ void save_project(const fs::path& destination, const Json& input, const Json& lo
         }
         if (!seeded.contains(name) && !fs::exists(path) && !source_changes.contains(name)) {
             next.emplace(name, content);
+        } else if (name == ".gitignore" && fs::is_regular_file(path)) {
+            const auto existing = read_text(path);
+            // Only migrate unmodified legacy .gitignore seeds; custom ignore rules are user-owned.
+            if (detail::is_legacy_gitignore_seed(existing))
+                next.emplace(name, content);
         } else if (detail::is_tool_config_seed(name)) {
             if (force_tool_configs) {
                 if (fs::exists(path) && !fs::is_regular_file(path))
@@ -615,6 +620,14 @@ void save_project(const fs::path& destination, const Json& input, const Json& lo
         if (changes.at(name).has_value()) continue;
         prune_empty_parents(checked_path(root, name).parent_path());
     }
+    if (!creating && !dry_run && !changes.empty() && !detail::is_history_suppressed()) {
+        std::vector<detail::HistoryFileDelta> history_deltas;
+        history_deltas.reserve(commit_order.size());
+        for (const auto& name : commit_order) {
+            history_deltas.push_back({name, backups.at(name), changes.at(name)});
+        }
+        detail::record_history_deltas_locked(root, "", "", history_deltas);
+    }
     std::cout << (changes.empty() ? "Already up to date.\n" : "Project saved: " + root.string() + "\n");
     if (overwritten) {
         const std::string msg = "Manually changed/missing managed files were overwritten or regenerated.";
@@ -667,6 +680,26 @@ void refresh_project(const fs::path& destination, bool force, bool yes, bool dry
         }
     }
 
+    // Check .gitignore: auto-migrate unmodified legacy seed; warn gently if customized and missing new ignores.
+    std::vector<std::string> gitignore_hints;
+    {
+        const auto gi_path = project_path(root, ".gitignore");
+        if (fs::is_regular_file(gi_path)) {
+            const auto existing = read_text(gi_path);
+            if (detail::is_legacy_gitignore_seed(existing)) {
+                migrated_configs.push_back(".gitignore");
+            } else {
+                const auto norm = detail::normalize_newlines_lf(existing);
+                if (norm.find(".cmint/history") == std::string::npos) {
+                    gitignore_hints.push_back("/.cmint/history/");
+                }
+                if (norm.find(".serena") == std::string::npos) {
+                    gitignore_hints.push_back("/.serena/");
+                }
+            }
+        }
+    }
+
     if (force && !customized_to_overwrite.empty() && !dry_run && !yes) {
         if (!confirm("Overwrite customized tool config(s) (" + detail::join_csv(customized_to_overwrite) +
                          ") with cmint defaults",
@@ -692,6 +725,12 @@ void refresh_project(const fs::path& destination, bool force, bool yes, bool dry
     }
     for (const auto& name : missing_configs) {
         const std::string msg = "Skipped missing " + name + " (pass --force to restore cmint default).";
+        record_warning(msg);
+        if (!is_json_mode()) std::cout << (dry_run ? "[dry-run] " : "") << "Note: " << msg << '\n';
+    }
+    if (!gitignore_hints.empty()) {
+        const std::string msg = "Customized .gitignore is missing recommended entries: " +
+                                detail::join_csv(gitignore_hints) + ".";
         record_warning(msg);
         if (!is_json_mode()) std::cout << (dry_run ? "[dry-run] " : "") << "Note: " << msg << '\n';
     }

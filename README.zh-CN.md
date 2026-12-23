@@ -288,7 +288,7 @@ cmint tree --json
 | `.clang-format`、`.clang-tidy`、`.clangd`、`README.md`、`AGENTS.md` | **用户所有** | 仅首次创建时生成种子；`cmint refresh` 可安全升级未修改的旧版工具配置（`--force` 可强制重置） |
 | `CMakeLists.txt`、`CMakePresets.json`、`vcpkg.json`、`.cmint/cmake/**`、`.cmint/README.md` | **工具托管** | 命令执行时自动刷新；误手改会在下次命令覆盖并提示 `Warning` |
 | `.cmint/project.json`、`.cmint/state.json` | **提交 Git** | 团队共享结构数据库 |
-| `.cmint/local.json`、`.cmint/local-state.json`、`CMakeUserPresets.json`、`compile_commands.json`、`build/` | **Git 忽略** | 本机工具链配置与增量构建状态缓存 |
+| `.cmint/local.json`、`.cmint/local-state.json`、`.cmint/history/`、`CMakeUserPresets.json`、`compile_commands.json`、`build/`、`.serena/` | **Git 忽略** | 本机工具链配置、增量缓存、undo/redo 审计历史与 MCP 状态 |
 
 ## 5. 双轨外部依赖治理：`deps`（vcpkg）vs `vendor`（本地 / 预编译 / SDK）
 
@@ -349,9 +349,12 @@ cmint ci init --platforms ubuntu,macos,windows --format-check --install-check --
 
 cmint clean [--all]                # 清理 build/ 与 compile_commands.json（--all 同时清理 vcpkg_installed/）
 cmint refresh [--dry-run] [--force --yes]  # 一键升级托管文件与未修改的旧版工具配置（.clang-tidy/.clang-format/.clangd）
+cmint undo --list [--json]         # FTXUI 可视化操作时间轴与 diff 审计面板（最近 10 次）
+cmint undo [--steps N] [--force] [--dry-run] [--json]   # 撤销最近操作（--force 强制覆盖本地修改）
+cmint redo [--steps N] [--force] [--dry-run] [--json]   # 重做已撤销的操作
 cmint install [--prefix ./sdk-out] # 增量编译并安装产物与 Config.cmake（默认 dist/<project>）
-cmint eject --dry-run              # 预览脱离计划
-cmint eject --yes                  # 将 .cmint/cmake/ 迁回 cmake/ 并删除 .cmint/，转为纯标准 CMake
+cmint eject --dry-run              # 预览脱离计划（不可逆操作，不支持 cmint undo）
+cmint eject --yes                  # 永久删除 .cmint/（含 undo/redo 历史）并脱离 cmint 托管（无法回退）
 ```
 
 ---
@@ -438,7 +441,9 @@ cmint format --check && cmint lint && cmint test
 | | `cmint ci init` | 一键生成跨平台 GitHub Actions CI 工作流（向导或纯 CLI） |
 | | `cmint status [--sync]` | 检查并同步磁盘新增/缺失文件与配置状态 |
 | | `cmint refresh [--dry-run] [--force]` | 一键升级托管文件与未修改的旧版工具配置（`.clang-tidy`/`.clang-format`/`.clangd`） |
-| | `cmint eject [--dry-run] [--yes]` | 一键脱离为 100% 独立标准 CMake 工程并删除 `.cmint/` |
+| | `cmint undo [--list] [--steps N] [--force]` | FTXUI 可视化审计历史（或 `--list --json`）并撤销最近 10 次操作 |
+| | `cmint redo [--list] [--steps N] [--force]` | 重做已撤销的操作（覆盖结构、依赖、`vendor`、`ci init`、`format` 等变更） |
+| | `cmint eject [--dry-run] [--yes]` | 永久脱离为独立标准 CMake 并删除 `.cmint/`（不可逆，不支持 `undo`） |
 | **vcpkg 包依赖（`deps`）** | `cmint deps list` | ASCII vcpkg 依赖图展示（`--filter`/`--target`/`--kit`/`--json`） |
 | | `cmint deps add [端口]` | 关联 target/kit 与 visibility，保存后自动安装构建 |
 | | `cmint deps edit [端口]` | 交互式或一行编辑链接、visibility、features 与 CMake 映射 |

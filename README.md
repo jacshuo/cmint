@@ -288,7 +288,7 @@ cmint tree --json
 | `.clang-format`, `.clang-tidy`, `.clangd`, `README.md`, `AGENTS.md` | **User-owned** | Seeded on `new`; `cmint refresh` upgrades unmodified legacy tool configs (`--force` resets) |
 | `CMakeLists.txt`, `CMakePresets.json`, `vcpkg.json`, `.cmint/cmake/**`, `.cmint/README.md` | **Tool-managed** | Auto-regenerated; manual edits overwrite on next command with a warning |
 | `.cmint/project.json`, `.cmint/state.json` | **Commit to Git** | Team metadata database |
-| `.cmint/local.json`, `.cmint/local-state.json`, `CMakeUserPresets.json`, `compile_commands.json`, `build/` | **Git-ignored** | Machine-local toolchain & incremental build cache |
+| `.cmint/local.json`, `.cmint/local-state.json`, `.cmint/history/`, `CMakeUserPresets.json`, `compile_commands.json`, `build/`, `.serena/` | **Git-ignored** | Machine-local toolchain, incremental cache, undo/redo audit log & MCP state |
 
 ## 5. Dual Dependency Governance: `deps` (vcpkg) vs `vendor` (Local / Prebuilt / SDK)
 
@@ -349,9 +349,12 @@ cmint ci init --platforms ubuntu,macos,windows --format-check --install-check --
 
 cmint clean [--all]                # Remove build/ + compile_commands.json (--all also cleans vcpkg_installed/)
 cmint refresh [--dry-run] [--force --yes]  # Upgrade managed files and unmodified tool configs to latest defaults
+cmint undo --list [--json]         # Visual FTXUI operation timeline & diff inspector (last 10 ops)
+cmint undo [--steps N] [--force] [--dry-run] [--json]   # Undo recent operations (--force overwrites local edits)
+cmint redo [--steps N] [--force] [--dry-run] [--json]   # Redo previously undone operations
 cmint install [--prefix ./sdk-out] # Incremental build & install to dist/<project> or custom prefix (exports Config.cmake)
-cmint eject --dry-run              # Preview detaching into a standalone CMake project
-cmint eject --yes                  # Relocate .cmint/cmake/ -> cmake/, remove .cmint/, keep 100% standard CMake
+cmint eject --dry-run              # Preview detaching into standalone CMake (irreversible; no undo)
+cmint eject --yes                  # Permanently delete .cmint/ (incl. history) & detach from cmint (cannot undo)
 ```
 
 ---
@@ -438,7 +441,9 @@ cmint format --check && cmint lint && cmint test
 | | `cmint ci init` | Generate GitHub Actions cross-platform CI workflow (wizard or CLI) |
 | | `cmint status [--sync]` | Detect & sync disk source drift, missing files, unlinked deps |
 | | `cmint refresh [--dry-run] [--force]` | Upgrade managed files & unmodified tool configs (`.clang-tidy`, `.clang-format`, `.clangd`) |
-| | `cmint eject [--dry-run] [--yes]` | Detach into a 100% standalone CMake project and remove `.cmint/` |
+| | `cmint undo [--list] [--steps N] [--force]` | Visual FTXUI audit timeline (or `--list --json`) & rollback of last 10 operations |
+| | `cmint redo [--list] [--steps N] [--force]` | Reapply undone operations (supports `add/edit/remove`, `set`, `deps`, `vendor`, `ci init`, `format`) |
+| | `cmint eject [--dry-run] [--yes]` | Permanently detach into standalone CMake & delete `.cmint/` (irreversible; no `undo`) |
 | **vcpkg Dependencies (`deps`)** | `cmint deps list` | UML ASCII vcpkg dependency graph (`--filter`/`--target`/`--kit`/`--json`) |
 | | `cmint deps add [port]` | Add port with target/kit & visibility, auto-install & build |
 | | `cmint deps edit [port]` | Interactive or direct dependency link, visibility & mapping editor |

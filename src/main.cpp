@@ -9,6 +9,15 @@ using namespace cmint;
 using namespace cmint::cli_detail;
 
 int dispatch(int argc, char** argv) {
+    {
+        std::string full_summary = "cmint";
+        for (int i = 1; i < argc; ++i) {
+            full_summary += ' ';
+            full_summary += argv[i];
+        }
+        std::string cmd_label = (argc > 1 && argv[1][0] != '-') ? std::string(argv[1]) : std::string("cmint");
+        detail::set_history_invocation(std::move(cmd_label), std::move(full_summary));
+    }
     // Split pass-through arguments after '--' for `cmint run ... -- <args...>`.
     std::vector<char*> cli_argv;
     std::vector<std::string> run_passthrough_args;
@@ -108,6 +117,7 @@ int dispatch(int argc, char** argv) {
     dry_run(edit, edit_dry_run);
     edit.callback([&] {
         if (!edit.get_subcommands().empty()) return;
+        detail::ScopedHistoryContext hist_ctx("edit", detail::current_history_invocation().second);
         const auto root = resolve_project_root(project_directory);
         auto config = wizard(load_project(root), true);
         reconcile_structure(config);
@@ -861,6 +871,7 @@ int dispatch(int argc, char** argv) {
     dry_run(status_cmd, status_dry_run);
     status_cmd.add_flag("--json", status_json, "Print status report as JSON");
     status_cmd.callback([&] {
+        detail::ScopedHistoryContext hist_ctx("status --sync", detail::current_history_invocation().second);
         status_command(status_directory, status_sync, status_yes, status_dry_run, status_json);
     });
 
@@ -883,6 +894,58 @@ int dispatch(int argc, char** argv) {
         });
     });
 
+    std::string undo_directory{"."};
+    bool undo_list{}, undo_force{}, undo_yes{}, undo_dry_run{}, undo_json{};
+    int undo_steps{1};
+    auto& undo_cmd = *command("undo", "Undo recent cmint operations or view audit history", "Project commands");
+    auto* undo_pos = directory(undo_cmd, undo_directory);
+    auto* undo_opt = undo_cmd.add_option("-C", undo_directory, "Project directory (default: current or parent)")->type_name("PATH");
+    undo_cmd.add_flag("--list", undo_list, "Browse recorded operations (interactive FTXUI, or --json for scripts)");
+    undo_cmd.add_option("--steps", undo_steps, "Number of operations to undo (1..10, default: 1)")
+        ->check(CLI::Range(1, 10));
+    undo_cmd.add_flag("--force", undo_force, "Force restore even if affected files have local edits");
+    undo_cmd.add_flag("--yes", undo_yes, "Skip confirmation prompts");
+    dry_run(undo_cmd, undo_dry_run);
+    undo_cmd.add_flag("--json", undo_json, "Print structured JSON output (for scripts/agents)");
+    undo_cmd.footer("Examples:\n  cmint undo --list\n  cmint undo\n  cmint undo --force\n  cmint undo --list --json");
+    undo_cmd.callback([&] {
+        if (undo_pos->count() > 0 && undo_opt->count() > 0)
+            throw CmintError(ErrorCode::ValidationError, "Specify project directory only once");
+        if (undo_list) {
+            undo_command(undo_directory, true, undo_force, undo_yes, undo_dry_run, undo_json, undo_steps);
+            return;
+        }
+        run_json_write("undo", undo_dry_run, undo_json, [&] {
+            undo_command(undo_directory, false, undo_force, undo_yes, undo_dry_run, undo_json, undo_steps);
+        });
+    });
+
+    std::string redo_directory{"."};
+    bool redo_list{}, redo_force{}, redo_yes{}, redo_dry_run{}, redo_json{};
+    int redo_steps{1};
+    auto& redo_cmd = *command("redo", "Redo previously undone cmint operations", "Project commands");
+    auto* redo_pos = directory(redo_cmd, redo_directory);
+    auto* redo_opt = redo_cmd.add_option("-C", redo_directory, "Project directory (default: current or parent)")->type_name("PATH");
+    redo_cmd.add_flag("--list", redo_list, "Browse recorded operations (interactive FTXUI, or --json for scripts)");
+    redo_cmd.add_option("--steps", redo_steps, "Number of operations to redo (1..10, default: 1)")
+        ->check(CLI::Range(1, 10));
+    redo_cmd.add_flag("--force", redo_force, "Force reapply even if affected files have local edits");
+    redo_cmd.add_flag("--yes", redo_yes, "Skip confirmation prompts");
+    dry_run(redo_cmd, redo_dry_run);
+    redo_cmd.add_flag("--json", redo_json, "Print structured JSON output (for scripts/agents)");
+    redo_cmd.footer("Examples:\n  cmint redo\n  cmint redo --force\n  cmint redo --list --json");
+    redo_cmd.callback([&] {
+        if (redo_pos->count() > 0 && redo_opt->count() > 0)
+            throw CmintError(ErrorCode::ValidationError, "Specify project directory only once");
+        if (redo_list) {
+            redo_command(redo_directory, true, redo_force, redo_yes, redo_dry_run, redo_json, redo_steps);
+            return;
+        }
+        run_json_write("redo", redo_dry_run, redo_json, [&] {
+            redo_command(redo_directory, false, redo_force, redo_yes, redo_dry_run, redo_json, redo_steps);
+        });
+    });
+
     std::string clean_directory{"."};
     bool clean_all{}, clean_dry_run{}, clean_json{};
     auto& clean_cmd = *command("clean", "Remove generated build artifacts", "Toolchain and build");
@@ -898,12 +961,12 @@ int dispatch(int argc, char** argv) {
 
     std::string eject_directory{"."};
     bool eject_yes{}, eject_dry_run{}, eject_json{};
-    auto& eject_cmd = *command("eject", "Detach from cmint into a standalone CMake project", "Project commands");
+    auto& eject_cmd = *command("eject", "Permanently detach from cmint into standalone CMake (irreversible; no undo)", "Project commands");
     eject_cmd.add_option("-C,--directory", eject_directory, "Project directory (default: current or parent)")->type_name("PATH");
     eject_cmd.add_flag("--yes", eject_yes, "Skip confirmation prompt");
     dry_run(eject_cmd, eject_dry_run);
     eject_cmd.add_flag("--json", eject_json, "Print structured JSON summary (for scripts/agents)");
-    eject_cmd.footer("Examples:\n  cmint eject --dry-run\n  cmint eject --yes");
+    eject_cmd.footer("Warning: Eject permanently deletes .cmint/ (including undo/redo history) and cannot be undone with 'cmint undo'.\nExamples:\n  cmint eject --dry-run\n  cmint eject --yes");
     eject_cmd.callback([&] {
         run_json_write("eject", eject_dry_run, eject_json, [&] {
             eject_project(eject_directory, eject_yes, eject_dry_run);
@@ -930,7 +993,10 @@ int dispatch(int argc, char** argv) {
     auto& format = *command("format", "Format registered business sources with clang-format", "Toolchain and build");
     directory(format, project_directory);
     format.add_flag("--check", format_check, "Check formatting without modifying source files");
-    format.callback([&] { format_command(project_directory, format_check); });
+    format.callback([&] {
+        detail::ScopedHistoryContext hist_ctx("format", detail::current_history_invocation().second);
+        format_command(project_directory, format_check);
+    });
 
     auto& lint = *command("lint", "Build local targets, then analyze sources with clang-tidy", "Toolchain and build");
     directory(lint, project_directory);

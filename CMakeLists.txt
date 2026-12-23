@@ -22,6 +22,7 @@ add_library(cmint_core STATIC
     src/deps_ops.cpp
     src/eject.cpp
     src/generator.cpp
+    src/history.cpp
     src/interaction.cpp
     src/platform_process.cpp
     src/seed_docs.cpp
@@ -35,6 +36,7 @@ add_library(cmint_core STATIC
     src/structure_validate.cpp
     src/toolchain.cpp
     src/tree.cpp
+    src/tui_history.cpp
     src/tui_progress.cpp
     src/tui_prompts.cpp
     src/tui_tree.cpp

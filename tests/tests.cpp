@@ -2121,6 +2121,149 @@ void style_a_includes_and_clangd(const fs::path& root) {
               read_text(app_main_path) == custom_main,
           "refresh_project --force must never overwrite README.md, AGENTS.md, cmake/User.cmake, or user sources");
 }
+
+void history_undo_redo_tests(const fs::path& root) {
+    // 1. New .gitignore contains /.cmint/history/ and /.serena/, and legacy .gitignore auto-migrates.
+    auto cfg = default_config("histdemo");
+    save_project(root, cfg, Json::object(), true, false);
+    const auto gi_path = root / ".gitignore";
+    const auto default_gi = read_text(gi_path);
+    check(default_gi.find("/.cmint/history/\n") != std::string::npos &&
+              default_gi.find("/.serena/\n") != std::string::npos,
+          "Generated .gitignore must ignore /.cmint/history/ and /.serena/:\n" + default_gi);
+
+    const std::string legacy_gi =
+        "/build/\n/dist/\n/out/\n/vcpkg_installed/\n/vcpkg/\n/CMakeUserPresets.json\n"
+        "/compile_commands.json\n/.cmint/local.json\n/.cmint/local-state.json\n"
+        "/.cmint/lock/\n/.vscode/\n/.vs/\n/.cache/\n.DS_Store\n*.user\n";
+    write(gi_path, legacy_gi);
+    refresh_project(root, false, false, false);
+    check(read_text(gi_path) == default_gi,
+          "refresh_project must auto-migrate unmodified legacy .gitignore");
+
+    const std::string custom_gi = legacy_gi + "# user custom ignore\n";
+    write(gi_path, custom_gi);
+    refresh_project(root, true, true, false);
+    check(read_text(gi_path) == custom_gi,
+          "refresh_project --force must preserve customized .gitignore");
+    write(gi_path, default_gi);
+    fs::remove_all(root / ".cmint/history");
+
+    // 2. Mutations record entries cleanly (add kit, add class, edit class, set standard, ci init).
+    {
+        detail::ScopedHistoryContext ctx("add kit", "cmint add kit net");
+        structure_command(root, "add", "kit", "net", {{"target", "core"}, {"visibility", "public"}}, true, false);
+    }
+    {
+        detail::ScopedHistoryContext ctx("add class", "cmint add class Packet");
+        structure_command(root, "add", "class", "Packet", {{"kit", "net"}}, true, false);
+    }
+    {
+        detail::ScopedHistoryContext ctx("edit class", "cmint edit class Packet --name Frame");
+        structure_command(root, "edit", "class", "Packet", {{"name", "Frame"}}, true, false);
+    }
+    {
+        detail::ScopedHistoryContext ctx("set", "cmint set standard 20");
+        auto updated = project_config(root);
+        updated["standard"] = 20;
+        save_project(root, updated, Json::object(), false, false);
+    }
+    ci_init_command(root, {{"platforms", "ubuntu"}}, true, false);
+
+    auto tl = load_history_timeline(root, true);
+    check(tl.entries.size() == 5 && tl.cursor == 5,
+          "Expected 5 recorded history entries, got " + std::to_string(tl.entries.size()));
+    check(tl.entries.back().command == "ci init",
+          "Latest history entry should be ci init, got " + tl.entries.back().command);
+
+    // 3. Undo/redo ci init and set standard.
+    const auto ci_path = root / ".github/workflows/ci.yml";
+    check(fs::is_regular_file(ci_path), "ci init must create workflow file");
+    undo_command(root, false, false, true, false, false, 1);
+    check(!fs::exists(ci_path), "Undo of ci init must remove workflow file");
+    redo_command(root, false, false, true, false, false, 1);
+    check(fs::is_regular_file(ci_path), "Redo of ci init must restore workflow file");
+
+    // 4. Dirty-file conflict detection & --force recovery.
+    const auto saved_ci = read_text(ci_path);
+    write(ci_path, saved_ci + "# local edit\n");
+    tl = load_history_timeline(root, true);
+    bool ci_dirty = false;
+    for (const auto& f : tl.entries[tl.cursor - 1].files) {
+        if (f.path == ".github/workflows/ci.yml" && f.dirty) ci_dirty = true;
+    }
+    check(ci_dirty, "load_history_timeline must flag locally edited file as dirty");
+    rejects([&] { undo_command(root, false, false, true, false, false, 1); }, "local changes");
+    check(fs::is_regular_file(ci_path), "Conflicting undo without --force must leave file untouched");
+    undo_command(root, false, true, true, false, false, 1);
+    check(!fs::exists(ci_path), "undo --force must remove modified workflow file");
+    redo_command(root, false, false, true, false, false, 1);
+    check(read_text(ci_path) == saved_ci, "redo must restore original pre-conflict snapshot");
+
+    // 5. Branching: undo then new mutation discards redo stack.
+    undo_command(root, false, false, true, false, false, 2); // undo ci init & set standard
+    check(project_config(root).at("standard") == 23, "Undoing set standard 20 must restore 23");
+    {
+        detail::ScopedHistoryContext ctx("set", "cmint set version 2.0.0");
+        auto updated = project_config(root);
+        updated["version"] = "2.0.0";
+        save_project(root, updated, Json::object(), false, false);
+    }
+    tl = load_history_timeline(root, true);
+    check(tl.entries.size() == 4 && tl.cursor == 4,
+          "New mutation after undo must discard redo tail (expected 4 entries, got " +
+              std::to_string(tl.entries.size()) + ")");
+
+    // 6. Capacity cap: max 10 entries; oldest 2 evicted when pushing 12 total operations.
+    fs::remove_all(root / ".cmint/history");
+    for (int i = 1; i <= 12; ++i) {
+        detail::ScopedHistoryContext ctx("set", "cmint set version 1.0." + std::to_string(i));
+        auto updated = project_config(root);
+        updated["version"] = "1.0." + std::to_string(i);
+        save_project(root, updated, Json::object(), false, false);
+    }
+    tl = load_history_timeline(root, false);
+    check(tl.entries.size() == 10 && tl.cursor == 10,
+          "History stack must be capped at 10 entries, got " + std::to_string(tl.entries.size()));
+    check(tl.entries.front().seq == 3 && tl.entries.back().seq == 12,
+          "Oldest 2 entries must be evicted (expected seq 3..12)");
+    std::size_t entry_dirs = 0;
+    for (const auto& ent : fs::directory_iterator(root / ".cmint/history/entries")) {
+        (void)ent;
+        ++entry_dirs;
+    }
+    check(entry_dirs == 10, "Orphaned entry blob directories must be pruned to 10");
+    undo_command(root, false, false, true, false, false, 10);
+    check(project_config(root).at("version") == "1.0.2",
+          "Undoing all 10 remaining steps must restore version 1.0.2");
+    redo_command(root, false, false, true, false, false, 10);
+    check(project_config(root).at("version") == "1.0.12",
+          "Redoing all 10 steps must restore version 1.0.12");
+
+    // 7. Compact diff helper handles text and binary payloads cleanly.
+    const auto text_diff = tui::compute_compact_diff(
+        std::string("line1\nold\nline3\n"),
+        std::string("line1\nnew\nline3\n"));
+    bool saw_minus = false, saw_plus = false;
+    for (const auto& l : text_diff) {
+        if (l == "- old") saw_minus = true;
+        if (l == "+ new") saw_plus = true;
+    }
+    check(saw_minus && saw_plus, "compute_compact_diff must report added/removed lines");
+    const auto bin_diff = tui::compute_compact_diff(
+        std::string("a\0b", 3), std::string("a\0c\0d", 5));
+    check(bin_diff.size() == 1 && bin_diff.front().find("binary file") != std::string::npos,
+          "compute_compact_diff must summarize binary blobs cleanly");
+
+    // 8. Eject removes .cmint/history/, strips /.cmint/history/ from .gitignore, preserves /.serena/, and disables undo.
+    eject_project(root, true, false);
+    check(!fs::exists(root / ".cmint"), "eject_project must remove .cmint/ including history");
+    const auto ejected_gi = read_text(gi_path);
+    check(ejected_gi.find("/.cmint/history/") == std::string::npos &&
+              ejected_gi.find("/.serena/") != std::string::npos,
+          "eject_project must strip /.cmint/history/ while keeping /.serena/ in .gitignore:\n" + ejected_gi);
+    rejects([&] { undo_command(root, false, false, true, false, false, 1); }, "Not a managed cmint project");
+}
 }
 
 int main() {
@@ -2144,6 +2287,9 @@ int main() {
         entry_file_naming_and_option_a_rules(root / "entry-naming");
         tui_and_tree_tests(root / "tui-tree");
         style_a_includes_and_clangd(root / "style-a");
+        const auto hist_root = fs::canonical(fs::temp_directory_path()) / ("cmint-hist-" + token);
+        history_undo_redo_tests(hist_root);
+        fs::remove_all(hist_root);
         fs::remove_all(root);
         std::cout << "All cmint tests passed\n";
         return 0;

@@ -559,6 +559,10 @@ int main(int argc, char** argv) {
         $null = Invoke-Check @('format', $project, '--check') 'clang-format failed'
         $null = Invoke-Check @('format', $project)
         $null = Invoke-Check @('format', $project, '--check')
+        $null = Invoke-Check @('undo', '-C', $project)
+        $null = Invoke-Check @('format', $project, '--check') 'clang-format failed'
+        $null = Invoke-Check @('redo', '-C', $project)
+        $null = Invoke-Check @('format', $project, '--check')
     } else {
         Write-Host 'SKIP: clang-format not found; skipping format check'
     }
@@ -791,11 +795,15 @@ int main() {
     $ejectProject = Join-Path $work 'eject-vendor-check'
     Copy-Item -Recurse -Force -LiteralPath $project -Destination $ejectProject
     Remove-Item -Recurse -Force -ErrorAction SilentlyContinue (Join-Path $ejectProject 'build'), (Join-Path $ejectProject 'compile_commands.json')
-    $null = Invoke-Check @('eject', '-C', $ejectProject, '--dry-run')
+    $ejectDry = Invoke-Check @('eject', '-C', $ejectProject, '--dry-run')
+    Assert ($ejectDry.Out -match 'irreversible|cannot be undone') 'eject --dry-run missed irreversibility notice'
     Assert (Test-Path -LiteralPath (Join-Path $ejectProject '.cmint')) 'eject --dry-run removed .cmint'
-    $null = Invoke-Check @('eject', '-C', $ejectProject, '--yes')
+    $ejectRun = Invoke-Check @('eject', '-C', $ejectProject, '--yes')
+    Assert ($ejectRun.Out -match 'permanently detached|cannot be undone') 'eject missed irreversibility notice'
     Assert ((-not (Test-Path -LiteralPath (Join-Path $ejectProject '.cmint'))) -and
             (Test-Path -LiteralPath (Join-Path $ejectProject 'cmake\Vendors.cmake'))) 'eject did not relocate Vendors.cmake'
+    $ejectedGi = [IO.File]::ReadAllText((Join-Path $ejectProject '.gitignore'))
+    Assert (($ejectedGi -notmatch '/\.cmint/history/') -and ($ejectedGi -match '/\.serena/')) 'eject .gitignore mismatch'
     $null = Invoke-Check @('--preset', 'local') -Executable $cmakeExe -Directory $ejectProject
     $null = Invoke-Check @('--build', '--preset', 'local', '--parallel') -Executable $cmakeExe -Directory $ejectProject
     $ejectedOut = & (Join-Path $ejectProject 'build\local\bin\sample.exe')
@@ -970,6 +978,27 @@ CheckOptions:
     $null = Invoke-Check @('refresh', '-C', $project, '--force', '--yes', '--json')
     $tidyForce = [IO.File]::ReadAllText($tidyPath)
     Assert ($tidyForce -notmatch '# custom e2e lint note' -and $tidyForce -match '-bugprone-easily-swappable-parameters') 'refresh --force did not reset .clang-tidy'
+
+    # Undo/Redo audit trail (including .gitignore entries, list, conflict + --force, and vendor copy/delete files).
+    $projGi = [IO.File]::ReadAllText((Join-Path $project '.gitignore'))
+    Assert (($projGi -match '/\.cmint/history/') -and ($projGi -match '/\.serena/')) '.gitignore missing history or serena entries'
+    $null = Invoke-Check @('undo', '--list', '-C', $project)
+    $histJson = Invoke-Check @('undo', '--list', '--json', '-C', $project)
+    Assert ($histJson.Out -match '"maxEntries":\s*10') 'undo --list --json missing maxEntries: 10'
+    $null = Invoke-Check @('redo', '--list', '--json', '-C', $project)
+    $null = Invoke-Check @('vendor', 'add', 'undo_hdr', '--type', 'INTERFACE', '--include', (Join-Path $vendorFixtures 'hdr_sdk\include'), '--copy', '--target', 'sample', '-C', $project, '--yes')
+    $undoHdrDir = Join-Path $project 'third_party\undo_hdr'
+    Assert (Test-Path -LiteralPath $undoHdrDir) 'vendor add --copy missing third_party\undo_hdr'
+    $null = Invoke-Check @('undo', '-C', $project)
+    Assert (-not (Test-Path -LiteralPath $undoHdrDir)) 'undo of vendor add --copy left third_party\undo_hdr'
+    $null = Invoke-Check @('redo', '-C', $project)
+    Assert (Test-Path -LiteralPath $undoHdrDir) 'redo of vendor add --copy missed third_party\undo_hdr'
+    $null = Invoke-Check @('vendor', 'remove', 'undo_hdr', '--delete-files', '-C', $project, '--yes')
+    Assert (-not (Test-Path -LiteralPath $undoHdrDir)) 'vendor remove --delete-files left third_party\undo_hdr'
+    $null = Invoke-Check @('undo', '-C', $project)
+    Assert (Test-Path -LiteralPath $undoHdrDir) 'undo of vendor remove --delete-files failed to restore files'
+    $null = Invoke-Check @('redo', '--force', '-C', $project)
+    Assert (-not (Test-Path -LiteralPath $undoHdrDir)) 'redo --force left third_party\undo_hdr'
 
     Write-Fixture $sampleMain $savedSampleMain
     $null = Invoke-Check @('edit', 'target', 'sample', '-C', $project, '--pch', '-', '--unity-build', 'false', '--compile-options', '-', '--assets', '-', '--yes')

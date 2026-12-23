@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstdint>
 #include <filesystem>
 #include <functional>
 #include <map>
@@ -195,11 +196,48 @@ struct BuildOptions {
     std::vector<std::string> explicit_targets;
 };
 
+struct HistoryFileRecord {
+    std::string path;
+    std::string kind; // "added", "modified", "removed"
+    bool before_exists{};
+    bool after_exists{};
+    std::string before_hash;
+    std::string after_hash;
+    std::uint64_t before_size{};
+    std::uint64_t after_size{};
+    std::string before_blob;
+    std::string after_blob;
+    bool dirty{}; // live disk mismatch vs expected state
+};
+
+struct HistoryEntry {
+    std::string id;
+    std::uint64_t seq{};
+    std::string timestamp;
+    std::string command;
+    std::string summary;
+    std::vector<HistoryFileRecord> files;
+    std::vector<std::string> skipped_external;
+};
+
+struct HistoryTimeline {
+    fs::path root;
+    std::string project_name;
+    std::size_t max_entries{10};
+    std::size_t cursor{}; // 0..entries.size(); undo targets entries[cursor-1], redo targets entries[cursor]
+    std::vector<HistoryEntry> entries;
+};
+
 void save_project(const fs::path& root, const Json& config, const Json& local,
                   bool creating, bool dry_run, const FileChanges& source_changes = {},
                   const FileChanges& expected_sources = {}, const Json& expected_config = Json::object(),
                   bool skip_agents_seed = false, bool force_tool_configs = false);
 void refresh_project(const fs::path& root, bool force, bool yes, bool dry_run);
+HistoryTimeline load_history_timeline(const fs::path& root, bool check_dirty = true);
+void undo_command(const fs::path& root, bool list, bool force, bool yes, bool dry_run,
+                  bool json_output, int steps = 1);
+void redo_command(const fs::path& root, bool list, bool force, bool yes, bool dry_run,
+                  bool json_output, int steps = 1);
 void sync_compile_commands(const fs::path& root);
 void build_lifecycle(const fs::path& root, const BuildOptions& options);
 void configure_project(const fs::path& root, bool build, bool test, const std::string& test_name = "");

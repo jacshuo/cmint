@@ -185,7 +185,15 @@ void ci_init_command(const fs::path& destination, const Json& options, bool yes,
     record_changed_file(clean_out_rel);
     std::cout << (dry_run ? "[dry-run] " : "") << "write  " << clean_out_rel << '\n';
     if (dry_run) return;
-    detail::atomic_write_file(out_path, yml.str());
+    const auto before_bytes = fs::is_regular_file(out_path)
+        ? std::optional<std::string>(read_text(out_path))
+        : std::nullopt;
+    const auto after_text = yml.str();
+    detail::atomic_write_file(out_path, after_text);
+    if (before_bytes != after_text) {
+        detail::record_history_deltas(root, "ci init", "",
+                                      {{clean_out_rel, before_bytes, after_text}});
+    }
 }
 
 } // namespace cmint
